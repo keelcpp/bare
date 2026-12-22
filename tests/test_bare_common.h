@@ -2,11 +2,15 @@
 
 #include "keel/arena.h"
 #include "keel/array.h"
+#include "keel/bare/acpi.h"
 #include "keel/bare/arch.h"
 #include "keel/bare/block_device.h"
+#include "keel/bare/fdt.h"
 #include "keel/bare/framebuffer.h"
+#include "keel/bare/mmu.h"
 #include "keel/bare/net_device.h"
 #include "keel/bare/page_alloc.h"
+#include "keel/bare/random.h"
 #include "keel/format.h"
 #include "keel/hash_map.h"
 #include "keel/number.h"
@@ -191,6 +195,140 @@ inline void test_framebuffer_helper(TestStats& st) noexcept {
     keel::println("[PASS] FramebufferInfo (BGRA8888 fill_rect)");
 }
 
+inline void test_hw_rng(TestStats& st) noexcept {
+    StaticArray<u8, 32> buf{};
+    buf.fill(u8{0});
+    const Error err = hw_random_bytes(MutByteRef(buf.data(), buf.size()));
+    st.check(err.is_ok(), "rng.ok");
+    bool any_nonzero = false;
+    for (usize i = 0u; i < buf.size(); ++i) {
+        if (buf[i] != 0u) any_nonzero = true;
+    }
+    st.check(any_nonzero, "rng.nonzero");
+    st.check(!mem_eq(buf.data(), buf.data() + 16u, 16u), "rng.halves_distinct");
+    keel::println("[PASS] hw_random_bytes (32 bytes entropy verified)");
+}
+
+#if defined(KEEL_FREESTANDING)
+} // namespace keel::bare::tests
+
+namespace keel::bare {
+#if defined(__aarch64__)
+const FdtSummary& aarch64_fdt_summary() noexcept;
+#elif defined(__x86_64__)
+const AcpiInfo& x86_64_acpi_info() noexcept;
+#endif
+} // namespace keel::bare
+
+namespace keel::bare::tests {
+
+inline void test_higher_half_mmu(PageBitmapAllocator& pages, TestStats& st) noexcept {
+    st.check(mmu_is_active(), "mmu.active");
+
+    // 1. Verify HHDM aliasing and RAM cacheability (WriteBack, RW+NX) on a fresh physical page.
+    const u64 test_pa = pages.alloc_page();
+    st.check(test_pa != 0u, "mmu.hhdm_alloc");
+    if (test_pa != 0u) {
+        volatile u64* hhdm_ptr = static_cast<volatile u64*>(phys_to_virt(test_pa));
+        *hhdm_ptr = 0xDEADBEEFCAFEBABEULL;
+        const u64 back_pa = virt_to_phys_hhdm(const_cast<const u64*>(hhdm_ptr));
+        st.check(back_pa == test_pa, "mmu.hhdm_roundtrip");
+        volatile u64* id_ptr = reinterpret_cast<volatile u64*>(as<usize>(test_pa));
+        st.check(*id_ptr == 0xDEADBEEFCAFEBABEULL, "mmu.hhdm_alias_match");
+        const auto hhdm_perms = mmu_query_perms(as<u64>(reinterpret_cast<usize>(const_cast<const u64*>(hhdm_ptr))));
+        st.check(hhdm_perms.has_value() && hhdm_perms->cache == CacheMode::WriteBack &&
+                     hhdm_perms->writable && !hhdm_perms->executable,
+                 "mmu.hhdm_ram_wb_nx");
+        st.check(pages.free_pages(test_pa, 1u).is_ok(), "mmu.hhdm_free");
+    }
+
+    // 1b. Verify live W^X on kernel .text (RX, hardware write trap).
+    const u64 code_va = as<u64>(reinterpret_cast<usize>(&mmu_is_active));
+    const auto code_perms = mmu_query_perms(code_va);
+    st.check(code_perms.has_value() && code_perms->executable && !code_perms->writable, "mmu.kernel_text_rx");
+    const FaultProbeResult code_wr = mmu_probe_write_u8(code_va, 0x90u);
+    st.check(code_wr.faulted, "mmu.kernel_text_write_fault");
+
+    // 2. Reject W^X violation (writable && executable).
+    const Error wx_err = mmu_protect_page(kHhdmOffset, PagePerms{true, true, true, false, true, CacheMode::WriteBack});
+    st.check(wx_err.code == ErrorCode::InvalidArgument, "mmu.wx_reject");
+
+    // 3. Hardware nullptr read trap (Page 0x0 unmapped).
+    const FaultProbeResult null_probe = mmu_probe_read_u8(0u);
+    st.check(null_probe.faulted && null_probe.fault_addr == 0u, "mmu.null_page_fault");
+
+    // 4. Guarded Allocation in KernelVM + Guard head/tail traps + Read-Only W^X write trap.
+    auto guard_res = mmu_alloc_guarded(pages, 2u);
+    st.check(guard_res.is_ok(), "mmu.alloc_guarded");
+    if (guard_res.is_ok()) {
+        const GuardedAllocation ga = guard_res.value();
+        st.check(ga.usable_va >= kKernelVmBase && ga.usable_va < kKernelVmLimit, "mmu.guard_in_kernel_vm");
+
+        const FaultProbeResult head_p = mmu_probe_read_u8(ga.guard_head_va);
+        const FaultProbeResult tail_p = mmu_probe_read_u8(ga.guard_tail_va);
+        st.check(head_p.faulted && head_p.fault_addr == ga.guard_head_va, "mmu.guard_head_fault");
+        st.check(tail_p.faulted && tail_p.fault_addr == ga.guard_tail_va, "mmu.guard_tail_fault");
+
+        MutByteRef bytes = ga.as_mut_bytes();
+        bytes[0] = 0x5Au;
+        bytes[bytes.size() - 1u] = 0xA5u;
+        st.check(bytes[0] == 0x5Au && bytes[bytes.size() - 1u] == 0xA5u, "mmu.guard_usable_rw");
+
+        // Switch first interior page to Read-Only and verify write faults in hardware.
+        st.check(mmu_protect_page(ga.usable_va, PagePerms::kernel_ro()).is_ok(), "mmu.protect_ro");
+        const FaultProbeResult ro_rd = mmu_probe_read_u8(ga.usable_va);
+        const FaultProbeResult ro_wr = mmu_probe_write_u8(ga.usable_va, 0xFFu);
+        st.check(!ro_rd.faulted && ro_rd.value_read == 0x5Au, "mmu.ro_read_ok");
+        st.check(ro_wr.faulted && ro_wr.fault_addr == ga.usable_va, "mmu.ro_write_fault");
+
+        st.check(mmu_free_guarded(pages, ga).is_ok(), "mmu.free_guarded");
+        st.check(!mmu_translate(ga.usable_va).has_value(), "mmu.freed_unmapped");
+
+        // Second guarded alloc/free in the same KernelVM PT subtree must restore 100% of pages (0 leaks).
+        const usize free_before_2 = pages.free_pages();
+        auto guard_res_2 = mmu_alloc_guarded(pages, 2u);
+        st.check(guard_res_2.is_ok(), "mmu.alloc_guarded_2");
+        if (guard_res_2.is_ok()) {
+            st.check(pages.free_pages() == free_before_2 - 2u, "mmu.alloc_exact_2_pages");
+            st.check(mmu_free_guarded(pages, guard_res_2.value()).is_ok(), "mmu.free_guarded_2");
+            st.check(pages.free_pages() == free_before_2, "mmu.pages_restored");
+        }
+    }
+
+    keel::println("[PASS] Higher-Half MMU (HHDM, W^X, Null trap, Guard Pages, RO write trap)");
+}
+
+inline void test_hw_discovery(TestStats& st) noexcept {
+#if defined(__aarch64__)
+    const FdtSummary& fdt = aarch64_fdt_summary();
+    st.check(fdt.ram_range_count >= 1u, "fdt.has_ram");
+    st.check(fdt.cpu_count >= 1u, "fdt.has_cpu");
+    st.check(fdt.pl011_base == 0x09000000ULL, "fdt.pl011_base");
+    const auto pl_perms = mmu_query_perms(as<u64>(reinterpret_cast<usize>(phys_to_virt(fdt.pl011_base))));
+    st.check(pl_perms.has_value() && pl_perms->cache == CacheMode::DeviceMmio && !pl_perms->executable,
+             "fdt.pl011_device_mmio");
+    keel::println("[PASS] FDT live discovery (cpus={} virtio_mmio={})", fdt.cpu_count, fdt.virtio_mmio_count);
+#elif defined(__x86_64__)
+    const AcpiInfo& acpi = x86_64_acpi_info();
+    st.check(acpi.cpu_count >= 1u, "acpi.has_cpu");
+    st.check(acpi.lapic_phys != 0u, "acpi.has_lapic");
+    st.check(acpi.pcie_ecam_phys != 0u, "acpi.has_ecam");
+    const auto lapic_perms = mmu_query_perms(as<u64>(reinterpret_cast<usize>(phys_to_virt(acpi.lapic_phys))));
+    st.check(lapic_perms.has_value() && lapic_perms->cache == CacheMode::DeviceMmio && !lapic_perms->executable,
+             "acpi.lapic_device_mmio");
+    const auto ecam_perms = mmu_query_perms(as<u64>(reinterpret_cast<usize>(phys_to_virt(acpi.pcie_ecam_phys))));
+    st.check(ecam_perms.has_value() && ecam_perms->cache == CacheMode::DeviceMmio && !ecam_perms->executable,
+             "acpi.ecam_device_mmio");
+    if (acpi.hpet_phys != 0u) {
+        const auto hpet_perms = mmu_query_perms(as<u64>(reinterpret_cast<usize>(phys_to_virt(acpi.hpet_phys))));
+        st.check(hpet_perms.has_value() && hpet_perms->cache == CacheMode::DeviceMmio && !hpet_perms->executable,
+                 "acpi.hpet_device_mmio");
+    }
+    keel::println("[PASS] ACPI live discovery (cpus={} ecam=0x{:x})", acpi.cpu_count, acpi.pcie_ecam_phys);
+#endif
+}
+#endif
+
 inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     keel::println("[KEEL-BARE] arch={} page_size={}", arch_name(current_arch()), kPageSize);
     if (fb && fb->is_valid()) {
@@ -210,10 +348,14 @@ inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     test_ram_block_device(st);
     test_loopback_net_device(st);
     test_framebuffer_helper(st);
+    test_hw_rng(st);
 
 #if defined(KEEL_FREESTANDING)
+    test_higher_half_mmu(pages, st);
+    test_hw_discovery(st);
     const u64 t1 = monotonic_ticks();
     st.check(t1 >= t0, "clock.monotonic");
+    st.check(freq > 0u, "clock.calibrated_freq");
     keel::println("[PASS] clock (ticks_delta={} freq_hz={})", t1 - t0, freq);
 #endif
 

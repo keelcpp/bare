@@ -33,8 +33,9 @@ set(CMAKE_C_COMPILER_TARGET aarch64-none-elf)
 set(CMAKE_CXX_COMPILER_TARGET aarch64-none-elf)
 set(CMAKE_ASM_COMPILER_TARGET aarch64-none-elf)
 
+# MMU is enabled in boot.S with Normal Write-Back Inner-Shareable RAM, so unaligned/NEON accesses work natively.
 set(_KEEL_AARCH64_COMMON_FLAGS
-    "-ffreestanding -fno-stack-protector -fno-math-errno -mcpu=cortex-a72 -mstrict-align"
+    "-ffreestanding -fno-stack-protector -fno-math-errno -mcpu=cortex-a72"
 )
 set(CMAKE_C_FLAGS_INIT "${_KEEL_AARCH64_COMMON_FLAGS} -nostdlib")
 set(CMAKE_CXX_FLAGS_INIT "${_KEEL_AARCH64_COMMON_FLAGS} -fno-exceptions -fno-rtti -nostdlib -nostdinc++")

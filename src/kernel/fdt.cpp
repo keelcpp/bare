@@ -1,0 +1,280 @@
+#include "keel/bare/fdt.h"
+#include "keel/memory.h"
+#include "keel/string.h"
+
+namespace keel::bare {
+
+namespace {
+
+constexpr u32 kFdtMagic = 0xD00DFEEDu;
+constexpr usize kFdtHeaderBytes = 40u;
+
+constexpr u32 kFdtBeginNode = 0x00000001u;
+constexpr u32 kFdtEndNode = 0x00000002u;
+constexpr u32 kFdtProp = 0x00000003u;
+constexpr u32 kFdtNop = 0x00000004u;
+constexpr u32 kFdtEnd = 0x00000009u;
+
+[[nodiscard]] u32 read_be32(const u8* p) noexcept {
+    return (as<u32>(p[0]) << 24) |
+           (as<u32>(p[1]) << 16) |
+           (as<u32>(p[2]) << 8) |
+           as<u32>(p[3]);
+}
+
+[[nodiscard]] u64 read_be_cells(const u8* p, u32 cells) noexcept {
+    u64 val = 0u;
+    for (u32 i = 0u; i < cells; ++i) {
+        val = (val << 32) | as<u64>(read_be32(p + as<usize>(i) * 4u));
+    }
+    return val;
+}
+
+[[nodiscard]] usize align4(usize v) noexcept {
+    return (v + 3u) & ~usize{3u};
+}
+
+[[nodiscard]] bool compat_list_contains(ByteRef prop_val, StringRef target) noexcept {
+    usize pos = 0u;
+    while (pos < prop_val.size()) {
+        usize end = pos;
+        while (end < prop_val.size() && prop_val[end] != 0u) {
+            ++end;
+        }
+        const StringRef entry(reinterpret_cast<const char*>(prop_val.data() + pos), end - pos);
+        if (entry == target) return true;
+        pos = (end < prop_val.size()) ? (end + 1u) : end;
+    }
+    return false;
+}
+
+[[nodiscard]] bool prop_string_eq(ByteRef prop_val, StringRef target) noexcept {
+    usize len = 0u;
+    while (len < prop_val.size() && prop_val[len] != 0u) {
+        ++len;
+    }
+    return StringRef(reinterpret_cast<const char*>(prop_val.data()), len) == target;
+}
+
+[[nodiscard]] StringRef read_cstr_bounded(ByteRef strings, u32 offset) noexcept {
+    if (as<usize>(offset) >= strings.size()) return {};
+    const usize start = as<usize>(offset);
+    usize end = start;
+    while (end < strings.size() && strings[end] != 0u) {
+        ++end;
+    }
+    return StringRef(reinterpret_cast<const char*>(strings.data() + start), end - start);
+}
+
+struct NodeState {
+    u32 addr_cells = 2u;
+    u32 size_cells = 1u;
+    bool in_cpus_branch = false;
+    bool is_memory = false;
+    bool is_cpu = false;
+    bool is_pl011 = false;
+    bool is_pcie_ecam = false;
+    bool is_virtio_mmio = false;
+    bool has_reg = false;
+    u64 reg_base = 0u;
+    u64 reg_size = 0u;
+    ByteRef raw_reg{};
+};
+
+} // namespace
+
+Result<usize> fdt_total_size(const void* header_ptr) noexcept {
+    if (!header_ptr) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const auto* p = static_cast<const u8*>(header_ptr);
+    if (read_be32(p + 0u) != kFdtMagic) {
+        return Error{ErrorCode::InvalidData, 0};
+    }
+    const usize total_size = as<usize>(read_be32(p + 4u));
+    const u32 version = read_be32(p + 20u);
+    if (total_size < kFdtHeaderBytes || version < 16u) {
+        return Error{ErrorCode::InvalidData, 0};
+    }
+    return total_size;
+}
+
+Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
+    if (dtb_blob.size() < kFdtHeaderBytes || !dtb_blob.data()) {
+        return Error{ErrorCode::InvalidData, 0};
+    }
+    const u8* base = dtb_blob.data();
+    const u32 magic = read_be32(base + 0u);
+    const usize total_size = as<usize>(read_be32(base + 4u));
+    const usize off_struct = as<usize>(read_be32(base + 8u));
+    const usize off_strings = as<usize>(read_be32(base + 12u));
+    const u32 version = read_be32(base + 20u);
+    const usize size_strings = as<usize>(read_be32(base + 32u));
+    const usize size_struct = as<usize>(read_be32(base + 36u));
+
+    if (magic != kFdtMagic || version < 16u || total_size < kFdtHeaderBytes || total_size > dtb_blob.size()) {
+        return Error{ErrorCode::InvalidData, 0};
+    }
+    if (off_struct > total_size || size_struct > total_size - off_struct ||
+        off_strings > total_size || size_strings > total_size - off_strings) {
+        return Error{ErrorCode::InvalidData, 0};
+    }
+
+    const ByteRef struct_blk(base + off_struct, size_struct);
+    const ByteRef strings_blk(base + off_strings, size_strings);
+
+    constexpr usize kMaxDepth = 16u;
+    StaticArray<NodeState, kMaxDepth> stack{};
+    usize depth = 0u;
+    bool overflow_depth = false;
+
+    FdtSummary out{};
+    usize pos = 0u;
+    bool saw_end = false;
+
+    while (pos + 4u <= struct_blk.size()) {
+        const u32 token = read_be32(struct_blk.data() + pos);
+        pos += 4u;
+
+        if (token == kFdtNop) {
+            continue;
+        }
+        if (token == kFdtEnd) {
+            saw_end = true;
+            break;
+        }
+        if (token == kFdtBeginNode) {
+            const usize name_start = pos;
+            while (pos < struct_blk.size() && struct_blk[pos] != 0u) {
+                ++pos;
+            }
+            if (pos >= struct_blk.size()) {
+                return Error{ErrorCode::InvalidData, 0};
+            }
+            const StringRef name(reinterpret_cast<const char*>(struct_blk.data() + name_start), pos - name_start);
+            pos = align4(pos + 1u);
+            if (pos > struct_blk.size()) {
+                return Error{ErrorCode::InvalidData, 0};
+            }
+
+            if (depth >= kMaxDepth) {
+                overflow_depth = true;
+                ++depth;
+                continue;
+            }
+            NodeState st{};
+            if (depth > 0u) {
+                // Inherit parent address/size cells as default only when querying reg below.
+                st.in_cpus_branch = stack[depth - 1u].in_cpus_branch;
+            }
+            if (name == "cpus") {
+                st.in_cpus_branch = true;
+            }
+            if (name.starts_with("memory@") || name == "memory") {
+                st.is_memory = true;
+            }
+            stack[depth] = st;
+            ++depth;
+            continue;
+        }
+        if (token == kFdtEndNode) {
+            if (depth == 0u) {
+                return Error{ErrorCode::InvalidData, 0};
+            }
+            --depth;
+            if (depth >= kMaxDepth) {
+                if (depth < kMaxDepth) overflow_depth = false;
+                continue;
+            }
+            overflow_depth = false;
+            const NodeState& node = stack[depth];
+            if (node.is_cpu && node.in_cpus_branch) {
+                ++out.cpu_count;
+            }
+            if (node.is_memory && !node.raw_reg.empty()) {
+                const u32 p_addr_cells = (depth >= 1u) ? stack[depth - 1u].addr_cells : 2u;
+                const u32 p_size_cells = (depth >= 1u) ? stack[depth - 1u].size_cells : 1u;
+                const usize entry_bytes = as<usize>(p_addr_cells + p_size_cells) * 4u;
+                if (entry_bytes > 0u) {
+                    for (usize off = 0u; off + entry_bytes <= node.raw_reg.size(); off += entry_bytes) {
+                        const u64 base_addr = read_be_cells(node.raw_reg.data() + off, p_addr_cells);
+                        const u64 region_size =
+                            (p_size_cells > 0u)
+                                ? read_be_cells(node.raw_reg.data() + off + as<usize>(p_addr_cells) * 4u, p_size_cells)
+                                : 0u;
+                        if (region_size > 0u && out.ram_range_count < FdtSummary::kMaxRamRanges) {
+                            out.ram_ranges[out.ram_range_count++] = MemRange{base_addr, region_size};
+                        }
+                    }
+                }
+            }
+            if (node.is_pl011 && node.has_reg && out.pl011_base == 0u) {
+                out.pl011_base = node.reg_base;
+            }
+            if (node.is_pcie_ecam && node.has_reg && out.pcie_ecam_base == 0u) {
+                out.pcie_ecam_base = node.reg_base;
+            }
+            if (node.is_virtio_mmio && node.has_reg &&
+                out.virtio_mmio_count < FdtSummary::kMaxVirtioMmio) {
+                out.virtio_mmio_bases[out.virtio_mmio_count++] = node.reg_base;
+            }
+            continue;
+        }
+        if (token == kFdtProp) {
+            if (pos + 8u > struct_blk.size()) {
+                return Error{ErrorCode::InvalidData, 0};
+            }
+            const usize prop_len = as<usize>(read_be32(struct_blk.data() + pos));
+            const u32 name_off = read_be32(struct_blk.data() + pos + 4u);
+            pos += 8u;
+            if (prop_len > struct_blk.size() - pos) {
+                return Error{ErrorCode::InvalidData, 0};
+            }
+            const ByteRef prop_val(struct_blk.data() + pos, prop_len);
+            pos = align4(pos + prop_len);
+            if (pos > struct_blk.size()) {
+                return Error{ErrorCode::InvalidData, 0};
+            }
+            if (depth == 0u || overflow_depth || depth > kMaxDepth) {
+                continue;
+            }
+            NodeState& cur = stack[depth - 1u];
+            const StringRef prop_name = read_cstr_bounded(strings_blk, name_off);
+            if (prop_name == "#address-cells" && prop_len == 4u) {
+                const u32 cells = read_be32(prop_val.data());
+                if (cells >= 1u && cells <= 2u) cur.addr_cells = cells;
+            } else if (prop_name == "#size-cells" && prop_len == 4u) {
+                const u32 cells = read_be32(prop_val.data());
+                if (cells <= 2u) cur.size_cells = cells;
+            } else if (prop_name == "device_type") {
+                if (prop_string_eq(prop_val, "memory")) cur.is_memory = true;
+                if (prop_string_eq(prop_val, "cpu")) cur.is_cpu = true;
+            } else if (prop_name == "compatible") {
+                if (compat_list_contains(prop_val, "arm,pl011")) cur.is_pl011 = true;
+                if (compat_list_contains(prop_val, "pci-host-ecam-generic")) cur.is_pcie_ecam = true;
+                if (compat_list_contains(prop_val, "virtio,mmio")) cur.is_virtio_mmio = true;
+            } else if (prop_name == "reg") {
+                cur.raw_reg = prop_val;
+                const u32 p_addr_cells = (depth >= 2u) ? stack[depth - 2u].addr_cells : 2u;
+                const u32 p_size_cells = (depth >= 2u) ? stack[depth - 2u].size_cells : 1u;
+                const usize entry_bytes = as<usize>(p_addr_cells + p_size_cells) * 4u;
+                if (entry_bytes > 0u && prop_len >= entry_bytes) {
+                    cur.reg_base = read_be_cells(prop_val.data(), p_addr_cells);
+                    cur.reg_size = (p_size_cells > 0u)
+                                       ? read_be_cells(prop_val.data() + as<usize>(p_addr_cells) * 4u, p_size_cells)
+                                       : 0u;
+                    cur.has_reg = true;
+                }
+            }
+            continue;
+        }
+        return Error{ErrorCode::InvalidData, 0};
+    }
+
+    if (!saw_end) {
+        return Error{ErrorCode::InvalidData, 0};
+    }
+    return out;
+}
+
+} // namespace keel::bare

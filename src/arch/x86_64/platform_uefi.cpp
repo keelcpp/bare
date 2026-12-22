@@ -1,10 +1,17 @@
+#include "keel/bare/acpi.h"
 #include "keel/bare/arch.h"
 #include "keel/bare/framebuffer.h"
+#include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
+#include "keel/bare/random.h"
 #include "keel/format.h"
+#include "keel/memory.h"
+#include "mmu_x86_64_init.h"
 
 namespace keel::bare {
 void freestanding_init_heap(void* base, usize size_bytes) noexcept;
+void x86_64_init_gdt_idt() noexcept;
+const AcpiInfo& x86_64_acpi_info() noexcept;
 } // namespace keel::bare
 
 extern "C" {
@@ -34,7 +41,6 @@ constexpr EfiStatus kEfiSuccess = 0u;
 constexpr u32 kAllocateAnyPages = 0u;
 constexpr u32 kEfiLoaderData = 2u;
 
-// UEFI memory types representing usable system RAM.
 [[nodiscard]] constexpr bool is_usable_ram_type(u32 type) noexcept {
     switch (type) {
     case 1u: // EfiLoaderCode
@@ -54,6 +60,14 @@ struct EfiGuid {
     u16 data2;
     u16 data3;
     u8 data4[8];
+
+    [[nodiscard]] constexpr bool equals(const EfiGuid& o) const noexcept {
+        if (data1 != o.data1 || data2 != o.data2 || data3 != o.data3) return false;
+        for (usize i = 0u; i < 8u; ++i) {
+            if (data4[i] != o.data4[i]) return false;
+        }
+        return true;
+    }
 };
 
 struct EfiTableHeader {
@@ -77,7 +91,7 @@ struct EfiGraphicsOutputModeInformation {
     u32 version;
     u32 horizontal_resolution;
     u32 vertical_resolution;
-    u32 pixel_format; // 0 = RGBR, 1 = BGRR, 2 = BitMask, 3 = BltOnly
+    u32 pixel_format;
     u32 pixel_bitmask[4];
     u32 pixels_per_scan_line;
 };
@@ -96,6 +110,11 @@ struct EfiGraphicsOutputProtocol {
     void* set_mode;
     void* blt;
     EfiGraphicsOutputProtocolMode* mode;
+};
+
+struct EfiConfigurationTable {
+    EfiGuid vendor_guid;
+    void* vendor_table;
 };
 
 #define EFIAPI __attribute__((ms_abi))
@@ -119,7 +138,7 @@ struct EfiBootServices {
     void* install_protocol_interface;
     void* reinstall_protocol_interface;
     void* uninstall_protocol_interface;
-    void* handle_protocol;
+    EfiStatus(EFIAPI* handle_protocol)(EfiHandle handle, const EfiGuid* protocol, void** interface);
     void* reserved;
     void* register_protocol_notify;
     void* locate_handle;
@@ -155,15 +174,45 @@ struct EfiSystemTable {
     void* std_err;
     void* runtime_services;
     EfiBootServices* boot_services;
+    usize number_of_table_entries;
+    EfiConfigurationTable* configuration_table;
 };
 
 constexpr EfiGuid kGopGuid{
     0x9042A9DEu, 0x23DCu, 0x4A38u,
     {0x96u, 0xFBu, 0x7Au, 0xDEu, 0xD0u, 0x80u, 0x51u, 0x6Au}
 };
+constexpr EfiGuid kAcpi20Guid{
+    0x8868E871u, 0xE4F1u, 0x11D3u,
+    {0xBCu, 0x22u, 0x00u, 0x80u, 0xC7u, 0x3Cu, 0x88u, 0x81u}
+};
+constexpr EfiGuid kAcpi10Guid{
+    0xEB9D2D30u, 0x2D88u, 0x11D3u,
+    {0x9Au, 0x16u, 0x00u, 0x90u, 0x27u, 0x3Fu, 0xC1u, 0x4Du}
+};
+constexpr EfiGuid kLoadedImageGuid{
+    0x5B1B31A1u, 0x9562u, 0x11D2u,
+    {0x8Eu, 0x3Fu, 0x00u, 0xA0u, 0xC9u, 0x69u, 0x72u, 0x3Bu}
+};
+
+struct EfiLoadedImageProtocol {
+    u32 revision;
+    EfiHandle parent_handle;
+    EfiSystemTable* system_table;
+    EfiHandle device_handle;
+    void* file_path;
+    void* reserved;
+    u32 load_options_size;
+    void* load_options;
+    void* image_base;
+    u64 image_size;
+    u32 image_code_type;
+    u32 image_data_type;
+    void* unload;
+};
 
 // ============================================================================
-// x86_64 Port I/O & COM1 Serial Console (0x3F8, 115200 8N1)
+// Port I/O, COM1 Serial, CPUID, RDRAND/RDSEED, HPET TSC Calibration
 // ============================================================================
 inline void outb(u16 port, u8 val) noexcept {
     asm volatile("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -179,17 +228,23 @@ inline u8 inb(u16 port) noexcept {
     return ret;
 }
 
+inline void cpuid(u32 leaf, u32 subleaf, u32& eax, u32& ebx, u32& ecx, u32& edx) noexcept {
+    asm volatile("cpuid"
+                 : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                 : "a"(leaf), "c"(subleaf));
+}
+
 constexpr u16 kCom1Port = 0x3F8u;
 constexpr u16 kDebugExitPort = 0xF4u;
 
 void serial_init() noexcept {
-    outb(kCom1Port + 1u, 0x00u); // Disable interrupts
-    outb(kCom1Port + 3u, 0x80u); // Enable DLAB
-    outb(kCom1Port + 0u, 0x01u); // 115200 baud (divisor 1)
     outb(kCom1Port + 1u, 0x00u);
-    outb(kCom1Port + 3u, 0x03u); // 8 bits, no parity, 1 stop bit
-    outb(kCom1Port + 2u, 0xC7u); // Enable FIFO
-    outb(kCom1Port + 4u, 0x0Bu); // IRQs enabled, RTS/DSR set
+    outb(kCom1Port + 3u, 0x80u);
+    outb(kCom1Port + 0u, 0x01u);
+    outb(kCom1Port + 1u, 0x00u);
+    outb(kCom1Port + 3u, 0x03u);
+    outb(kCom1Port + 2u, 0xC7u);
+    outb(kCom1Port + 4u, 0x0Bu);
 }
 
 void serial_put_char(char c) noexcept {
@@ -207,8 +262,81 @@ void run_global_constructors() noexcept {
     }
 }
 
-constexpr usize kBootHeapBytes = 4u * 1024u * 1024u;  // 4 MiB early C++ heap
-constexpr usize kBootPoolPages = 3072u;                // 12 MiB physical page pool
+constinit u64 g_tsc_freq_hz = 0u;
+constinit AcpiInfo g_acpi_info{};
+
+void calibrate_tsc_freq() noexcept {
+    // 1. Fast path: CPUID leaf 0x15 (TSC / core crystal clock ratio).
+    u32 max_leaf = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    cpuid(0u, 0u, max_leaf, ebx, ecx, edx);
+    if (max_leaf >= 0x15u) {
+        u32 denom = 0u, numer = 0u, crystal_hz = 0u, unused_edx = 0u;
+        cpuid(0x15u, 0u, denom, numer, crystal_hz, unused_edx);
+        if (denom != 0u && numer != 0u && crystal_hz != 0u) {
+            g_tsc_freq_hz = (as<u64>(crystal_hz) * as<u64>(numer)) / as<u64>(denom);
+            return;
+        }
+    }
+
+    // 2. Fallback: measure 10 ms against ACPI HPET main counter via HHDM.
+    if (g_acpi_info.hpet_phys != 0u) {
+        volatile u64* hpet_cap = reinterpret_cast<volatile u64*>(as<usize>(kHhdmOffset + g_acpi_info.hpet_phys + 0x00u));
+        volatile u64* hpet_cfg = reinterpret_cast<volatile u64*>(as<usize>(kHhdmOffset + g_acpi_info.hpet_phys + 0x10u));
+        volatile u64* hpet_cnt = reinterpret_cast<volatile u64*>(as<usize>(kHhdmOffset + g_acpi_info.hpet_phys + 0xF0u));
+
+        const u64 period_fs = (*hpet_cap) >> 32; // femtoseconds per tick
+        if (period_fs > 0u && period_fs < 100000000000ULL) {
+            *hpet_cfg |= 1ULL; // Enable main counter
+            const u64 target_ticks = 10000000000000ULL / period_fs; // 10 ms in HPET ticks
+            const u64 h0 = *hpet_cnt;
+            const u64 t0 = monotonic_ticks();
+            while ((*hpet_cnt - h0) < target_ticks) {
+                cpu_relax();
+            }
+            const u64 t1 = monotonic_ticks();
+            const u64 h1 = *hpet_cnt;
+            const u64 dt_hpet = h1 - h0;
+            if (dt_hpet > 0u && t1 > t0) {
+                const u64 dt_tsc = t1 - t0;
+                // Overflow-safe 64-bit computation (avoids __udivti3 128-bit runtime libcalls).
+                const u64 q_h = dt_hpet / 1000000ULL;
+                const u64 r_h = dt_hpet % 1000000ULL;
+                u64 elapsed_ns = q_h * period_fs + (r_h * period_fs) / 1000000ULL;
+                u64 scaled_tsc = dt_tsc;
+                while (scaled_tsc > Limits<u64>::kMax / 1000000000ULL && elapsed_ns > 1u) {
+                    scaled_tsc >>= 1u;
+                    elapsed_ns >>= 1u;
+                }
+                if (elapsed_ns > 0u) {
+                    g_tsc_freq_hz = (scaled_tsc * 1000000000ULL) / elapsed_ns;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+bool try_rdrand64(u64& out) noexcept {
+    for (u32 i = 0u; i < 16u; ++i) {
+        u64 val = 0u;
+        u8 ok = 0u;
+        asm volatile(
+            "rdrand %0\n"
+            "setc %1\n"
+            : "=r"(val), "=qm"(ok)
+            :
+            : "cc"
+        );
+        if (ok != 0u) {
+            out = val;
+            return true;
+        }
+    }
+    return false;
+}
+
+constexpr usize kBootHeapBytes = 4u * 1024u * 1024u;
+constexpr usize kBootPoolPages = 3072u; // 12 MiB physical page pool
 constexpr usize kTotalAllocPages = (kBootHeapBytes / kPageSize) + kBootPoolPages;
 constexpr usize kBootBitmapWords = PageBitmapAllocator::required_bitmap_words(kBootPoolPages);
 
@@ -217,6 +345,8 @@ alignas(16) u8 g_mem_map_buf[32768]{};
 constinit PageBitmapAllocator g_boot_pages{};
 
 } // namespace
+
+const AcpiInfo& x86_64_acpi_info() noexcept { return g_acpi_info; }
 
 void console_write(StringRef text) noexcept {
     for (usize i = 0u; i < text.size(); ++i) {
@@ -235,9 +365,26 @@ u64 monotonic_ticks() noexcept {
     return as<u64>(lo) | (as<u64>(hi) << 32);
 }
 
-u64 monotonic_freq_hz() noexcept {
-    // TSC calibration via HPET/PIT lands in Milestone 1; return 0 to denote uncalibrated TSC ticks.
-    return 0u;
+u64 monotonic_freq_hz() noexcept { return g_tsc_freq_hz; }
+
+Error hw_random_bytes(MutByteRef out) noexcept {
+    if (out.empty()) return Error::ok();
+    u32 eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    cpuid(1u, 0u, eax, ebx, ecx, edx);
+    if ((ecx & (1u << 30)) == 0u) {
+        return Error{ErrorCode::NotSupported, 0};
+    }
+    usize pos = 0u;
+    while (pos < out.size()) {
+        u64 val = 0u;
+        if (!try_rdrand64(val)) {
+            return Error{ErrorCode::IoError, 0};
+        }
+        const usize take = ((out.size() - pos) < 8u) ? (out.size() - pos) : 8u;
+        mem_copy(out.data() + pos, &val, take);
+        pos += take;
+    }
+    return Error::ok();
 }
 
 [[noreturn]] void halt_forever() noexcept {
@@ -266,7 +413,34 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
     }
     auto* bs = st->boot_services;
 
-    // 1. Query GOP framebuffer metadata (optional under -display none).
+    // 1. Discover ACPI RSDP from UEFI Configuration Table.
+    keel::u64 rsdp_phys = 0u;
+    if (st->configuration_table) {
+        for (keel::usize i = 0u; i < st->number_of_table_entries; ++i) {
+            const auto& entry = st->configuration_table[i];
+            if (entry.vendor_guid.equals(keel::bare::kAcpi20Guid) && entry.vendor_table) {
+                rsdp_phys = reinterpret_cast<keel::u64>(entry.vendor_table);
+                break;
+            }
+            if (entry.vendor_guid.equals(keel::bare::kAcpi10Guid) && entry.vendor_table && rsdp_phys == 0u) {
+                rsdp_phys = reinterpret_cast<keel::u64>(entry.vendor_table);
+            }
+        }
+    }
+
+    // 2. Query loaded PE image base/size for strict per-section W^X.
+    keel::bare::X86PeImageRange kernel_pe{};
+    void* loaded_raw = nullptr;
+    if (bs->handle_protocol(image_handle, &keel::bare::kLoadedImageGuid, &loaded_raw) == keel::bare::kEfiSuccess &&
+        loaded_raw) {
+        auto* loaded = static_cast<keel::bare::EfiLoadedImageProtocol*>(loaded_raw);
+        if (loaded->image_base && loaded->image_size >= keel::as<keel::u64>(keel::bare::kPageSize)) {
+            kernel_pe.image_base = reinterpret_cast<keel::u64>(loaded->image_base);
+            kernel_pe.image_size = loaded->image_size;
+        }
+    }
+
+    // 3. Query GOP framebuffer metadata (optional under -display none).
     keel::bare::FramebufferInfo fb_info{};
     bool has_gop = false;
     void* gop_raw = nullptr;
@@ -284,7 +458,7 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         }
     }
 
-    // 2. Allocate contiguous physical region for early heap + PageBitmapAllocator.
+    // 3. Allocate contiguous physical region for early heap + PageBitmapAllocator.
     keel::bare::EfiPhysicalAddress alloc_base = 0u;
     if (bs->allocate_pages(keel::bare::kAllocateAnyPages,
                            keel::bare::kEfiLoaderData,
@@ -294,8 +468,9 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         keel::bare::qemu_exit(false);
     }
 
-    // 3. Get memory map and call ExitBootServices (retry if map key changed).
+    // 5. Get memory map and call ExitBootServices.
     keel::usize map_entries = 0u;
+    keel::usize map_desc_size = 0u;
     keel::u64 usable_ram_bytes = 0u;
     bool exited = false;
     for (keel::u32 attempt = 0u; attempt < 4u; ++attempt) {
@@ -314,13 +489,15 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
             break;
         }
         map_entries = map_size / desc_size;
+        map_desc_size = desc_size;
         usable_ram_bytes = 0u;
         for (keel::usize i = 0u; i < map_entries; ++i) {
             auto* desc = reinterpret_cast<const keel::bare::EfiMemoryDescriptor*>(
                 keel::bare::g_mem_map_buf + i * desc_size
             );
             if (keel::bare::is_usable_ram_type(desc->type)) {
-                usable_ram_bytes += desc->number_of_pages * 4096ULL;
+                const keel::u64 bytes = desc->number_of_pages * 4096ULL;
+                usable_ram_bytes += bytes;
             }
         }
         if (bs->exit_boot_services(image_handle, map_key) == keel::bare::kEfiSuccess) {
@@ -334,7 +511,10 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         keel::bare::qemu_exit(false);
     }
 
-    // 4. Initialize early freestanding heap and physical page pool.
+    // 5. Install 64-bit GDT, TSS (IST1), and 256-entry IDT before switching CR3.
+    keel::bare::x86_64_init_gdt_idt();
+
+    // 6. Initialize early freestanding heap and physical page pool.
     keel::bare::freestanding_init_heap(reinterpret_cast<void*>(keel::as<keel::usize>(alloc_base)),
                                        keel::bare::kBootHeapBytes);
     const keel::u64 pool_base = alloc_base + keel::as<keel::u64>(keel::bare::kBootHeapBytes);
@@ -348,13 +528,63 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         keel::bare::qemu_exit(false);
     }
 
-    // 5. Run global C++ constructors in .CRT$XCU after early heap and page pool are live.
+    // 7. Switch to 4-level Higher-Half MMU (UEFI-accurate MMIO UC + HHDM + PE W^X + Null trap + CR0.WP + PAT WC).
+    const keel::bare::X86EfiMemMapView mem_map_view{
+        keel::bare::g_mem_map_buf,
+        map_entries,
+        map_desc_size,
+    };
+    const keel::Error mmu_err = keel::bare::x86_64_init_mmu(
+        keel::bare::g_boot_pages,
+        mem_map_view,
+        kernel_pe,
+        has_gop ? &fb_info : nullptr
+    );
+    if (mmu_err.is_err()) {
+        keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize x86_64 4-level MMU\n");
+        keel::bare::qemu_exit(false);
+    }
+
+    // 8. Run global C++ constructors in .CRT$XCU after heap, page pool, and MMU are live.
     keel::bare::run_global_constructors();
+
+    // 9. Parse ACPI tables via HHDM, enforce UC MMIO on discovered ACPI regions, and calibrate TSC frequency.
+    if (rsdp_phys != 0u) {
+        const auto acpi_res = keel::bare::parse_acpi_tables(
+            rsdp_phys,
+            [](keel::u64 pa, keel::usize len) noexcept -> keel::ByteRef {
+                return keel::ByteRef(static_cast<const keel::u8*>(keel::bare::phys_to_virt(pa)), len);
+            }
+        );
+        if (acpi_res.is_ok()) {
+            keel::bare::g_acpi_info = acpi_res.value();
+            keel::discard(keel::bare::x86_64_ensure_mmio_uc(keel::bare::g_acpi_info.hpet_phys, keel::bare::kPageSize));
+            keel::discard(keel::bare::x86_64_ensure_mmio_uc(keel::bare::g_acpi_info.lapic_phys, keel::bare::kPageSize));
+            keel::discard(keel::bare::x86_64_ensure_mmio_uc(keel::bare::g_acpi_info.ioapic_phys, keel::bare::kPageSize));
+            if (keel::bare::g_acpi_info.pcie_ecam_phys != 0u &&
+                keel::bare::g_acpi_info.pcie_bus_end >= keel::bare::g_acpi_info.pcie_bus_start) {
+                const keel::usize bus_count =
+                    keel::as<keel::usize>(keel::as<keel::u32>(keel::bare::g_acpi_info.pcie_bus_end -
+                                                              keel::bare::g_acpi_info.pcie_bus_start) + 1u);
+                keel::discard(keel::bare::x86_64_ensure_mmio_uc(
+                    keel::bare::g_acpi_info.pcie_ecam_phys,
+                    bus_count * (1024u * 1024u)
+                ));
+            }
+        }
+    }
+    keel::bare::calibrate_tsc_freq();
 
     keel::println("[KEEL-BARE] ExitBootServices ok: map_entries={} ram_mib={} gop={}",
                   map_entries,
                   usable_ram_bytes / (1024ULL * 1024ULL),
                   has_gop ? "yes" : "no");
+    keel::println("[KEEL-BARE] ACPI: cpus={} lapic=0x{:x} ecam=0x{:x} hpet=0x{:x} tsc_hz={}",
+                  keel::bare::g_acpi_info.cpu_count,
+                  keel::bare::g_acpi_info.lapic_phys,
+                  keel::bare::g_acpi_info.pcie_ecam_phys,
+                  keel::bare::g_acpi_info.hpet_phys,
+                  keel::bare::g_tsc_freq_hz);
 
     const keel::i32 rc = bare_kernel_main(keel::bare::g_boot_pages, has_gop ? &fb_info : nullptr);
     keel::bare::qemu_exit(rc == 0);

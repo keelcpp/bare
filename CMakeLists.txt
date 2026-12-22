@@ -11,6 +11,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Generic")
 endif()
 
 set(KEEL_BARE_PORTABLE_SOURCES
+    src/kernel/acpi.cpp
+    src/kernel/fdt.cpp
+    src/kernel/mmu_common.cpp
     src/kernel/page_alloc.cpp
     src/drivers/ram_block_device.cpp
     src/drivers/loopback_net_device.cpp
@@ -33,7 +36,7 @@ if(NOT KEEL_BARE_FREESTANDING)
         endif()
     endif()
 
-    add_library(keel_bare STATIC ${KEEL_BARE_PORTABLE_SOURCES})
+    add_library(keel_bare STATIC ${KEEL_BARE_PORTABLE_SOURCES} src/drivers/host_random.cpp)
     add_library(keel::bare ALIAS keel_bare)
     target_compile_features(keel_bare PUBLIC cxx_std_20)
     set_target_properties(keel_bare PROPERTIES
@@ -210,7 +213,7 @@ else()
     target_compile_definitions(keel_bare_runtime PUBLIC KEEL_FREESTANDING=1)
     target_compile_options(keel_bare_runtime PRIVATE -Wall -Wextra)
 
-    add_library(keel_bare STATIC ${KEEL_BARE_PORTABLE_SOURCES})
+    add_library(keel_bare STATIC ${KEEL_BARE_PORTABLE_SOURCES} src/drivers/host_random.cpp)
     add_library(keel::bare ALIAS keel_bare)
     target_compile_features(keel_bare PUBLIC cxx_std_20)
     target_include_directories(keel_bare PUBLIC
@@ -231,6 +234,7 @@ else()
             set(_LINKER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/aarch64/linker.ld")
             add_executable(bare_boot_test
                 src/arch/aarch64/boot.S
+                src/arch/aarch64/mmu_aarch64.cpp
                 src/arch/aarch64/platform.cpp
                 tests/qemu/kernel_selftest.cpp
             )
@@ -256,7 +260,8 @@ else()
 
             find_program(QEMU_AARCH64_EXE NAMES qemu-system-aarch64 qemu-system-aarch64.exe HINTS "C:/Program Files/qemu")
             if(QEMU_AARCH64_EXE)
-                set(_QEMU_ARGS "-M|virt|-cpu|cortex-a72|-m|128M|-nographic|-no-reboot|-semihosting-config|enable=on,target=native|-kernel|$<TARGET_FILE:bare_boot_test>")
+                # Boot flat Image kernel8.img so QEMU generates and passes the DTB in x0, and attach virtio-rng.
+                set(_QEMU_ARGS "-M|virt|-cpu|cortex-a72|-m|1G|-nographic|-no-reboot|-device|virtio-rng-device|-semihosting-config|enable=on,target=native|-kernel|${_KERNEL_IMG}")
                 add_test(
                     NAME qemu_aarch64_selftest
                     COMMAND "${CMAKE_COMMAND}"
@@ -270,6 +275,8 @@ else()
 
         elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
             add_executable(bare_boot_test
+                src/arch/x86_64/gdt_idt.cpp
+                src/arch/x86_64/mmu_x86_64.cpp
                 src/arch/x86_64/platform_uefi.cpp
                 tests/qemu/kernel_selftest.cpp
             )
@@ -299,7 +306,7 @@ else()
             find_program(QEMU_X86_64_EXE NAMES qemu-system-x86_64 qemu-system-x86_64.exe HINTS "C:/Program Files/qemu")
             set(_OVMF_CODE "C:/Program Files/qemu/share/edk2-x86_64-code.fd")
             if(QEMU_X86_64_EXE AND EXISTS "${_OVMF_CODE}")
-                set(_QEMU_ARGS "-machine|q35|-m|256M|-net|none|-display|none|-serial|stdio|-no-reboot|-device|isa-debug-exit,iobase=0xf4,iosize=0x04|-drive|if=pflash,format=raw,readonly=on,file=${_OVMF_CODE}|-drive|format=raw,file=fat:rw:${_ESP_DIR}")
+                set(_QEMU_ARGS "-machine|q35|-cpu|max|-m|256M|-net|none|-display|none|-serial|stdio|-no-reboot|-device|isa-debug-exit,iobase=0xf4,iosize=0x04|-drive|if=pflash,format=raw,readonly=on,file=${_OVMF_CODE}|-drive|format=raw,file=fat:rw:${_ESP_DIR}")
                 add_test(
                     NAME qemu_x86_64_uefi_selftest
                     COMMAND "${CMAKE_COMMAND}"

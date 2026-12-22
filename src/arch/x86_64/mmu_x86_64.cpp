@@ -1,0 +1,688 @@
+#include "keel/bare/framebuffer.h"
+#include "keel/bare/mmu.h"
+#include "keel/memory.h"
+#include "mmu_x86_64_init.h"
+
+namespace keel::bare {
+
+namespace {
+
+constexpr u64 kPtePresent  = 1ULL << 0;
+constexpr u64 kPteWrite    = 1ULL << 1;
+constexpr u64 kPteUser     = 1ULL << 2;
+constexpr u64 kPtePwt      = 1ULL << 3;
+constexpr u64 kPtePcd      = 1ULL << 4;
+constexpr u64 kPtePs       = 1ULL << 7; // 2 MiB page on PD
+constexpr u64 kPtePat4k    = 1ULL << 7;
+constexpr u64 kPteGlobal   = 1ULL << 8;
+constexpr u64 kPtePat2m    = 1ULL << 12;
+constexpr u64 kPteNx       = 1ULL << 63;
+constexpr u64 kPteAddrMask = 0x000FFFFFFFFFF000ULL;
+
+constexpr u32 kMsrEfer = 0xC0000080u;
+constexpr u32 kMsrPat  = 0x00000277u;
+
+constinit bool g_mmu_ready = false;
+constinit u64 g_pml4_phys = 0u;
+constinit PageBitmapAllocator* g_pt_pool = nullptr;
+
+volatile u8 g_probe_active = 0u;
+volatile bool g_probe_faulted = false;
+volatile u64 g_probe_far = 0u;
+volatile u64 g_probe_insn_rip = 0u;
+volatile u64 g_probe_resume_rip = 0u;
+
+[[nodiscard]] u64 rdmsr(u32 msr) noexcept {
+    u32 lo = 0u;
+    u32 hi = 0u;
+    asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return as<u64>(lo) | (as<u64>(hi) << 32);
+}
+
+void wrmsr(u32 msr, u64 val) noexcept {
+    const u32 lo = as<u32>(val & 0xFFFFFFFFULL);
+    const u32 hi = as<u32>(val >> 32);
+    asm volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi));
+}
+
+[[nodiscard]] u64* table_virt(u64 table_phys) noexcept {
+    const u64 va = g_mmu_ready ? (kHhdmOffset + table_phys) : table_phys;
+    return reinterpret_cast<u64*>(as<usize>(va));
+}
+
+[[nodiscard]] u16 read_le16(const u8* p) noexcept {
+    return as<u16>(as<u16>(p[0]) | as<u16>(as<u16>(p[1]) << 8));
+}
+
+[[nodiscard]] u32 read_le32(const u8* p) noexcept {
+    return as<u32>(p[0]) |
+           (as<u32>(p[1]) << 8) |
+           (as<u32>(p[2]) << 16) |
+           (as<u32>(p[3]) << 24);
+}
+
+[[nodiscard]] u64 read_le64(const u8* p) noexcept {
+    return as<u64>(read_le32(p)) | (as<u64>(read_le32(p + 4u)) << 32);
+}
+
+[[nodiscard]] bool is_mmio_desc(u32 type) noexcept {
+    return type == 11u || type == 12u; // EfiMemoryMappedIO / EfiMemoryMappedIOPortSpace
+}
+
+[[nodiscard]] bool is_wb_desc(u32 type, u64 attr) noexcept {
+    if (is_mmio_desc(type)) return false;
+    if ((attr & 0x8ULL) != 0u) return true; // EFI_MEMORY_WB
+    switch (type) {
+    case 1u:  // EfiLoaderCode
+    case 2u:  // EfiLoaderData
+    case 3u:  // EfiBootServicesCode
+    case 4u:  // EfiBootServicesData
+    case 5u:  // EfiRuntimeServicesCode
+    case 6u:  // EfiRuntimeServicesData
+    case 7u:  // EfiConventionalMemory
+    case 9u:  // EfiACPIReclaimMemory
+    case 10u: // EfiACPIMemoryNVS
+    case 14u: // EfiPersistentMemory
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] bool range_overlaps(u64 a_start, u64 a_end, u64 b_start, u64 b_end) noexcept {
+    return a_start < b_end && b_start < a_end;
+}
+
+[[nodiscard]] bool desc_bounds(const X86EfiMemMapView& map, usize idx, u32& out_type, u64& out_start, u64& out_end,
+                               u64& out_attr) noexcept {
+    if (!map.base || map.desc_stride < 40u || idx >= map.entry_count) return false;
+    const u8* d = map.base + idx * map.desc_stride;
+    out_type = read_le32(d + 0u);
+    out_start = read_le64(d + 8u);
+    const u64 pages = read_le64(d + 24u);
+    out_attr = read_le64(d + 32u);
+    if (pages == 0u) return false;
+    if (pages > (Limits<u64>::kMax - out_start) / as<u64>(kPageSize)) {
+        out_end = Limits<u64>::kMax;
+    } else {
+        out_end = out_start + pages * as<u64>(kPageSize);
+    }
+    return out_end > out_start;
+}
+
+[[nodiscard]] u64 alloc_zero_table() noexcept {
+    if (!g_pt_pool) return 0u;
+    const u64 pa = g_pt_pool->alloc_page();
+    if (pa == 0u) return 0u;
+    mem_zero(table_virt(pa), kPageSize);
+    return pa;
+}
+
+[[nodiscard]] usize pt_index(u64 va, u32 level) noexcept {
+    const u32 shift = 12u + (3u - level) * 9u;
+    return as<usize>((va >> shift) & 0x1FFu);
+}
+
+void invlpg(u64 va) noexcept {
+    asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+}
+
+[[nodiscard]] u64 encode_4k_flags(PagePerms perms) noexcept {
+    u64 f = kPtePresent;
+    if (perms.writable) f |= kPteWrite;
+    if (perms.user) f |= kPteUser;
+    if (perms.global) f |= kPteGlobal;
+    if (!perms.executable) f |= kPteNx;
+    switch (perms.cache) {
+    case CacheMode::WriteBack:
+        break;
+    case CacheMode::WriteCombining:
+        f |= kPtePat4k; // PA4 = 0x01 (WC)
+        break;
+    case CacheMode::DeviceMmio:
+        f |= kPtePcd | kPtePwt; // UC
+        break;
+    }
+    return f;
+}
+
+[[nodiscard]] u64 encode_2m_flags(PagePerms perms) noexcept {
+    u64 f = kPtePresent | kPtePs;
+    if (perms.writable) f |= kPteWrite;
+    if (perms.user) f |= kPteUser;
+    if (perms.global) f |= kPteGlobal;
+    if (!perms.executable) f |= kPteNx;
+    switch (perms.cache) {
+    case CacheMode::WriteBack:
+        break;
+    case CacheMode::WriteCombining:
+        f |= kPtePat2m; // PA4 = 0x01 (WC)
+        break;
+    case CacheMode::DeviceMmio:
+        f |= kPtePcd | kPtePwt; // UC
+        break;
+    }
+    return f;
+}
+
+[[nodiscard]] PagePerms decode_x86_perms(u64 entry, bool is_2m) noexcept {
+    PagePerms perms{};
+    perms.readable = true;
+    perms.writable = (entry & kPteWrite) != 0u;
+    perms.executable = (entry & kPteNx) == 0u;
+    perms.user = (entry & kPteUser) != 0u;
+    perms.global = (entry & kPteGlobal) != 0u;
+    const bool pat = (entry & (is_2m ? kPtePat2m : kPtePat4k)) != 0u;
+    const bool pcd = (entry & kPtePcd) != 0u;
+    const bool pwt = (entry & kPtePwt) != 0u;
+    if (pcd || pwt) {
+        perms.cache = CacheMode::DeviceMmio;
+    } else if (pat) {
+        perms.cache = CacheMode::WriteCombining;
+    } else {
+        perms.cache = CacheMode::WriteBack;
+    }
+    return perms;
+}
+
+[[nodiscard]] Error split_pd_2m_entry(u64* pd, usize pd_idx) noexcept {
+    const u64 pde = pd[pd_idx];
+    if ((pde & (kPtePresent | kPtePs)) != (kPtePresent | kPtePs)) {
+        return Error::ok();
+    }
+    const u64 pt_phys = alloc_zero_table();
+    if (pt_phys == 0u) {
+        return Error{ErrorCode::OutOfRange, 0};
+    }
+    const u64 pa_base = pde & 0x000FFFFFFFE00000ULL;
+    u64 pte_flags = kPtePresent;
+    if ((pde & kPteWrite) != 0u) pte_flags |= kPteWrite;
+    if ((pde & kPteUser) != 0u) pte_flags |= kPteUser;
+    if ((pde & kPtePwt) != 0u) pte_flags |= kPtePwt;
+    if ((pde & kPtePcd) != 0u) pte_flags |= kPtePcd;
+    if ((pde & kPteGlobal) != 0u) pte_flags |= kPteGlobal;
+    if ((pde & kPteNx) != 0u) pte_flags |= kPteNx;
+    if ((pde & kPtePat2m) != 0u) pte_flags |= kPtePat4k;
+    u64* pt = table_virt(pt_phys);
+    for (usize i = 0u; i < 512u; ++i) {
+        pt[i] = (pa_base + as<u64>(i) * as<u64>(kPageSize)) | pte_flags;
+    }
+    pd[pd_idx] = pt_phys | kPtePresent | kPteWrite | (pde & kPteUser);
+    return Error::ok();
+}
+
+[[nodiscard]] Error map_2m_page(u64 va, u64 pa, PagePerms perms) noexcept {
+    if (!perms.is_wx_valid()) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    u64 cur_phys = g_pml4_phys;
+    for (u32 lvl = 0u; lvl < 2u; ++lvl) {
+        u64* tbl = table_virt(cur_phys);
+        const usize idx = pt_index(va, lvl);
+        if ((tbl[idx] & kPtePresent) == 0u) {
+            const u64 next = alloc_zero_table();
+            if (next == 0u) return Error{ErrorCode::OutOfRange, 0};
+            tbl[idx] = next | kPtePresent | kPteWrite;
+            cur_phys = next;
+        } else {
+            cur_phys = tbl[idx] & kPteAddrMask;
+        }
+    }
+    table_virt(cur_phys)[pt_index(va, 2u)] = (pa & 0x000FFFFFFFE00000ULL) | encode_2m_flags(perms);
+    return Error::ok();
+}
+
+[[nodiscard]] Error map_4k_page(u64 va, u64 pa, PagePerms perms) noexcept {
+    if (!perms.is_wx_valid()) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if ((va & as<u64>(kPageMask)) != 0u || (pa & as<u64>(kPageMask)) != 0u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    u64 cur_phys = g_pml4_phys;
+    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+        u64* tbl = table_virt(cur_phys);
+        const usize idx = pt_index(va, lvl);
+        u64 entry = tbl[idx];
+        if ((entry & kPtePresent) == 0u) {
+            const u64 next = alloc_zero_table();
+            if (next == 0u) return Error{ErrorCode::OutOfRange, 0};
+            tbl[idx] = next | kPtePresent | kPteWrite;
+            cur_phys = next;
+        } else if (lvl == 2u && (entry & kPtePs) != 0u) {
+            const Error s_err = split_pd_2m_entry(tbl, idx);
+            if (s_err.is_err()) return s_err;
+            entry = tbl[idx];
+            cur_phys = entry & kPteAddrMask;
+        } else {
+            cur_phys = entry & kPteAddrMask;
+        }
+    }
+    table_virt(cur_phys)[pt_index(va, 3u)] = (pa & kPteAddrMask) | encode_4k_flags(perms);
+    return Error::ok();
+}
+
+[[nodiscard]] Error apply_pe_wx(const X86PeImageRange& pe) noexcept {
+    if (pe.image_base == 0u || pe.image_size < as<u64>(kPageSize)) {
+        return Error::ok();
+    }
+    const u8* img = reinterpret_cast<const u8*>(as<usize>(pe.image_base));
+    if (img[0] != 'M' || img[1] != 'Z') {
+        return Error::ok();
+    }
+    const usize pe_off = as<usize>(read_le32(img + 0x3Cu));
+    if (pe_off >= pe.image_size || pe.image_size - pe_off < 24u) {
+        return Error::ok();
+    }
+    if (img[pe_off + 0u] != 'P' || img[pe_off + 1u] != 'E' ||
+        img[pe_off + 2u] != 0u || img[pe_off + 3u] != 0u) {
+        return Error::ok();
+    }
+    const u16 num_sections = read_le16(img + pe_off + 6u);
+    const u16 opt_hdr_size = read_le16(img + pe_off + 20u);
+    const usize sec_table_off = pe_off + 24u + as<usize>(opt_hdr_size);
+    if (sec_table_off >= pe.image_size ||
+        as<u64>(num_sections) * 40u > pe.image_size - as<u64>(sec_table_off)) {
+        return Error::ok();
+    }
+
+    // First pass: find lowest non-zero section RVA to mark PE headers Read-Only.
+    u32 first_sec_rva = Limits<u32>::kMax;
+    for (u16 s = 0u; s < num_sections; ++s) {
+        const u8* sh = img + sec_table_off + as<usize>(s) * 40u;
+        const u32 rva = read_le32(sh + 12u);
+        if (rva > 0u && rva < first_sec_rva) {
+            first_sec_rva = rva;
+        }
+    }
+    if (first_sec_rva != Limits<u32>::kMax && first_sec_rva > 0u) {
+        const u64 hdr_s = align_down_page_u64(pe.image_base);
+        const u64 hdr_e = align_down_page_u64(pe.image_base + as<u64>(first_sec_rva));
+        for (u64 pa = hdr_s; pa < hdr_e; pa += as<u64>(kPageSize)) {
+            const Error e = map_4k_page(pa, pa, PagePerms::kernel_ro(CacheMode::WriteBack));
+            if (e.is_err()) return e;
+        }
+    }
+
+    // Second pass: apply strict W^X per PE section.
+    for (u16 s = 0u; s < num_sections; ++s) {
+        const u8* sh = img + sec_table_off + as<usize>(s) * 40u;
+        const u32 vsize = read_le32(sh + 8u);
+        const u32 rva = read_le32(sh + 12u);
+        const u32 raw_size = read_le32(sh + 16u);
+        const u32 chars = read_le32(sh + 36u);
+        const u32 span = (vsize != 0u) ? vsize : raw_size;
+        if (span == 0u) continue;
+        if (as<u64>(rva) >= pe.image_size) continue;
+        const u64 clamped_span = (as<u64>(span) > pe.image_size - as<u64>(rva))
+                                     ? (pe.image_size - as<u64>(rva))
+                                     : as<u64>(span);
+        const u64 sec_s = align_down_page_u64(pe.image_base + as<u64>(rva));
+        const u64 sec_e = align_up_page_u64(pe.image_base + as<u64>(rva) + clamped_span);
+
+        PagePerms perms = PagePerms::kernel_ro(CacheMode::WriteBack);
+        if ((chars & 0x20000000u) != 0u) {
+            perms = PagePerms::kernel_rx();
+        } else if ((chars & 0x80000000u) != 0u) {
+            perms = PagePerms::kernel_rw(CacheMode::WriteBack);
+        }
+        for (u64 pa = sec_s; pa < sec_e; pa += as<u64>(kPageSize)) {
+            const Error e = map_4k_page(pa, pa, perms);
+            if (e.is_err()) return e;
+        }
+    }
+    return Error::ok();
+}
+
+} // namespace
+
+bool x86_64_try_recover_fault_probe(u64 vector, u64 fault_addr, u64& rip) noexcept {
+    if (g_probe_active == 0u || vector != 14u || rip != g_probe_insn_rip) {
+        return false;
+    }
+    g_probe_faulted = true;
+    g_probe_far = fault_addr;
+    rip = g_probe_resume_rip;
+    return true;
+}
+
+Error x86_64_init_mmu(PageBitmapAllocator& pages,
+                      const X86EfiMemMapView& mem_map,
+                      const X86PeImageRange& kernel_pe,
+                      const FramebufferInfo* fb) noexcept {
+    // 1. Enable IA32_EFER.NXE before loading CR3 with any NX bits set.
+    wrmsr(kMsrEfer, rdmsr(kMsrEfer) | (1ULL << 11));
+
+    // 2. Program IA32_PAT: keep PA0=WB(6), PA1=WT(4), PA2=UC-(7), PA3=UC(0); set PA4=WC(1).
+    u64 pat = rdmsr(kMsrPat);
+    pat &= ~(0xFFULL << 32);
+    pat |= (0x01ULL << 32);
+    wrmsr(kMsrPat, pat);
+
+    g_pt_pool = &pages;
+    g_pml4_phys = alloc_zero_table();
+    if (g_pml4_phys == 0u) {
+        return Error{ErrorCode::OutOfRange, 0};
+    }
+
+    constexpr u64 kBlock2M = 2ULL * 1024ULL * 1024ULL;
+    constexpr u64 kLow4G = 0x100000000ULL;
+
+    u64 max_wb_end = 0u;
+    for (usize i = 0u; i < mem_map.entry_count; ++i) {
+        u32 type = 0u;
+        u64 d_start = 0u;
+        u64 d_end = 0u;
+        u64 attr = 0u;
+        if (!desc_bounds(mem_map, i, type, d_start, d_end, attr)) continue;
+        if (is_wb_desc(type, attr) && d_end > max_wb_end) {
+            max_wb_end = d_end;
+        }
+    }
+    const u64 raw_end = (max_wb_end > kLow4G) ? max_wb_end : kLow4G;
+    const u64 cover_end = (raw_end + (kBlock2M - 1u)) & ~(kBlock2M - 1u);
+
+    // 3. Default all low 4 GiB physical space in HHDM to Uncached DeviceMmio (RW + NX).
+    //    This guarantees PCIe ECAM, IOAPIC, HPET, LAPIC, and MMIO holes are never cached as WB RAM.
+    for (u64 pa = 0u; pa < kLow4G; pa += kBlock2M) {
+        const Error e = map_2m_page(kHhdmOffset + pa, pa, PagePerms::kernel_rw(CacheMode::DeviceMmio));
+        if (e.is_err()) return e;
+    }
+
+    // 4. Overlay WB RAM / ACPI regions from the UEFI memory map (strictly RW + NX in both HHDM and lower-half).
+    for (u64 blk = 0u; blk < cover_end; blk += kBlock2M) {
+        const u64 blk_end = blk + kBlock2M;
+        bool has_wb = false;
+        bool has_mmio = false;
+        for (usize i = 0u; i < mem_map.entry_count; ++i) {
+            u32 type = 0u;
+            u64 d_start = 0u;
+            u64 d_end = 0u;
+            u64 attr = 0u;
+            if (!desc_bounds(mem_map, i, type, d_start, d_end, attr)) continue;
+            if (!range_overlaps(blk, blk_end, d_start, d_end)) continue;
+            if (is_mmio_desc(type)) {
+                has_mmio = true;
+            } else if (is_wb_desc(type, attr)) {
+                has_wb = true;
+            }
+        }
+        if (!has_wb) {
+            continue;
+        }
+        if (!has_mmio) {
+            const Error hh_err = map_2m_page(kHhdmOffset + blk, blk, PagePerms::kernel_rw(CacheMode::WriteBack));
+            if (hh_err.is_err()) return hh_err;
+            if (blk == 0u) {
+                // Split [0 .. 2 MiB) into 4 KiB pages with Page 0x0 UNMAPPED (nullptr trap!).
+                for (u64 pa = as<u64>(kPageSize); pa < kBlock2M; pa += as<u64>(kPageSize)) {
+                    const Error e = map_4k_page(pa, pa, PagePerms::kernel_rw(CacheMode::WriteBack));
+                    if (e.is_err()) return e;
+                }
+            } else {
+                const Error id_err = map_2m_page(blk, blk, PagePerms::kernel_rw(CacheMode::WriteBack));
+                if (id_err.is_err()) return id_err;
+            }
+        } else {
+            // Mixed RAM/MMIO 2 MiB block: refine at 4 KiB granularity.
+            for (u64 pa = blk; pa < blk_end; pa += as<u64>(kPageSize)) {
+                const u64 pa_end = pa + as<u64>(kPageSize);
+                bool page_wb = false;
+                bool page_mmio = false;
+                for (usize i = 0u; i < mem_map.entry_count; ++i) {
+                    u32 type = 0u;
+                    u64 d_start = 0u;
+                    u64 d_end = 0u;
+                    u64 attr = 0u;
+                    if (!desc_bounds(mem_map, i, type, d_start, d_end, attr)) continue;
+                    if (!range_overlaps(pa, pa_end, d_start, d_end)) continue;
+                    if (is_mmio_desc(type)) {
+                        page_mmio = true;
+                    } else if (is_wb_desc(type, attr)) {
+                        page_wb = true;
+                    }
+                }
+                if (page_wb && !page_mmio) {
+                    const Error hh_err = map_4k_page(kHhdmOffset + pa, pa, PagePerms::kernel_rw(CacheMode::WriteBack));
+                    if (hh_err.is_err()) return hh_err;
+                    if (pa != 0u) {
+                        const Error id_err = map_4k_page(pa, pa, PagePerms::kernel_rw(CacheMode::WriteBack));
+                        if (id_err.is_err()) return id_err;
+                    }
+                } else {
+                    const Error hh_err = map_4k_page(kHhdmOffset + pa, pa, PagePerms::kernel_rw(CacheMode::DeviceMmio));
+                    if (hh_err.is_err()) return hh_err;
+                }
+            }
+        }
+    }
+
+    // 5. Enforce strict per-section PE/COFF W^X on the loaded BOOTX64.EFI image in lower-half.
+    const Error pe_err = apply_pe_wx(kernel_pe);
+    if (pe_err.is_err()) return pe_err;
+
+    // 6. Mark GOP framebuffer in HHDM as Write-Combining (2 MiB aligned slices).
+    if (fb && fb->is_valid()) {
+        const u64 fb_start = fb->phys_base & ~(kBlock2M - 1u);
+        const u64 fb_end = (fb->phys_base + as<u64>(fb->byte_size()) + (kBlock2M - 1u)) & ~(kBlock2M - 1u);
+        for (u64 pa = fb_start; pa < fb_end; pa += kBlock2M) {
+            const Error e = map_2m_page(kHhdmOffset + pa, pa, PagePerms::kernel_rw(CacheMode::WriteCombining));
+            if (e.is_err()) return e;
+        }
+    }
+
+    // 7. Load CR3 and enable CR0.WP (bit 16) so Ring 0 enforces Read-Only W^X pages.
+    u64 cr0 = 0u;
+    asm volatile(
+        "mov %1, %%cr3\n"
+        "mov %%cr0, %0\n"
+        "or $(1 << 16), %0\n"
+        "mov %0, %%cr0\n"
+        : "=&r"(cr0)
+        : "r"(g_pml4_phys)
+        : "memory"
+    );
+
+    g_mmu_ready = true;
+    return Error::ok();
+}
+
+Error x86_64_ensure_mmio_uc(u64 phys_addr, usize byte_len) noexcept {
+    if (!g_mmu_ready || phys_addr == 0u || byte_len == 0u) {
+        return Error::ok();
+    }
+    constexpr u64 kBlock2M = 2ULL * 1024ULL * 1024ULL;
+    const u64 s_pa = align_down_page_u64(phys_addr);
+    const u64 end_raw = (as<u64>(byte_len) > Limits<u64>::kMax - phys_addr)
+                            ? Limits<u64>::kMax
+                            : (phys_addr + as<u64>(byte_len));
+    const u64 e_pa = align_up_page_u64(end_raw);
+    const PagePerms mmio_perms = PagePerms::kernel_rw(CacheMode::DeviceMmio);
+
+    u64 pa = s_pa;
+    while (pa < e_pa) {
+        const u64 va = kHhdmOffset + pa;
+        const bool aligned_2m = (pa & (kBlock2M - 1u)) == 0u;
+        if (aligned_2m && (e_pa - pa) >= kBlock2M) {
+            if (const auto q = mmu_query_perms(va); q.has_value() && q->cache == CacheMode::DeviceMmio && !q->executable) {
+                pa += kBlock2M;
+                continue;
+            }
+            const Error e = map_2m_page(va, pa, mmio_perms);
+            if (e.is_err()) return e;
+            invlpg(va);
+            pa += kBlock2M;
+            continue;
+        }
+        if (const auto q = mmu_query_perms(va); q.has_value() && q->cache == CacheMode::DeviceMmio && !q->executable) {
+            pa += as<u64>(kPageSize);
+            continue;
+        }
+        const Error e = map_4k_page(va, pa, mmio_perms);
+        if (e.is_err()) return e;
+        invlpg(va);
+        pa += as<u64>(kPageSize);
+    }
+    return Error::ok();
+}
+
+bool mmu_is_active() noexcept { return g_mmu_ready; }
+
+void* phys_to_virt(u64 phys_addr) noexcept {
+    return reinterpret_cast<void*>(as<usize>(kHhdmOffset + phys_addr));
+}
+
+u64 virt_to_phys_hhdm(const void* virt_addr) noexcept {
+    const u64 va = as<u64>(reinterpret_cast<usize>(virt_addr));
+    if (va >= kHhdmOffset && va < kHhdmLimit) {
+        return va - kHhdmOffset;
+    }
+    return 0u;
+}
+
+Error mmu_map_page(u64 virt_addr, u64 phys_addr, PagePerms perms) noexcept {
+    if (!g_mmu_ready) return Error{ErrorCode::InvalidArgument, 0};
+    const Error e = map_4k_page(virt_addr, phys_addr, perms);
+    if (e.is_ok()) invlpg(virt_addr);
+    return e;
+}
+
+Error mmu_unmap_page(u64 virt_addr) noexcept {
+    if (!g_mmu_ready || (virt_addr & as<u64>(kPageMask)) != 0u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    u64 cur_phys = g_pml4_phys;
+    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+        u64* tbl = table_virt(cur_phys);
+        const usize idx = pt_index(virt_addr, lvl);
+        u64 entry = tbl[idx];
+        if ((entry & kPtePresent) == 0u) {
+            return Error{ErrorCode::NotFound, 0};
+        }
+        if (lvl == 2u && (entry & kPtePs) != 0u) {
+            const Error s_err = split_pd_2m_entry(tbl, idx);
+            if (s_err.is_err()) return s_err;
+            entry = tbl[idx];
+        }
+        cur_phys = entry & kPteAddrMask;
+    }
+    u64* pt = table_virt(cur_phys);
+    const usize idx = pt_index(virt_addr, 3u);
+    if ((pt[idx] & kPtePresent) == 0u) {
+        return Error{ErrorCode::NotFound, 0};
+    }
+    pt[idx] = 0u;
+    invlpg(virt_addr);
+    return Error::ok();
+}
+
+Error mmu_protect_page(u64 virt_addr, PagePerms perms) noexcept {
+    if (!g_mmu_ready || !perms.is_wx_valid() || (virt_addr & as<u64>(kPageMask)) != 0u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    u64 cur_phys = g_pml4_phys;
+    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+        u64* tbl = table_virt(cur_phys);
+        const usize idx = pt_index(virt_addr, lvl);
+        u64 entry = tbl[idx];
+        if ((entry & kPtePresent) == 0u) {
+            return Error{ErrorCode::NotFound, 0};
+        }
+        if (lvl == 2u && (entry & kPtePs) != 0u) {
+            const Error s_err = split_pd_2m_entry(tbl, idx);
+            if (s_err.is_err()) return s_err;
+            entry = tbl[idx];
+        }
+        cur_phys = entry & kPteAddrMask;
+    }
+    u64* pt = table_virt(cur_phys);
+    const usize idx = pt_index(virt_addr, 3u);
+    if ((pt[idx] & kPtePresent) == 0u) {
+        return Error{ErrorCode::NotFound, 0};
+    }
+    const u64 pa = pt[idx] & kPteAddrMask;
+    pt[idx] = pa | encode_4k_flags(perms);
+    invlpg(virt_addr);
+    return Error::ok();
+}
+
+Optional<u64> mmu_translate(u64 virt_addr) noexcept {
+    if (!g_mmu_ready) return kNullOpt;
+    u64 cur_phys = g_pml4_phys;
+    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+        const u64 entry = table_virt(cur_phys)[pt_index(virt_addr, lvl)];
+        if ((entry & kPtePresent) == 0u) return kNullOpt;
+        if (lvl == 2u && (entry & kPtePs) != 0u) {
+            constexpr u64 kMask2M = (2ULL * 1024ULL * 1024ULL) - 1u;
+            return (entry & (kPteAddrMask & ~kMask2M)) | (virt_addr & kMask2M);
+        }
+        cur_phys = entry & kPteAddrMask;
+    }
+    const u64 leaf = table_virt(cur_phys)[pt_index(virt_addr, 3u)];
+    if ((leaf & kPtePresent) == 0u) return kNullOpt;
+    return (leaf & kPteAddrMask) | (virt_addr & as<u64>(kPageMask));
+}
+
+Optional<PagePerms> mmu_query_perms(u64 virt_addr) noexcept {
+    if (!g_mmu_ready) return kNullOpt;
+    u64 cur_phys = g_pml4_phys;
+    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+        const u64 entry = table_virt(cur_phys)[pt_index(virt_addr, lvl)];
+        if ((entry & kPtePresent) == 0u) return kNullOpt;
+        if (lvl == 2u && (entry & kPtePs) != 0u) {
+            return decode_x86_perms(entry, true);
+        }
+        cur_phys = entry & kPteAddrMask;
+    }
+    const u64 leaf = table_virt(cur_phys)[pt_index(virt_addr, 3u)];
+    if ((leaf & kPtePresent) == 0u) return kNullOpt;
+    return decode_x86_perms(leaf, false);
+}
+
+FaultProbeResult mmu_probe_read_u8(u64 virt_addr) noexcept {
+    g_probe_faulted = false;
+    g_probe_far = 0u;
+    u8 val = 0u;
+    u64 tmp_ip = 0u;
+    asm volatile(
+        "leaq 1f(%%rip), %1\n"
+        "movq %1, (%2)\n"
+        "leaq 2f(%%rip), %1\n"
+        "movq %1, (%3)\n"
+        "movb $1, (%4)\n"
+        "1: movb (%5), %0\n"
+        "2: movb $0, (%4)\n"
+        : "+q"(val), "=&r"(tmp_ip)
+        : "r"(const_cast<u64*>(&g_probe_insn_rip)),
+          "r"(const_cast<u64*>(&g_probe_resume_rip)),
+          "r"(const_cast<u8*>(&g_probe_active)),
+          "r"(virt_addr)
+        : "memory"
+    );
+    return FaultProbeResult{g_probe_faulted, g_probe_far, val};
+}
+
+FaultProbeResult mmu_probe_write_u8(u64 virt_addr, u8 val) noexcept {
+    g_probe_faulted = false;
+    g_probe_far = 0u;
+    u64 tmp_ip = 0u;
+    asm volatile(
+        "leaq 1f(%%rip), %0\n"
+        "movq %0, (%1)\n"
+        "leaq 2f(%%rip), %0\n"
+        "movq %0, (%2)\n"
+        "movb $1, (%3)\n"
+        "1: movb %5, (%4)\n"
+        "2: movb $0, (%3)\n"
+        : "=&r"(tmp_ip)
+        : "r"(const_cast<u64*>(&g_probe_insn_rip)),
+          "r"(const_cast<u64*>(&g_probe_resume_rip)),
+          "r"(const_cast<u8*>(&g_probe_active)),
+          "r"(virt_addr),
+          "q"(val)
+        : "memory"
+    );
+    return FaultProbeResult{g_probe_faulted, g_probe_far, 0u};
+}
+
+} // namespace keel::bare

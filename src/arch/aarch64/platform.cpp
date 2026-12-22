@@ -1,10 +1,17 @@
 #include "keel/bare/arch.h"
+#include "keel/bare/fdt.h"
 #include "keel/bare/framebuffer.h"
+#include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
+#include "keel/bare/random.h"
+#include "keel/format.h"
 #include "keel/number.h"
 
 namespace keel::bare {
 void freestanding_init_heap(void* base, usize size_bytes) noexcept;
+Error aarch64_init_mmu(PageBitmapAllocator& pages, ArrayRef<MemRange> ram_ranges) noexcept;
+bool aarch64_try_recover_fault_probe(u64 esr, u64 far, u64& elr) noexcept;
+const FdtSummary& aarch64_fdt_summary() noexcept;
 } // namespace keel::bare
 
 extern "C" {
@@ -20,22 +27,39 @@ namespace keel::bare {
 
 namespace {
 
-constexpr usize kPl011Base = 0x09000000u; // QEMU -M virt PL011 UART
-constexpr usize kPl011Dr = kPl011Base + 0x00u;
-constexpr usize kPl011Fr = kPl011Base + 0x18u;
-constexpr u32 kPl011FrTxFull = 1u << 5;
+constexpr u64 kDefaultPl011Phys = 0x09000000ULL;
+constinit u64 g_pl011_phys = kDefaultPl011Phys;
 
-constexpr usize kBootHeapBytes = 4u * 1024u * 1024u;   // 4 MiB early C++ heap
-constexpr usize kBootPoolPages = 3072u;                 // 12 MiB physical page pool
+constexpr usize kBootHeapBytes = 4u * 1024u * 1024u;
+constexpr usize kBootPoolPages = 3072u; // 12 MiB physical page pool
 constexpr usize kBootBitmapWords = PageBitmapAllocator::required_bitmap_words(kBootPoolPages);
 
 alignas(64) u64 g_boot_bitmap[kBootBitmapWords]{};
 constinit PageBitmapAllocator g_boot_pages{};
+constinit FdtSummary g_fdt_summary{};
+
+struct AArch64TrapFrame {
+    u64 x0, x1, x2, x3, x4, x5, x6, x7;
+    u64 x8, x9, x10, x11, x12, x13, x14, x15;
+    u64 x16, x17, x18, x29, x30;
+    u64 elr;
+    u64 spsr;
+    u64 esr;
+    u64 far;
+    u64 vec_id;
+};
+
+[[nodiscard]] volatile u32* mmio32(u64 phys_addr) noexcept {
+    if (mmu_is_active()) {
+        return reinterpret_cast<volatile u32*>(as<usize>(kHhdmOffset + phys_addr));
+    }
+    return reinterpret_cast<volatile u32*>(as<usize>(phys_addr));
+}
 
 void uart_put_char(char c) noexcept {
-    volatile u32* fr = reinterpret_cast<volatile u32*>(kPl011Fr);
-    volatile u32* dr = reinterpret_cast<volatile u32*>(kPl011Dr);
-    while ((*fr & kPl011FrTxFull) != 0u) {
+    volatile u32* fr = mmio32(g_pl011_phys + 0x18u);
+    volatile u32* dr = mmio32(g_pl011_phys + 0x00u);
+    while ((*fr & (1u << 5)) != 0u) {
         cpu_relax();
     }
     *dr = as<u32>(as<u8>(c));
@@ -55,7 +79,178 @@ void run_global_constructors() noexcept {
     }
 }
 
+// ============================================================================
+// Hardware RNG: ARMv8.5-RNG (RNDR) with VirtIO-RNG MMIO fallback (v1 & v2)
+// ============================================================================
+bool try_arm_rndr(u64& out) noexcept {
+    u64 isar0 = 0u;
+    asm volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+    if (((isar0 >> 60) & 0xFu) == 0u) {
+        return false;
+    }
+    for (u32 i = 0u; i < 16u; ++i) {
+        u64 val = 0u;
+        u64 nzcv_ok = 0u;
+        asm volatile(
+            "mrs %0, s3_3_c2_c4_0\n"
+            "cset %1, ne\n"
+            : "=r"(val), "=r"(nzcv_ok)
+            :
+            : "cc"
+        );
+        if (nzcv_ok != 0u) {
+            out = val;
+            return true;
+        }
+    }
+    return false;
+}
+
+struct VirtqDesc {
+    u64 addr;
+    u32 len;
+    u16 flags;
+    u16 next;
+};
+
+struct VirtqAvail {
+    u16 flags;
+    u16 idx;
+    u16 ring[8];
+};
+
+struct VirtqUsedElem {
+    u32 id;
+    u32 len;
+};
+
+struct VirtqUsed {
+    u16 flags;
+    u16 idx;
+    VirtqUsedElem ring[8];
+};
+
+Error virtio_rng_read(MutByteRef out) noexcept {
+    constexpr u32 kVirtioMagic = 0x74726976u;
+    constexpr u32 kVirtioRngDeviceId = 4u;
+    constexpr u16 kQueueSize = 8u;
+
+    u64 dev_base = 0u;
+    u32 version = 0u;
+    for (usize i = 0u; i < g_fdt_summary.virtio_mmio_count; ++i) {
+        const u64 cand = g_fdt_summary.virtio_mmio_bases[i];
+        if (*mmio32(cand + 0x000u) == kVirtioMagic && *mmio32(cand + 0x008u) == kVirtioRngDeviceId) {
+            dev_base = cand;
+            version = *mmio32(cand + 0x004u);
+            break;
+        }
+    }
+    if (dev_base == 0u || (version != 1u && version != 2u)) {
+        return Error{ErrorCode::NotSupported, 0};
+    }
+
+    // Allocate 3 contiguous 4 KiB pages: [desc+avail], [used (4K aligned)], [entropy buffer].
+    const u64 q_phys = g_boot_pages.alloc_pages(3u, 1u);
+    if (q_phys == 0u) {
+        return Error{ErrorCode::OutOfRange, 0};
+    }
+    u8* q_virt = static_cast<u8*>(phys_to_virt(q_phys));
+    mem_zero(q_virt, 3u * kPageSize);
+
+    auto* desc = reinterpret_cast<VirtqDesc*>(q_virt);
+    auto* avail = reinterpret_cast<VirtqAvail*>(q_virt + sizeof(VirtqDesc) * kQueueSize);
+    auto* used = reinterpret_cast<VirtqUsed*>(q_virt + kPageSize);
+    u8* buf_virt = q_virt + 2u * kPageSize;
+    const u64 buf_phys = q_phys + 2u * kPageSize;
+
+    // Reset & initialize device.
+    *mmio32(dev_base + 0x070u) = 0u; // Status = 0
+    *mmio32(dev_base + 0x070u) = 1u; // ACKNOWLEDGE
+    *mmio32(dev_base + 0x070u) = 3u; // ACKNOWLEDGE | DRIVER
+
+    if (version == 1u) {
+        *mmio32(dev_base + 0x028u) = as<u32>(kPageSize); // GuestPageSize
+        *mmio32(dev_base + 0x020u) = 0u;                 // GuestFeatures
+    } else {
+        *mmio32(dev_base + 0x024u) = 0u;
+        *mmio32(dev_base + 0x020u) = 0u;
+        *mmio32(dev_base + 0x070u) = 11u; // | FEATURES_OK
+        const u32 st_after = *mmio32(dev_base + 0x070u);
+        if ((st_after & 8u) == 0u) {
+            *mmio32(dev_base + 0x070u) = 0u;
+            keel::discard(g_boot_pages.free_pages(q_phys, 3u));
+            return Error{ErrorCode::NotSupported, 0};
+        }
+    }
+
+    *mmio32(dev_base + 0x030u) = 0u; // QueueSel = 0
+    const u32 max_q = *mmio32(dev_base + 0x034u);
+    if (max_q < kQueueSize) {
+        *mmio32(dev_base + 0x070u) = 0u;
+        keel::discard(g_boot_pages.free_pages(q_phys, 3u));
+        return Error{ErrorCode::IoError, 0};
+    }
+    *mmio32(dev_base + 0x038u) = kQueueSize; // QueueNum
+
+    if (version == 1u) {
+        *mmio32(dev_base + 0x03Cu) = as<u32>(kPageSize); // QueueAlign
+        *mmio32(dev_base + 0x040u) = as<u32>(q_phys >> 12);
+    } else {
+        const u64 desc_pa = q_phys;
+        const u64 avail_pa = q_phys + sizeof(VirtqDesc) * kQueueSize;
+        const u64 used_pa = q_phys + kPageSize;
+        *mmio32(dev_base + 0x080u) = as<u32>(desc_pa & 0xFFFFFFFFULL);
+        *mmio32(dev_base + 0x084u) = as<u32>(desc_pa >> 32);
+        *mmio32(dev_base + 0x090u) = as<u32>(avail_pa & 0xFFFFFFFFULL);
+        *mmio32(dev_base + 0x094u) = as<u32>(avail_pa >> 32);
+        *mmio32(dev_base + 0x0A0u) = as<u32>(used_pa & 0xFFFFFFFFULL);
+        *mmio32(dev_base + 0x0A4u) = as<u32>(used_pa >> 32);
+        *mmio32(dev_base + 0x044u) = 1u; // QueueReady
+    }
+
+    *mmio32(dev_base + 0x070u) = (version == 1u) ? 7u : 15u; // DRIVER_OK
+
+    usize filled = 0u;
+    u16 next_avail = 0u;
+    while (filled < out.size()) {
+        const usize want = ((out.size() - filled) < kPageSize) ? (out.size() - filled) : kPageSize;
+        desc[0].addr = buf_phys;
+        desc[0].len = as<u32>(want);
+        desc[0].flags = 2u; // VRING_DESC_F_WRITE
+        desc[0].next = 0u;
+
+        avail->ring[next_avail % kQueueSize] = 0u;
+        asm volatile("dmb ish" ::: "memory");
+        ++next_avail;
+        avail->idx = next_avail;
+        asm volatile("dmb ish" ::: "memory");
+
+        *mmio32(dev_base + 0x050u) = 0u; // QueueNotify
+
+        u32 spins = 0u;
+        while (*static_cast<const volatile u16*>(&used->idx) != next_avail) {
+            cpu_relax();
+            if (++spins > 10000000u) {
+                *mmio32(dev_base + 0x070u) = 0u;
+                keel::discard(g_boot_pages.free_pages(q_phys, 3u));
+                return Error{ErrorCode::TimedOut, 0};
+            }
+        }
+        asm volatile("dmb ish" ::: "memory");
+        const usize got = as<usize>(used->ring[(next_avail - 1u) % kQueueSize].len);
+        const usize copy_n = (got > 0u && got <= want) ? got : want;
+        mem_copy(out.data() + filled, buf_virt, copy_n);
+        filled += copy_n;
+    }
+
+    *mmio32(dev_base + 0x070u) = 0u; // Reset cleanly
+    keel::discard(g_boot_pages.free_pages(q_phys, 3u));
+    return Error::ok();
+}
+
 } // namespace
+
+const FdtSummary& aarch64_fdt_summary() noexcept { return g_fdt_summary; }
 
 void console_write(StringRef text) noexcept {
     for (usize i = 0u; i < text.size(); ++i) {
@@ -79,6 +274,25 @@ u64 monotonic_freq_hz() noexcept {
     return val;
 }
 
+Error hw_random_bytes(MutByteRef out) noexcept {
+    if (out.empty()) return Error::ok();
+    u64 probe = 0u;
+    if (try_arm_rndr(probe)) {
+        usize pos = 0u;
+        while (pos < out.size()) {
+            u64 val = 0u;
+            if (!try_arm_rndr(val)) {
+                return Error{ErrorCode::IoError, 0};
+            }
+            const usize take = ((out.size() - pos) < 8u) ? (out.size() - pos) : 8u;
+            mem_copy(out.data() + pos, &val, take);
+            pos += take;
+        }
+        return Error::ok();
+    }
+    return virtio_rng_read(out);
+}
+
 [[noreturn]] void halt_forever() noexcept {
     for (;;) {
         asm volatile("wfe");
@@ -99,25 +313,68 @@ u64 monotonic_freq_hz() noexcept {
 
 } // namespace keel::bare
 
-extern "C" [[noreturn]] void bare_aarch64_exception(keel::u64 vec_id,
-                                                    keel::u64 esr,
-                                                    keel::u64 elr,
-                                                    keel::u64 far) noexcept {
+extern "C" void bare_aarch64_handle_exception(keel::bare::AArch64TrapFrame* frame) noexcept {
+    if (frame && keel::bare::aarch64_try_recover_fault_probe(frame->esr, frame->far, frame->elr)) {
+        return;
+    }
     char num[32]{};
     keel::bare::console_write("\n[KEEL-BARE] PANIC: AArch64 exception vec=");
-    keel::bare::console_write(keel::format_u64_to(vec_id, 10, false, keel::MutStringRef(num, sizeof(num))));
-    keel::bare::console_write(" esr=");
-    keel::bare::write_hex_u64(esr);
-    keel::bare::console_write(" elr=");
-    keel::bare::write_hex_u64(elr);
-    keel::bare::console_write(" far=");
-    keel::bare::write_hex_u64(far);
+    if (frame) {
+        keel::bare::console_write(
+            keel::format_u64_to(frame->vec_id, 10, false, keel::MutStringRef(num, sizeof(num)))
+        );
+        keel::bare::console_write(" esr=");
+        keel::bare::write_hex_u64(frame->esr);
+        keel::bare::console_write(" elr=");
+        keel::bare::write_hex_u64(frame->elr);
+        keel::bare::console_write(" far=");
+        keel::bare::write_hex_u64(frame->far);
+    }
     keel::bare::console_write("\n");
     keel::bare::qemu_exit(false);
 }
 
-extern "C" void bare_aarch64_entry() noexcept {
-    const keel::u64 heap_addr = keel::bare::align_up_page_u64(reinterpret_cast<keel::u64>(__heap_start));
+extern "C" void bare_aarch64_entry(keel::u64 dtb_phys) noexcept {
+    // 1. Parse DTB before initializing fine-grained MMU.
+    keel::usize dtb_size = 0u;
+    if (dtb_phys != 0u) {
+        const auto sz_res = keel::bare::fdt_total_size(reinterpret_cast<const void*>(keel::as<keel::usize>(dtb_phys)));
+        if (sz_res.is_ok()) {
+            dtb_size = sz_res.value();
+            const keel::ByteRef blob(reinterpret_cast<const keel::u8*>(keel::as<keel::usize>(dtb_phys)),
+                                     dtb_size);
+            const auto fdt_res = keel::bare::parse_fdt_summary(blob);
+            if (fdt_res.is_ok()) {
+                keel::bare::g_fdt_summary = fdt_res.value();
+                if (keel::bare::g_fdt_summary.pl011_base != 0u) {
+                    keel::bare::g_pl011_phys = keel::bare::g_fdt_summary.pl011_base;
+                }
+            }
+        }
+    }
+
+    const keel::bare::MemRange fallback_ram{0x40000000ULL, 128ULL * 1024ULL * 1024ULL};
+    const keel::ArrayRef<keel::bare::MemRange> ram_slice =
+        (keel::bare::g_fdt_summary.ram_range_count > 0u)
+            ? keel::ArrayRef<keel::bare::MemRange>(keel::bare::g_fdt_summary.ram_ranges.data(),
+                                                   keel::bare::g_fdt_summary.ram_range_count)
+            : keel::ArrayRef<keel::bare::MemRange>(&fallback_ram, 1u);
+    keel::u64 total_ram_bytes = 0u;
+    for (keel::usize i = 0u; i < ram_slice.size(); ++i) {
+        total_ram_bytes += ram_slice[i].size;
+    }
+
+    // 2. Initialize early heap and physical page pool, skipping over DTB if it overlaps.
+    keel::u64 heap_addr = keel::bare::align_up_page_u64(reinterpret_cast<keel::u64>(__heap_start));
+    const keel::u64 total_boot_bytes = keel::as<keel::u64>(keel::bare::kBootHeapBytes) +
+                                       keel::as<keel::u64>(keel::bare::kBootPoolPages) *
+                                           keel::as<keel::u64>(keel::bare::kPageSize);
+    if (dtb_phys != 0u && dtb_size > 0u) {
+        const keel::u64 dtb_end = keel::bare::align_up_page_u64(dtb_phys + keel::as<keel::u64>(dtb_size));
+        if (heap_addr < dtb_end && dtb_phys < heap_addr + total_boot_bytes) {
+            heap_addr = dtb_end;
+        }
+    }
     keel::bare::freestanding_init_heap(reinterpret_cast<void*>(keel::as<keel::usize>(heap_addr)),
                                        keel::bare::kBootHeapBytes);
 
@@ -132,8 +389,22 @@ extern "C" void bare_aarch64_entry() noexcept {
         keel::bare::qemu_exit(false);
     }
 
-    // Run global C++ constructors after early heap and page pool are live.
+    // 3. Switch from bootstrap block tables to fine-grained Higher-Half 4-level MMU (W^X + HHDM + Null trap).
+    const keel::Error mmu_err = keel::bare::aarch64_init_mmu(keel::bare::g_boot_pages, ram_slice);
+    if (mmu_err.is_err()) {
+        keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize AArch64 4-level MMU\n");
+        keel::bare::qemu_exit(false);
+    }
+
+    // 4. Run global C++ constructors after heap, page pool, and MMU are live.
     keel::bare::run_global_constructors();
+
+    keel::println("[KEEL-BARE] FDT: ram={}MiB cpus={} pl011=0x{:x} pcie_ecam=0x{:x} virtio_mmio={}",
+                  total_ram_bytes / (1024ULL * 1024ULL),
+                  keel::bare::g_fdt_summary.cpu_count,
+                  keel::bare::g_fdt_summary.pl011_base,
+                  keel::bare::g_fdt_summary.pcie_ecam_base,
+                  keel::bare::g_fdt_summary.virtio_mmio_count);
 
     const keel::i32 rc = bare_kernel_main(keel::bare::g_boot_pages, nullptr);
     keel::bare::qemu_exit(rc == 0);
