@@ -52,9 +52,10 @@ _start_code:
     eret
 
 .Lin_el1:
-    /* Enable FP/NEON instructions before entering any compiled C++ code. */
+    /* Enable FP/NEON instructions and clear TPIDR_EL1 before entering any compiled C++ code. */
     mov x0, #(3 << 20)
     msr cpacr_el1, x0
+    msr tpidr_el1, xzr
     isb
 
     /* Set up 64 KiB boot stack. */
@@ -146,10 +147,11 @@ _start_code:
     wfe
     b .Lhang
 
-/* Exception vector entry: saves TrapFrame on stack so fault probes can safely recover via eret. */
+/* Exception vector entry: allocates 816-byte TrapFrame (GPRs + sysregs + FPCR/FPSR + Q0..Q31). */
 .macro VEC_ENTRY id
     .balign 128
-    stp x0, x1, [sp, #-208]!
+    sub sp, sp, #816
+    stp x0, x1, [sp, #0]
     mov x0, #\id
     b .Lvec_common
 .endm
@@ -176,13 +178,13 @@ bare_aarch64_vectors:
     VEC_ENTRY 15
 
 .Lvec_common:
-    /* TrapFrame layout (208 bytes):
-     *   [0..15]:   orig x0, x1
-     *   [16..143]: x2..x17
-     *   [144..159]: x18, x29
-     *   [160..175]: x30, elr_el1
-     *   [176..191]: spsr_el1, esr_el1
-     *   [192..207]: far_el1, vec_id
+    /* TrapFrame layout (816 bytes, 16-byte aligned):
+     *   [0..239]:   x0..x29
+     *   [240..255]: x30, elr_el1
+     *   [256..271]: spsr_el1, esr_el1
+     *   [272..287]: far_el1, vec_id
+     *   [288..303]: fpcr, fpsr
+     *   [304..815]: q0..q31 (32 * 16 = 512 bytes)
      */
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -192,24 +194,73 @@ bare_aarch64_vectors:
     stp x12, x13, [sp, #96]
     stp x14, x15, [sp, #112]
     stp x16, x17, [sp, #128]
-    stp x18, x29, [sp, #144]
+    stp x18, x19, [sp, #144]
+    stp x20, x21, [sp, #160]
+    stp x22, x23, [sp, #176]
+    stp x24, x25, [sp, #192]
+    stp x26, x27, [sp, #208]
+    stp x28, x29, [sp, #224]
     mrs x2, elr_el1
-    stp x30, x2, [sp, #160]
+    stp x30, x2, [sp, #240]
     mrs x3, spsr_el1
     mrs x4, esr_el1
-    stp x3, x4, [sp, #176]
+    stp x3, x4, [sp, #256]
     mrs x5, far_el1
-    stp x5, x0, [sp, #192]
+    stp x5, x0, [sp, #272]
+    mrs x2, fpcr
+    mrs x3, fpsr
+    stp x2, x3, [sp, #288]
+
+    stp q0,  q1,  [sp, #304]
+    stp q2,  q3,  [sp, #336]
+    stp q4,  q5,  [sp, #368]
+    stp q6,  q7,  [sp, #400]
+    stp q8,  q9,  [sp, #432]
+    stp q10, q11, [sp, #464]
+    stp q12, q13, [sp, #496]
+    stp q14, q15, [sp, #528]
+    stp q16, q17, [sp, #560]
+    stp q18, q19, [sp, #592]
+    stp q20, q21, [sp, #624]
+    stp q22, q23, [sp, #656]
+    stp q24, q25, [sp, #688]
+    stp q26, q27, [sp, #720]
+    stp q28, q29, [sp, #752]
+    stp q30, q31, [sp, #784]
 
     mov x0, sp
     bl bare_aarch64_handle_exception
 
-    /* Restore updated ELR_EL1 / SPSR_EL1 and volatile registers on probe recovery. */
-    ldp x30, x2, [sp, #160]
+    ldp q0,  q1,  [sp, #304]
+    ldp q2,  q3,  [sp, #336]
+    ldp q4,  q5,  [sp, #368]
+    ldp q6,  q7,  [sp, #400]
+    ldp q8,  q9,  [sp, #432]
+    ldp q10, q11, [sp, #464]
+    ldp q12, q13, [sp, #496]
+    ldp q14, q15, [sp, #528]
+    ldp q16, q17, [sp, #560]
+    ldp q18, q19, [sp, #592]
+    ldp q20, q21, [sp, #624]
+    ldp q22, q23, [sp, #656]
+    ldp q24, q25, [sp, #688]
+    ldp q26, q27, [sp, #720]
+    ldp q28, q29, [sp, #752]
+    ldp q30, q31, [sp, #784]
+
+    ldp x2, x3, [sp, #288]
+    msr fpcr, x2
+    msr fpsr, x3
+    ldp x30, x2, [sp, #240]
     msr elr_el1, x2
-    ldr x3, [sp, #176]
+    ldr x3, [sp, #256]
     msr spsr_el1, x3
-    ldp x18, x29, [sp, #144]
+    ldp x28, x29, [sp, #224]
+    ldp x26, x27, [sp, #208]
+    ldp x24, x25, [sp, #192]
+    ldp x22, x23, [sp, #176]
+    ldp x20, x21, [sp, #160]
+    ldp x18, x19, [sp, #144]
     ldp x16, x17, [sp, #128]
     ldp x14, x15, [sp, #112]
     ldp x12, x13, [sp, #96]
@@ -218,5 +269,6 @@ bare_aarch64_vectors:
     ldp x6, x7, [sp, #48]
     ldp x4, x5, [sp, #32]
     ldp x2, x3, [sp, #16]
-    ldp x0, x1, [sp], #208
+    ldp x0, x1, [sp, #0]
+    add sp, sp, #816
     eret

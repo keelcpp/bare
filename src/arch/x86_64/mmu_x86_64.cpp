@@ -1,5 +1,6 @@
 #include "keel/bare/framebuffer.h"
 #include "keel/bare/mmu.h"
+#include "keel/bare/spinlock.h"
 #include "keel/memory.h"
 #include "mmu_x86_64_init.h"
 
@@ -25,6 +26,8 @@ constexpr u32 kMsrPat  = 0x00000277u;
 constinit bool g_mmu_ready = false;
 constinit u64 g_pml4_phys = 0u;
 constinit PageBitmapAllocator* g_pt_pool = nullptr;
+constinit IrqSpinLock g_mmu_lock{};
+constinit IrqSpinLock g_probe_lock{};
 
 volatile u8 g_probe_active = 0u;
 volatile bool g_probe_faulted = false;
@@ -487,10 +490,26 @@ Error x86_64_init_mmu(PageBitmapAllocator& pages,
     return Error::ok();
 }
 
+[[nodiscard]] Optional<PagePerms> query_perms_locked(u64 virt_addr) noexcept {
+    u64 cur_phys = g_pml4_phys;
+    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+        const u64 entry = table_virt(cur_phys)[pt_index(virt_addr, lvl)];
+        if ((entry & kPtePresent) == 0u) return kNullOpt;
+        if (lvl == 2u && (entry & kPtePs) != 0u) {
+            return decode_x86_perms(entry, true);
+        }
+        cur_phys = entry & kPteAddrMask;
+    }
+    const u64 leaf = table_virt(cur_phys)[pt_index(virt_addr, 3u)];
+    if ((leaf & kPtePresent) == 0u) return kNullOpt;
+    return decode_x86_perms(leaf, false);
+}
+
 Error x86_64_ensure_mmio_uc(u64 phys_addr, usize byte_len) noexcept {
     if (!g_mmu_ready || phys_addr == 0u || byte_len == 0u) {
         return Error::ok();
     }
+    IrqSpinLockGuard guard(g_mmu_lock);
     constexpr u64 kBlock2M = 2ULL * 1024ULL * 1024ULL;
     const u64 s_pa = align_down_page_u64(phys_addr);
     const u64 end_raw = (as<u64>(byte_len) > Limits<u64>::kMax - phys_addr)
@@ -504,7 +523,7 @@ Error x86_64_ensure_mmio_uc(u64 phys_addr, usize byte_len) noexcept {
         const u64 va = kHhdmOffset + pa;
         const bool aligned_2m = (pa & (kBlock2M - 1u)) == 0u;
         if (aligned_2m && (e_pa - pa) >= kBlock2M) {
-            if (const auto q = mmu_query_perms(va); q.has_value() && q->cache == CacheMode::DeviceMmio && !q->executable) {
+            if (const auto q = query_perms_locked(va); q.has_value() && q->cache == CacheMode::DeviceMmio && !q->executable) {
                 pa += kBlock2M;
                 continue;
             }
@@ -514,7 +533,7 @@ Error x86_64_ensure_mmio_uc(u64 phys_addr, usize byte_len) noexcept {
             pa += kBlock2M;
             continue;
         }
-        if (const auto q = mmu_query_perms(va); q.has_value() && q->cache == CacheMode::DeviceMmio && !q->executable) {
+        if (const auto q = query_perms_locked(va); q.has_value() && q->cache == CacheMode::DeviceMmio && !q->executable) {
             pa += as<u64>(kPageSize);
             continue;
         }
@@ -542,6 +561,7 @@ u64 virt_to_phys_hhdm(const void* virt_addr) noexcept {
 
 Error mmu_map_page(u64 virt_addr, u64 phys_addr, PagePerms perms) noexcept {
     if (!g_mmu_ready) return Error{ErrorCode::InvalidArgument, 0};
+    IrqSpinLockGuard guard(g_mmu_lock);
     const Error e = map_4k_page(virt_addr, phys_addr, perms);
     if (e.is_ok()) invlpg(virt_addr);
     return e;
@@ -551,6 +571,7 @@ Error mmu_unmap_page(u64 virt_addr) noexcept {
     if (!g_mmu_ready || (virt_addr & as<u64>(kPageMask)) != 0u) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
+    IrqSpinLockGuard guard(g_mmu_lock);
     u64 cur_phys = g_pml4_phys;
     for (u32 lvl = 0u; lvl < 3u; ++lvl) {
         u64* tbl = table_virt(cur_phys);
@@ -580,6 +601,7 @@ Error mmu_protect_page(u64 virt_addr, PagePerms perms) noexcept {
     if (!g_mmu_ready || !perms.is_wx_valid() || (virt_addr & as<u64>(kPageMask)) != 0u) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
+    IrqSpinLockGuard guard(g_mmu_lock);
     u64 cur_phys = g_pml4_phys;
     for (u32 lvl = 0u; lvl < 3u; ++lvl) {
         u64* tbl = table_virt(cur_phys);
@@ -608,6 +630,7 @@ Error mmu_protect_page(u64 virt_addr, PagePerms perms) noexcept {
 
 Optional<u64> mmu_translate(u64 virt_addr) noexcept {
     if (!g_mmu_ready) return kNullOpt;
+    IrqSpinLockGuard guard(g_mmu_lock);
     u64 cur_phys = g_pml4_phys;
     for (u32 lvl = 0u; lvl < 3u; ++lvl) {
         const u64 entry = table_virt(cur_phys)[pt_index(virt_addr, lvl)];
@@ -625,21 +648,12 @@ Optional<u64> mmu_translate(u64 virt_addr) noexcept {
 
 Optional<PagePerms> mmu_query_perms(u64 virt_addr) noexcept {
     if (!g_mmu_ready) return kNullOpt;
-    u64 cur_phys = g_pml4_phys;
-    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
-        const u64 entry = table_virt(cur_phys)[pt_index(virt_addr, lvl)];
-        if ((entry & kPtePresent) == 0u) return kNullOpt;
-        if (lvl == 2u && (entry & kPtePs) != 0u) {
-            return decode_x86_perms(entry, true);
-        }
-        cur_phys = entry & kPteAddrMask;
-    }
-    const u64 leaf = table_virt(cur_phys)[pt_index(virt_addr, 3u)];
-    if ((leaf & kPtePresent) == 0u) return kNullOpt;
-    return decode_x86_perms(leaf, false);
+    IrqSpinLockGuard guard(g_mmu_lock);
+    return query_perms_locked(virt_addr);
 }
 
 FaultProbeResult mmu_probe_read_u8(u64 virt_addr) noexcept {
+    IrqSpinLockGuard guard(g_probe_lock);
     g_probe_faulted = false;
     g_probe_far = 0u;
     u8 val = 0u;
@@ -663,6 +677,7 @@ FaultProbeResult mmu_probe_read_u8(u64 virt_addr) noexcept {
 }
 
 FaultProbeResult mmu_probe_write_u8(u64 virt_addr, u8 val) noexcept {
+    IrqSpinLockGuard guard(g_probe_lock);
     g_probe_faulted = false;
     g_probe_far = 0u;
     u64 tmp_ip = 0u;

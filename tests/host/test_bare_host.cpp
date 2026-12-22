@@ -124,6 +124,18 @@ void test_synthetic_fdt(keel::bare::tests::TestStats& st) {
     prop_reg22(0x4010000000ULL, 0x10000000ULL);
     push_be32(structs, 2u);
 
+    // /intc@8000000 (GICv2: GICD + GICC)
+    push_be32(structs, 1u); push_cstr_padded4(structs, "intc@8000000");
+    prop_str(s_compat, "arm,cortex-a15-gic");
+    push_be32(structs, 3u);
+    push_be32(structs, 32u); // 2 * (2 + 2) * 4
+    push_be32(structs, s_reg);
+    push_be32(structs, 0u); push_be32(structs, 0x08000000u);
+    push_be32(structs, 0u); push_be32(structs, 0x00010000u);
+    push_be32(structs, 0u); push_be32(structs, 0x08010000u);
+    push_be32(structs, 0u); push_be32(structs, 0x00010000u);
+    push_be32(structs, 2u);
+
     push_be32(structs, 2u); // end root
     push_be32(structs, 9u); // FDT_END
 
@@ -154,6 +166,7 @@ void test_synthetic_fdt(keel::bare::tests::TestStats& st) {
         st.check(f.pl011_base == 0x09000000ULL, "fdt.pl011");
         st.check(f.virtio_mmio_count == 1u && f.virtio_mmio_bases[0] == 0x0A000000ULL, "fdt.virtio");
         st.check(f.pcie_ecam_base == 0x4010000000ULL, "fdt.ecam");
+        st.check(f.gicd_base == 0x08000000ULL && f.gicc_base == 0x08010000ULL, "fdt.gicv2");
     }
 
     // Reject bad magic.

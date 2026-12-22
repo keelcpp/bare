@@ -75,6 +75,7 @@ struct NodeState {
     bool is_pl011 = false;
     bool is_pcie_ecam = false;
     bool is_virtio_mmio = false;
+    bool is_gic_v2 = false;
     bool has_reg = false;
     u64 reg_base = 0u;
     u64 reg_size = 0u;
@@ -218,6 +219,15 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
                 out.virtio_mmio_count < FdtSummary::kMaxVirtioMmio) {
                 out.virtio_mmio_bases[out.virtio_mmio_count++] = node.reg_base;
             }
+            if (node.is_gic_v2 && out.gicd_base == 0u) {
+                const u32 p_addr_cells = (depth >= 1u) ? stack[depth - 1u].addr_cells : 2u;
+                const u32 p_size_cells = (depth >= 1u) ? stack[depth - 1u].size_cells : 1u;
+                const usize entry_bytes = as<usize>(p_addr_cells + p_size_cells) * 4u;
+                if (entry_bytes > 0u && node.raw_reg.size() >= 2u * entry_bytes) {
+                    out.gicd_base = read_be_cells(node.raw_reg.data(), p_addr_cells);
+                    out.gicc_base = read_be_cells(node.raw_reg.data() + entry_bytes, p_addr_cells);
+                }
+            }
             continue;
         }
         if (token == kFdtProp) {
@@ -253,6 +263,11 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
                 if (compat_list_contains(prop_val, "arm,pl011")) cur.is_pl011 = true;
                 if (compat_list_contains(prop_val, "pci-host-ecam-generic")) cur.is_pcie_ecam = true;
                 if (compat_list_contains(prop_val, "virtio,mmio")) cur.is_virtio_mmio = true;
+                if (compat_list_contains(prop_val, "arm,cortex-a15-gic") ||
+                    compat_list_contains(prop_val, "arm,gic-400") ||
+                    compat_list_contains(prop_val, "arm,gic-v2")) {
+                    cur.is_gic_v2 = true;
+                }
             } else if (prop_name == "reg") {
                 cur.raw_reg = prop_val;
                 const u32 p_addr_cells = (depth >= 2u) ? stack[depth - 2u].addr_cells : 2u;

@@ -1,21 +1,27 @@
 #include "keel/bare/mmu.h"
+#include "keel/atomic.h"
 
 namespace keel::bare {
 
 namespace {
-constinit u64 g_kernel_vm_cursor = kKernelVmBase;
+constinit Atomic<u64> g_kernel_vm_cursor{kKernelVmBase};
 } // namespace
 
 u64 vm_reserve_range(usize page_count) noexcept {
     if (page_count == 0u) return 0u;
     const u64 bytes = as<u64>(page_count) * as<u64>(kPageSize);
     if (bytes / as<u64>(kPageSize) != as<u64>(page_count)) return 0u;
-    if (g_kernel_vm_cursor >= kKernelVmLimit || bytes > kKernelVmLimit - g_kernel_vm_cursor) {
-        return 0u;
+    u64 cur = g_kernel_vm_cursor.load(MemoryOrder::Relaxed);
+    for (;;) {
+        if (cur >= kKernelVmLimit || bytes > kKernelVmLimit - cur) {
+            return 0u;
+        }
+        if (g_kernel_vm_cursor.compare_exchange_weak(cur, cur + bytes,
+                                                     MemoryOrder::AcqRel,
+                                                     MemoryOrder::Relaxed)) {
+            return cur;
+        }
     }
-    const u64 va = g_kernel_vm_cursor;
-    g_kernel_vm_cursor += bytes;
-    return va;
 }
 
 #if defined(KEEL_FREESTANDING)

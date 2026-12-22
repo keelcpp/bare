@@ -5,12 +5,15 @@
 #include "keel/bare/acpi.h"
 #include "keel/bare/arch.h"
 #include "keel/bare/block_device.h"
+#include "keel/bare/cpu.h"
 #include "keel/bare/fdt.h"
 #include "keel/bare/framebuffer.h"
+#include "keel/bare/irq.h"
 #include "keel/bare/mmu.h"
 #include "keel/bare/net_device.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/random.h"
+#include "keel/bare/spinlock.h"
 #include "keel/format.h"
 #include "keel/hash_map.h"
 #include "keel/number.h"
@@ -209,6 +212,78 @@ inline void test_hw_rng(TestStats& st) noexcept {
     keel::println("[PASS] hw_random_bytes (32 bytes entropy verified)");
 }
 
+struct SyntheticIrqCtx {
+    TestStats* stats = nullptr;
+    u32 hits = 0u;
+};
+
+inline void synthetic_irq_handler(u32 irq_num, void* raw_ctx) noexcept {
+    auto* c = static_cast<SyntheticIrqCtx*>(raw_ctx);
+    if (!c || !c->stats) return;
+    c->stats->check(irq_num == 200u, "irq.handler_vec");
+    c->stats->check(in_irq_context(), "irq.handler_in_ctx");
+    c->stats->check(current_cpu().irq_depth == 1u, "irq.handler_depth_1");
+    ++c->hits;
+}
+
+inline void test_cpu_spinlock_irq_table(TestStats& st) noexcept {
+    CpuLocal& cpu = current_cpu();
+    st.check(cpu.self == &cpu, "cpu.self_ptr");
+    st.check(cpu.online, "cpu.online");
+    st.check(online_cpu_count() >= 1u, "cpu.online_count");
+    st.check(!in_irq_context(), "cpu.not_in_irq");
+
+    TicketSpinLock tlock;
+    st.check(!tlock.is_locked(), "spin.init_unlocked");
+    tlock.lock();
+    st.check(tlock.is_locked(), "spin.locked");
+    st.check(!tlock.try_lock(), "spin.trylock_busy");
+    tlock.unlock();
+    st.check(!tlock.is_locked(), "spin.unlocked");
+    st.check(tlock.try_lock(), "spin.trylock_ok");
+    tlock.unlock();
+
+    const bool was_enabled = local_irqs_enabled();
+    if (was_enabled) {
+        {
+            IrqGuard outer;
+            st.check(!local_irqs_enabled(), "irq.outer_disabled");
+            {
+                IrqGuard inner;
+                st.check(!local_irqs_enabled(), "irq.inner_disabled");
+            }
+            st.check(!local_irqs_enabled(), "irq.inner_restore_stays_disabled");
+        }
+        st.check(local_irqs_enabled(), "irq.outer_restore_enabled");
+
+        IrqSpinLock ilock;
+        {
+            IrqSpinLockGuard outer(ilock);
+            st.check(!local_irqs_enabled() && ilock.is_locked(), "irqlock.outer_held");
+            {
+                IrqGuard nested;
+                st.check(!local_irqs_enabled(), "irqlock.nested_disabled");
+            }
+            st.check(!local_irqs_enabled(), "irqlock.nested_stays_disabled");
+        }
+        st.check(local_irqs_enabled() && !ilock.is_locked(), "irqlock.released");
+    }
+
+    SyntheticIrqCtx ctx{&st, 0u};
+    st.check(irq_register(200u, &synthetic_irq_handler, &ctx).is_ok(), "irq.register");
+    st.check(irq_register(200u, &synthetic_irq_handler, &ctx).code == ErrorCode::AlreadyExists, "irq.dup_reject");
+    {
+        IrqGuard g;
+        st.check(irq_dispatch(200u), "irq.dispatch_ok");
+    }
+    st.check(ctx.hits == 1u, "irq.handler_hit");
+    st.check(!in_irq_context(), "irq.depth_restored");
+    st.check(irq_unregister(200u).is_ok(), "irq.unregister");
+    st.check(!irq_dispatch(200u), "irq.dispatch_after_unreg");
+
+    keel::println("[PASS] CpuLocal + TicketSpinLock + IrqSpinLock + IRQ dispatch table");
+}
+
 #if defined(KEEL_FREESTANDING)
 } // namespace keel::bare::tests
 
@@ -224,6 +299,7 @@ namespace keel::bare::tests {
 
 inline void test_higher_half_mmu(PageBitmapAllocator& pages, TestStats& st) noexcept {
     st.check(mmu_is_active(), "mmu.active");
+    const bool irqs_before_probes = local_irqs_enabled();
 
     // 1. Verify HHDM aliasing and RAM cacheability (WriteBack, RW+NX) on a fresh physical page.
     const u64 test_pa = pages.alloc_page();
@@ -295,6 +371,7 @@ inline void test_higher_half_mmu(PageBitmapAllocator& pages, TestStats& st) noex
         }
     }
 
+    st.check(local_irqs_enabled() == irqs_before_probes, "mmu.irqs_preserved_after_probes");
     keel::println("[PASS] Higher-Half MMU (HHDM, W^X, Null trap, Guard Pages, RO write trap)");
 }
 
@@ -304,6 +381,7 @@ inline void test_hw_discovery(TestStats& st) noexcept {
     st.check(fdt.ram_range_count >= 1u, "fdt.has_ram");
     st.check(fdt.cpu_count >= 1u, "fdt.has_cpu");
     st.check(fdt.pl011_base == 0x09000000ULL, "fdt.pl011_base");
+    st.check(fdt.gicd_base == 0x08000000ULL && fdt.gicc_base == 0x08010000ULL, "fdt.gicv2_bases");
     const auto pl_perms = mmu_query_perms(as<u64>(reinterpret_cast<usize>(phys_to_virt(fdt.pl011_base))));
     st.check(pl_perms.has_value() && pl_perms->cache == CacheMode::DeviceMmio && !pl_perms->executable,
              "fdt.pl011_device_mmio");
@@ -327,6 +405,30 @@ inline void test_hw_discovery(TestStats& st) noexcept {
     keel::println("[PASS] ACPI live discovery (cpus={} ecam=0x{:x})", acpi.cpu_count, acpi.pcie_ecam_phys);
 #endif
 }
+
+inline void test_live_timer_interrupts(TestStats& st) noexcept {
+    st.check(local_irqs_enabled(), "timer.irqs_enabled");
+    st.check(timer_freq_hz() == 1000u, "timer.freq_1000hz");
+
+    const u64 ticks0 = timer_tick_count();
+    const u64 irqs0 = current_cpu().irq_dispatched.load(MemoryOrder::Relaxed);
+    const u64 ns0 = monotonic_ns();
+
+    sleep_us(15000u);
+
+    const u64 ticks1 = timer_tick_count();
+    const u64 irqs1 = current_cpu().irq_dispatched.load(MemoryOrder::Relaxed);
+    const u64 ns1 = monotonic_ns();
+
+    st.check(ns1 >= ns0 + 15000000ULL, "timer.sleep_15ms_ns");
+    st.check(ticks1 > ticks0 && (ticks1 - ticks0) >= 3u, "timer.live_irq_ticks");
+    st.check(irqs1 > irqs0, "timer.irq_dispatched_advanced");
+
+    keel::println("[PASS] Live timer IRQs (ticks_delta={} irq_delta={} elapsed_us={})",
+                  ticks1 - ticks0,
+                  irqs1 - irqs0,
+                  (ns1 - ns0) / 1000ULL);
+}
 #endif
 
 inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
@@ -349,10 +451,12 @@ inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     test_loopback_net_device(st);
     test_framebuffer_helper(st);
     test_hw_rng(st);
+    test_cpu_spinlock_irq_table(st);
 
 #if defined(KEEL_FREESTANDING)
     test_higher_half_mmu(pages, st);
     test_hw_discovery(st);
+    test_live_timer_interrupts(st);
     const u64 t1 = monotonic_ticks();
     st.check(t1 >= t0, "clock.monotonic");
     st.check(freq > 0u, "clock.calibrated_freq");

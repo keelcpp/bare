@@ -1,5 +1,7 @@
 #include "keel/arena.h"
 #include "keel/bare/arch.h"
+#include "keel/bare/cpu.h"
+#include "keel/bare/spinlock.h"
 #include "keel/core.h"
 #include "keel/io.h"
 #include "keel/memory.h"
@@ -27,6 +29,8 @@ struct AllocHeader {
 u8* g_heap_base = nullptr;
 usize g_heap_size = 0u;
 FreeBlock* g_free_list = nullptr;
+constinit IrqSpinLock g_heap_lock{};
+constinit IrqSpinLock g_console_lock{};
 
 [[nodiscard]] bool is_pow2(usize value) noexcept {
     return value > 0u && (value & (value - 1u)) == 0u;
@@ -67,7 +71,7 @@ void insert_free_block(u8* raw_ptr, usize raw_size) noexcept {
     }
 }
 
-void* heap_alloc_impl(void*, usize size, usize align) noexcept {
+void* heap_alloc_locked(usize size, usize align) noexcept {
     if (!g_free_list || size == 0u) return nullptr;
     if (align != 0u && !is_pow2(align)) return nullptr;
     const usize eff_align = (align < kMinAllocAlign) ? kMinAllocAlign : align;
@@ -127,7 +131,12 @@ void* heap_alloc_impl(void*, usize size, usize align) noexcept {
     return nullptr;
 }
 
-void heap_free_impl(void*, void* ptr, usize /*size*/, usize /*align*/) noexcept {
+void* heap_alloc_impl(void*, usize size, usize align) noexcept {
+    IrqSpinLockGuard guard(g_heap_lock);
+    return heap_alloc_locked(size, align);
+}
+
+void heap_free_locked(void* ptr) noexcept {
     if (!ptr) return;
     const usize user_addr = reinterpret_cast<usize>(ptr);
     auto* hdr = reinterpret_cast<AllocHeader*>(user_addr - sizeof(AllocHeader));
@@ -137,17 +146,24 @@ void heap_free_impl(void*, void* ptr, usize /*size*/, usize /*align*/) noexcept 
     insert_free_block(raw_ptr, hdr->raw_size);
 }
 
-void* heap_realloc_impl(void* ctx, void* ptr, usize old_size, usize new_size, usize align) noexcept {
-    if (!ptr) return heap_alloc_impl(ctx, new_size, align);
+void heap_free_impl(void*, void* ptr, usize /*size*/, usize /*align*/) noexcept {
+    if (!ptr) return;
+    IrqSpinLockGuard guard(g_heap_lock);
+    heap_free_locked(ptr);
+}
+
+void* heap_realloc_impl(void*, void* ptr, usize old_size, usize new_size, usize align) noexcept {
+    IrqSpinLockGuard guard(g_heap_lock);
+    if (!ptr) return heap_alloc_locked(new_size, align);
     if (new_size == 0u) {
-        heap_free_impl(ctx, ptr, old_size, align);
+        heap_free_locked(ptr);
         return nullptr;
     }
-    void* next = heap_alloc_impl(ctx, new_size, align);
+    void* next = heap_alloc_locked(new_size, align);
     if (!next) return nullptr;
     const usize copy_n = (old_size < new_size) ? old_size : new_size;
     mem_copy(next, ptr, copy_n);
-    heap_free_impl(ctx, ptr, old_size, align);
+    heap_free_locked(ptr);
     return next;
 }
 
@@ -162,14 +178,13 @@ constinit Allocator* g_default_alloc = &g_system_alloc;
 constinit OomHandler g_oom_handler = nullptr;
 constinit void* g_oom_user_data = nullptr;
 
-// Ping-pong scratch arena slab size (lazily allocated from system_allocator on first use).
+// Ping-pong scratch arena slab size (lazily allocated per CPU from system_allocator on first use).
 constexpr usize kScratchSlotBytes = 64u * 1024u;
-constinit Arena* g_scratch_arena_0 = nullptr;
-constinit Arena* g_scratch_arena_1 = nullptr;
 
 } // namespace
 
 void freestanding_init_heap(void* base, usize size_bytes) noexcept {
+    IrqSpinLockGuard guard(g_heap_lock);
     const usize raw_start = reinterpret_cast<usize>(base);
     usize aligned_start = 0u;
     if (!try_align_up(raw_start, alignof(FreeBlock), aligned_start)) return;
@@ -181,6 +196,7 @@ void freestanding_init_heap(void* base, usize size_bytes) noexcept {
 }
 
 usize freestanding_heap_free_bytes() noexcept {
+    IrqSpinLockGuard guard(g_heap_lock);
     usize total = 0u;
     FreeBlock* cur = g_free_list;
     while (cur) {
@@ -270,15 +286,16 @@ void* arena_adapter_realloc(void* ctx, void* ptr, usize old_size, usize new_size
 
 void arena_adapter_free(void*, void*, usize, usize) noexcept {}
 
-alignas(Arena) u8 g_scratch_storage_0[sizeof(Arena)]{};
-alignas(Arena) u8 g_scratch_storage_1[sizeof(Arena)]{};
-
 void ensure_scratch_arenas() noexcept {
-    if (!bare::g_scratch_arena_0) {
-        bare::g_scratch_arena_0 = ::new (g_scratch_storage_0) Arena(bare::kScratchSlotBytes, system_allocator());
-    }
-    if (!bare::g_scratch_arena_1) {
-        bare::g_scratch_arena_1 = ::new (g_scratch_storage_1) Arena(bare::kScratchSlotBytes, system_allocator());
+    bare::IrqGuard irq_guard;
+    bare::CpuLocal& cpu = bare::current_cpu();
+    for (usize i = 0u; i < 2u; ++i) {
+        if (!cpu.scratch_arenas[i]) {
+            void* mem = system_allocator()->try_alloc_bytes(sizeof(Arena), alignof(Arena));
+            if (mem) {
+                cpu.scratch_arenas[i] = ::new (mem) Arena(bare::kScratchSlotBytes, system_allocator());
+            }
+        }
     }
 }
 
@@ -519,11 +536,10 @@ bool Arena::validate() const noexcept { return true; }
 
 ArenaTemp get_scratch(Arena* const* conflicts, usize conflict_count) noexcept {
     ensure_scratch_arenas();
-    if (!bare::g_scratch_arena_0 || !bare::g_scratch_arena_1) {
+    bare::CpuLocal& cpu = bare::current_cpu();
+    if (!cpu.scratch_arenas[0] || !cpu.scratch_arenas[1]) {
         return ArenaTemp{};
     }
-    // Lazy fallback: allocate small 16 KiB slab from system allocator on first call.
-    // Note: ArenaTemp rewinds on scope exit so repeated calls reuse the same slab.
     auto check_conflict = [&](const Arena* candidate) noexcept {
         if (!conflicts) return false;
         for (usize i = 0u; i < conflict_count; ++i) {
@@ -531,18 +547,19 @@ ArenaTemp get_scratch(Arena* const* conflicts, usize conflict_count) noexcept {
         }
         return false;
     };
-    Arena* chosen = bare::g_scratch_arena_0;
+    Arena* chosen = cpu.scratch_arenas[0];
     if (check_conflict(chosen)) {
-        chosen = bare::g_scratch_arena_1;
+        chosen = cpu.scratch_arenas[1];
     }
     return chosen->begin_temp();
 }
 
 ArenaTemp get_scratch(const Allocator* conflict_alloc) noexcept {
     ensure_scratch_arenas();
-    Arena* chosen = bare::g_scratch_arena_0;
+    bare::CpuLocal& cpu = bare::current_cpu();
+    Arena* chosen = cpu.scratch_arenas[0];
     if (conflict_alloc && chosen && chosen->allocator() == conflict_alloc) {
-        chosen = bare::g_scratch_arena_1;
+        chosen = cpu.scratch_arenas[1];
     }
     return chosen ? chosen->begin_temp() : ArenaTemp{};
 }
@@ -556,8 +573,14 @@ StackTrace capture_stack_trace(u32) noexcept { return StackTrace{}; }
 void format_stack_trace(ArrayRef<void* const>, FunctionRef<void(StringRef)>) noexcept {}
 
 Result<usize> stdin_read(MutByteRef) noexcept { return Error{ErrorCode::NotSupported, 0}; }
-void stdout_write(StringRef str) noexcept { bare::console_write(str); }
-void stderr_write(StringRef str) noexcept { bare::console_write(str); }
+void stdout_write(StringRef str) noexcept {
+    bare::IrqSpinLockGuard guard(bare::g_console_lock);
+    bare::console_write(str);
+}
+void stderr_write(StringRef str) noexcept {
+    bare::IrqSpinLockGuard guard(bare::g_console_lock);
+    bare::console_write(str);
+}
 void stdout_flush() noexcept {}
 void stderr_flush() noexcept {}
 bool is_tty(StdStream) noexcept { return true; }

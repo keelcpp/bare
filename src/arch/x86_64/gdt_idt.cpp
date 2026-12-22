@@ -5,6 +5,7 @@
 namespace keel::bare {
 
 bool x86_64_try_recover_fault_probe(u64 vector, u64 fault_addr, u64& rip) noexcept;
+void x86_64_handle_hw_irq(u32 vector) noexcept;
 
 namespace {
 
@@ -61,7 +62,8 @@ struct X86TrapFrame {
 alignas(16) u64 g_gdt[7]{};
 alignas(16) Tss64 g_tss{};
 alignas(16) IdtEntry g_idt[256]{};
-alignas(16) u8 g_ist1_stack[16384]{};
+alignas(16) u8 g_ist1_stack[16384]{}; // #DF (vector 8)
+alignas(16) u8 g_ist2_stack[16384]{}; // #NMI (vector 2)
 
 void set_idt_entry(usize vec, void (*handler)(), u8 ist, u8 type_attr) noexcept {
     const u64 addr = reinterpret_cast<u64>(handler);
@@ -89,40 +91,13 @@ void write_hex_u64(u64 val) noexcept {
 } // namespace
 
 extern "C" {
-void bare_x86_isr_0();
-void bare_x86_isr_1();
-void bare_x86_isr_2();
-void bare_x86_isr_3();
-void bare_x86_isr_4();
-void bare_x86_isr_5();
-void bare_x86_isr_6();
-void bare_x86_isr_7();
-void bare_x86_isr_8();
-void bare_x86_isr_9();
-void bare_x86_isr_10();
-void bare_x86_isr_11();
-void bare_x86_isr_12();
-void bare_x86_isr_13();
-void bare_x86_isr_14();
-void bare_x86_isr_15();
-void bare_x86_isr_16();
-void bare_x86_isr_17();
-void bare_x86_isr_18();
-void bare_x86_isr_19();
-void bare_x86_isr_20();
-void bare_x86_isr_21();
-void bare_x86_isr_22();
-void bare_x86_isr_23();
-void bare_x86_isr_24();
-void bare_x86_isr_25();
-void bare_x86_isr_26();
-void bare_x86_isr_27();
-void bare_x86_isr_28();
-void bare_x86_isr_29();
-void bare_x86_isr_30();
-void bare_x86_isr_31();
+extern void (*const bare_x86_isr_table[256])();
 
 void bare_x86_64_handle_exception(X86TrapFrame* frame) noexcept {
+    if (frame && frame->vector >= 32u) {
+        x86_64_handle_hw_irq(as<u32>(frame->vector));
+        return;
+    }
     const u64 cr2 = (frame && frame->vector == 14u) ? read_cr2() : 0u;
     if (frame && x86_64_try_recover_fault_probe(frame->vector, cr2, frame->rip)) {
         return;
@@ -160,39 +135,60 @@ asm(
     "    pushq $\\vec\n"
     "    jmp bare_x86_isr_common\n"
     ".endm\n"
-    "KEEL_ISR_NOERR 0\n"
-    "KEEL_ISR_NOERR 1\n"
-    "KEEL_ISR_NOERR 2\n"
-    "KEEL_ISR_NOERR 3\n"
-    "KEEL_ISR_NOERR 4\n"
-    "KEEL_ISR_NOERR 5\n"
-    "KEEL_ISR_NOERR 6\n"
-    "KEEL_ISR_NOERR 7\n"
-    "KEEL_ISR_ERR   8\n"
-    "KEEL_ISR_NOERR 9\n"
-    "KEEL_ISR_ERR   10\n"
-    "KEEL_ISR_ERR   11\n"
-    "KEEL_ISR_ERR   12\n"
-    "KEEL_ISR_ERR   13\n"
-    "KEEL_ISR_ERR   14\n"
-    "KEEL_ISR_NOERR 15\n"
-    "KEEL_ISR_NOERR 16\n"
-    "KEEL_ISR_ERR   17\n"
-    "KEEL_ISR_NOERR 18\n"
-    "KEEL_ISR_NOERR 19\n"
-    "KEEL_ISR_NOERR 20\n"
-    "KEEL_ISR_ERR   21\n"
-    "KEEL_ISR_NOERR 22\n"
-    "KEEL_ISR_NOERR 23\n"
-    "KEEL_ISR_NOERR 24\n"
-    "KEEL_ISR_NOERR 25\n"
-    "KEEL_ISR_NOERR 26\n"
-    "KEEL_ISR_NOERR 27\n"
-    "KEEL_ISR_NOERR 28\n"
-    "KEEL_ISR_ERR   29\n"
-    "KEEL_ISR_ERR   30\n"
-    "KEEL_ISR_NOERR 31\n"
+    ".macro KEEL_ISR_8 a b c d e f g h\n"
+    "KEEL_ISR_NOERR \\a\n"
+    "KEEL_ISR_NOERR \\b\n"
+    "KEEL_ISR_NOERR \\c\n"
+    "KEEL_ISR_NOERR \\d\n"
+    "KEEL_ISR_NOERR \\e\n"
+    "KEEL_ISR_NOERR \\f\n"
+    "KEEL_ISR_NOERR \\g\n"
+    "KEEL_ISR_NOERR \\h\n"
+    ".endm\n"
+    ".macro KEEL_PTR_8 a b c d e f g h\n"
+    ".quad bare_x86_isr_\\a, bare_x86_isr_\\b, bare_x86_isr_\\c, bare_x86_isr_\\d\n"
+    ".quad bare_x86_isr_\\e, bare_x86_isr_\\f, bare_x86_isr_\\g, bare_x86_isr_\\h\n"
+    ".endm\n"
+    // Exceptions 0..31
+    "KEEL_ISR_NOERR 0\n  KEEL_ISR_NOERR 1\n  KEEL_ISR_NOERR 2\n  KEEL_ISR_NOERR 3\n"
+    "KEEL_ISR_NOERR 4\n  KEEL_ISR_NOERR 5\n  KEEL_ISR_NOERR 6\n  KEEL_ISR_NOERR 7\n"
+    "KEEL_ISR_ERR   8\n  KEEL_ISR_NOERR 9\n  KEEL_ISR_ERR   10\n KEEL_ISR_ERR   11\n"
+    "KEEL_ISR_ERR   12\n KEEL_ISR_ERR   13\n KEEL_ISR_ERR   14\n KEEL_ISR_NOERR 15\n"
+    "KEEL_ISR_NOERR 16\n KEEL_ISR_ERR   17\n KEEL_ISR_NOERR 18\n KEEL_ISR_NOERR 19\n"
+    "KEEL_ISR_NOERR 20\n KEEL_ISR_ERR   21\n KEEL_ISR_NOERR 22\n KEEL_ISR_NOERR 23\n"
+    "KEEL_ISR_NOERR 24\n KEEL_ISR_NOERR 25\n KEEL_ISR_NOERR 26\n KEEL_ISR_NOERR 27\n"
+    "KEEL_ISR_NOERR 28\n KEEL_ISR_ERR   29\n KEEL_ISR_ERR   30\n KEEL_ISR_NOERR 31\n"
+    // Hardware / IPI / Spurious IRQs 32..255
+    "KEEL_ISR_8 32  33  34  35  36  37  38  39\n"
+    "KEEL_ISR_8 40  41  42  43  44  45  46  47\n"
+    "KEEL_ISR_8 48  49  50  51  52  53  54  55\n"
+    "KEEL_ISR_8 56  57  58  59  60  61  62  63\n"
+    "KEEL_ISR_8 64  65  66  67  68  69  70  71\n"
+    "KEEL_ISR_8 72  73  74  75  76  77  78  79\n"
+    "KEEL_ISR_8 80  81  82  83  84  85  86  87\n"
+    "KEEL_ISR_8 88  89  90  91  92  93  94  95\n"
+    "KEEL_ISR_8 96  97  98  99  100 101 102 103\n"
+    "KEEL_ISR_8 104 105 106 107 108 109 110 111\n"
+    "KEEL_ISR_8 112 113 114 115 116 117 118 119\n"
+    "KEEL_ISR_8 120 121 122 123 124 125 126 127\n"
+    "KEEL_ISR_8 128 129 130 131 132 133 134 135\n"
+    "KEEL_ISR_8 136 137 138 139 140 141 142 143\n"
+    "KEEL_ISR_8 144 145 146 147 148 149 150 151\n"
+    "KEEL_ISR_8 152 153 154 155 156 157 158 159\n"
+    "KEEL_ISR_8 160 161 162 163 164 165 166 167\n"
+    "KEEL_ISR_8 168 169 170 171 172 173 174 175\n"
+    "KEEL_ISR_8 176 177 178 179 180 181 182 183\n"
+    "KEEL_ISR_8 184 185 186 187 188 189 190 191\n"
+    "KEEL_ISR_8 192 193 194 195 196 197 198 199\n"
+    "KEEL_ISR_8 200 201 202 203 204 205 206 207\n"
+    "KEEL_ISR_8 208 209 210 211 212 213 214 215\n"
+    "KEEL_ISR_8 216 217 218 219 220 221 222 223\n"
+    "KEEL_ISR_8 224 225 226 227 228 229 230 231\n"
+    "KEEL_ISR_8 232 233 234 235 236 237 238 239\n"
+    "KEEL_ISR_8 240 241 242 243 244 245 246 247\n"
+    "KEEL_ISR_8 248 249 250 251 252 253 254 255\n"
     "bare_x86_isr_common:\n"
+    "    cld\n"
     "    pushq %rax\n"
     "    pushq %rbx\n"
     "    pushq %rcx\n"
@@ -208,14 +204,16 @@ asm(
     "    pushq %r13\n"
     "    pushq %r14\n"
     "    pushq %r15\n"
-    "    movq %rsp, %rcx\n"       // Microsoft x64 ABI (ms_abi): 1st arg in %rcx
-    "    subq $40, %rsp\n"        // 32-byte shadow space + keep 16-byte alignment (22 qwords pushed = 176B -> +40 = 216B)
-    "    andq $-16, %rsp\n"
-    "    pushq %rcx\n"            // Save original TrapFrame RSP across call
-    "    subq $40, %rsp\n"
+    "    movq %rsp, %rbx\n"       // Save TrapFrame pointer (callee-saved in ms_abi)
+    "    andq $-16, %rsp\n"       // Guarantee 16-byte alignment for fxsave64 & ms_abi call
+    "    subq $512, %rsp\n"
+    "    fxsave64 (%rsp)\n"
+    "    subq $32, %rsp\n"        // ms_abi 32-byte shadow space (stays 16-byte aligned)
+    "    movq %rbx, %rcx\n"       // 1st arg: X86TrapFrame*
     "    call bare_x86_64_handle_exception\n"
-    "    addq $40, %rsp\n"
-    "    popq %rsp\n"
+    "    addq $32, %rsp\n"
+    "    fxrstor64 (%rsp)\n"
+    "    movq %rbx, %rsp\n"
     "    popq %r15\n"
     "    popq %r14\n"
     "    popq %r13\n"
@@ -233,9 +231,57 @@ asm(
     "    popq %rax\n"
     "    addq $16, %rsp\n"        // Pop vector and error_code
     "    iretq\n"
+    ".section .rdata,\"dr\"\n"
+    ".balign 8\n"
+    ".global bare_x86_isr_table\n"
+    "bare_x86_isr_table:\n"
+    "KEEL_PTR_8 0   1   2   3   4   5   6   7\n"
+    "KEEL_PTR_8 8   9   10  11  12  13  14  15\n"
+    "KEEL_PTR_8 16  17  18  19  20  21  22  23\n"
+    "KEEL_PTR_8 24  25  26  27  28  29  30  31\n"
+    "KEEL_PTR_8 32  33  34  35  36  37  38  39\n"
+    "KEEL_PTR_8 40  41  42  43  44  45  46  47\n"
+    "KEEL_PTR_8 48  49  50  51  52  53  54  55\n"
+    "KEEL_PTR_8 56  57  58  59  60  61  62  63\n"
+    "KEEL_PTR_8 64  65  66  67  68  69  70  71\n"
+    "KEEL_PTR_8 72  73  74  75  76  77  78  79\n"
+    "KEEL_PTR_8 80  81  82  83  84  85  86  87\n"
+    "KEEL_PTR_8 88  89  90  91  92  93  94  95\n"
+    "KEEL_PTR_8 96  97  98  99  100 101 102 103\n"
+    "KEEL_PTR_8 104 105 106 107 108 109 110 111\n"
+    "KEEL_PTR_8 112 113 114 115 116 117 118 119\n"
+    "KEEL_PTR_8 120 121 122 123 124 125 126 127\n"
+    "KEEL_PTR_8 128 129 130 131 132 133 134 135\n"
+    "KEEL_PTR_8 136 137 138 139 140 141 142 143\n"
+    "KEEL_PTR_8 144 145 146 147 148 149 150 151\n"
+    "KEEL_PTR_8 152 153 154 155 156 157 158 159\n"
+    "KEEL_PTR_8 160 161 162 163 164 165 166 167\n"
+    "KEEL_PTR_8 168 169 170 171 172 173 174 175\n"
+    "KEEL_PTR_8 176 177 178 179 180 181 182 183\n"
+    "KEEL_PTR_8 184 185 186 187 188 189 190 191\n"
+    "KEEL_PTR_8 192 193 194 195 196 197 198 199\n"
+    "KEEL_PTR_8 200 201 202 203 204 205 206 207\n"
+    "KEEL_PTR_8 208 209 210 211 212 213 214 215\n"
+    "KEEL_PTR_8 216 217 218 219 220 221 222 223\n"
+    "KEEL_PTR_8 224 225 226 227 228 229 230 231\n"
+    "KEEL_PTR_8 232 233 234 235 236 237 238 239\n"
+    "KEEL_PTR_8 240 241 242 243 244 245 246 247\n"
+    "KEEL_PTR_8 248 249 250 251 252 253 254 255\n"
+    ".text\n"
 );
 
 void x86_64_init_gdt_idt() noexcept {
+    // Enable CR4.OSFXSR (bit 9) and CR4.OSXMMEXCPT (bit 10) for fxsave64 / fxrstor64 in ISRs.
+    u64 cr4 = 0u;
+    asm volatile(
+        "mov %%cr4, %0\n"
+        "or $(3 << 9), %0\n"
+        "mov %0, %%cr4\n"
+        : "=&r"(cr4)
+        :
+        : "memory"
+    );
+
     // Populate 64-bit GDT (Kernel CS=0x08, DS=0x10, User DS=0x18, CS=0x20, TSS=0x28..0x30).
     g_gdt[0] = 0x0000000000000000ULL;
     g_gdt[1] = 0x00AF9A000000FFFFULL;
@@ -244,6 +290,7 @@ void x86_64_init_gdt_idt() noexcept {
     g_gdt[4] = 0x00AFFA000000FFFFULL;
 
     g_tss.ist1 = reinterpret_cast<u64>(g_ist1_stack + sizeof(g_ist1_stack));
+    g_tss.ist2 = reinterpret_cast<u64>(g_ist2_stack + sizeof(g_ist2_stack));
     g_tss.iomap_base = as<u16>(sizeof(Tss64));
 
     const u64 tss_base = reinterpret_cast<u64>(&g_tss);
@@ -276,20 +323,14 @@ void x86_64_init_gdt_idt() noexcept {
         : "rax", "memory"
     );
 
-    using IsrFn = void (*)();
-    const IsrFn stubs[32] = {
-        bare_x86_isr_0,  bare_x86_isr_1,  bare_x86_isr_2,  bare_x86_isr_3,
-        bare_x86_isr_4,  bare_x86_isr_5,  bare_x86_isr_6,  bare_x86_isr_7,
-        bare_x86_isr_8,  bare_x86_isr_9,  bare_x86_isr_10, bare_x86_isr_11,
-        bare_x86_isr_12, bare_x86_isr_13, bare_x86_isr_14, bare_x86_isr_15,
-        bare_x86_isr_16, bare_x86_isr_17, bare_x86_isr_18, bare_x86_isr_19,
-        bare_x86_isr_20, bare_x86_isr_21, bare_x86_isr_22, bare_x86_isr_23,
-        bare_x86_isr_24, bare_x86_isr_25, bare_x86_isr_26, bare_x86_isr_27,
-        bare_x86_isr_28, bare_x86_isr_29, bare_x86_isr_30, bare_x86_isr_31,
-    };
-    for (usize i = 0u; i < 32u; ++i) {
-        const u8 ist = (i == 8u || i == 14u) ? u8{1} : u8{0};
-        set_idt_entry(i, stubs[i], ist, 0x8Eu);
+    for (usize i = 0u; i < 256u; ++i) {
+        u8 ist = 0u;
+        if (i == 8u) {
+            ist = 1u; // #DF dedicated emergency stack (catches kernel stack guard-page overflow)
+        } else if (i == 2u) {
+            ist = 2u; // #NMI dedicated stack; #PF stays on ist=0 (re-entrant on current kernel stack)
+        }
+        set_idt_entry(i, bare_x86_isr_table[i], ist, 0x8Eu);
     }
 
     const Idtr idtr{as<u16>(sizeof(g_idt) - 1u), reinterpret_cast<u64>(g_idt)};

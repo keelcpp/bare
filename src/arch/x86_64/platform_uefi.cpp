@@ -1,6 +1,8 @@
 #include "keel/bare/acpi.h"
 #include "keel/bare/arch.h"
+#include "keel/bare/cpu.h"
 #include "keel/bare/framebuffer.h"
+#include "keel/bare/irq.h"
 #include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/random.h"
@@ -361,7 +363,13 @@ void console_write(StringRef text) noexcept {
 u64 monotonic_ticks() noexcept {
     u32 lo = 0u;
     u32 hi = 0u;
-    asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    asm volatile(
+        "lfence\n"
+        "rdtsc\n"
+        : "=a"(lo), "=d"(hi)
+        :
+        : "memory"
+    );
     return as<u64>(lo) | (as<u64>(hi) << 32);
 }
 
@@ -511,8 +519,10 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         keel::bare::qemu_exit(false);
     }
 
-    // 5. Install 64-bit GDT, TSS (IST1), and 256-entry IDT before switching CR3.
+    // 5. Install 64-bit GDT, TSS (IST1/IST2), and 256-entry IDT before switching CR3.
     keel::bare::x86_64_init_gdt_idt();
+    // Initialize BSP CpuLocal (IA32_GS_BASE / IA32_KERNEL_GS_BASE) right after segment reloads.
+    keel::bare::cpu_init_bsp(0u);
 
     // 6. Initialize early freestanding heap and physical page pool.
     keel::bare::freestanding_init_heap(reinterpret_cast<void*>(keel::as<keel::usize>(alloc_base)),
@@ -574,6 +584,18 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         }
     }
     keel::bare::calibrate_tsc_freq();
+
+    // 10. Initialize Local APIC (disable legacy 8259 PIC) and start 1000 Hz periodic timer IRQs.
+    const keel::Error irq_err = keel::bare::irq_init_controller();
+    if (irq_err.is_err()) {
+        keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize Local APIC\n");
+        keel::bare::qemu_exit(false);
+    }
+    const keel::Error tmr_err = keel::bare::timer_init_periodic(1000u);
+    if (tmr_err.is_err()) {
+        keel::bare::console_write("[KEEL-BARE] FATAL: failed to start LAPIC timer\n");
+        keel::bare::qemu_exit(false);
+    }
 
     keel::println("[KEEL-BARE] ExitBootServices ok: map_entries={} ram_mib={} gop={}",
                   map_entries,

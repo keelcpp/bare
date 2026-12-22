@@ -23,6 +23,8 @@ struct FdtSummary {
     u32 cpu_count = 0u;
     u64 pl011_base = 0u;
     u64 pcie_ecam_base = 0u;
+    u64 gicd_base = 0u;
+    u64 gicc_base = 0u;
 
     StaticArray<u64, kMaxVirtioMmio> virtio_mmio_bases{};
     usize virtio_mmio_count = 0u;

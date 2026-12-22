@@ -1,6 +1,8 @@
 #include "keel/bare/arch.h"
+#include "keel/bare/cpu.h"
 #include "keel/bare/fdt.h"
 #include "keel/bare/framebuffer.h"
+#include "keel/bare/irq.h"
 #include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/random.h"
@@ -11,6 +13,7 @@ namespace keel::bare {
 void freestanding_init_heap(void* base, usize size_bytes) noexcept;
 Error aarch64_init_mmu(PageBitmapAllocator& pages, ArrayRef<MemRange> ram_ranges) noexcept;
 bool aarch64_try_recover_fault_probe(u64 esr, u64 far, u64& elr) noexcept;
+void aarch64_handle_irq() noexcept;
 const FdtSummary& aarch64_fdt_summary() noexcept;
 } // namespace keel::bare
 
@@ -39,15 +42,18 @@ constinit PageBitmapAllocator g_boot_pages{};
 constinit FdtSummary g_fdt_summary{};
 
 struct AArch64TrapFrame {
-    u64 x0, x1, x2, x3, x4, x5, x6, x7;
-    u64 x8, x9, x10, x11, x12, x13, x14, x15;
-    u64 x16, x17, x18, x29, x30;
+    u64 regs[30]; // x0..x29
+    u64 x30;
     u64 elr;
     u64 spsr;
     u64 esr;
     u64 far;
     u64 vec_id;
+    u64 fpcr;
+    u64 fpsr;
+    u8 neon[512]; // q0..q31
 };
+static_assert(sizeof(AArch64TrapFrame) == 816u, "AArch64TrapFrame layout must match boot.S");
 
 [[nodiscard]] volatile u32* mmio32(u64 phys_addr) noexcept {
     if (mmu_is_active()) {
@@ -264,7 +270,13 @@ void console_write(StringRef text) noexcept {
 
 u64 monotonic_ticks() noexcept {
     u64 val = 0u;
-    asm volatile("mrs %0, cntvct_el0" : "=r"(val));
+    asm volatile(
+        "isb\n"
+        "mrs %0, cntvct_el0\n"
+        : "=r"(val)
+        :
+        : "memory"
+    );
     return val;
 }
 
@@ -314,6 +326,10 @@ Error hw_random_bytes(MutByteRef out) noexcept {
 } // namespace keel::bare
 
 extern "C" void bare_aarch64_handle_exception(keel::bare::AArch64TrapFrame* frame) noexcept {
+    if (frame && (frame->vec_id == 5u || frame->vec_id == 9u)) {
+        keel::bare::aarch64_handle_irq();
+        return;
+    }
     if (frame && keel::bare::aarch64_try_recover_fault_probe(frame->esr, frame->far, frame->elr)) {
         return;
     }
@@ -396,13 +412,31 @@ extern "C" void bare_aarch64_entry(keel::u64 dtb_phys) noexcept {
         keel::bare::qemu_exit(false);
     }
 
-    // 4. Run global C++ constructors after heap, page pool, and MMU are live.
+    // 4. Initialize BSP CpuLocal (TPIDR_EL1) before running global constructors.
+    keel::u64 mpidr = 0u;
+    asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    keel::bare::cpu_init_bsp(keel::as<keel::u32>(mpidr & 0xFFFFFFULL));
+
+    // 5. Run global C++ constructors after heap, page pool, MMU, and CpuLocal are live.
     keel::bare::run_global_constructors();
 
-    keel::println("[KEEL-BARE] FDT: ram={}MiB cpus={} pl011=0x{:x} pcie_ecam=0x{:x} virtio_mmio={}",
+    // 6. Initialize GICv2 and start 1000 Hz periodic virtual timer interrupts.
+    const keel::Error irq_err = keel::bare::irq_init_controller();
+    if (irq_err.is_err()) {
+        keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize GICv2\n");
+        keel::bare::qemu_exit(false);
+    }
+    const keel::Error tmr_err = keel::bare::timer_init_periodic(1000u);
+    if (tmr_err.is_err()) {
+        keel::bare::console_write("[KEEL-BARE] FATAL: failed to start ARM Generic Timer\n");
+        keel::bare::qemu_exit(false);
+    }
+
+    keel::println("[KEEL-BARE] FDT: ram={}MiB cpus={} pl011=0x{:x} gicd=0x{:x} pcie_ecam=0x{:x} virtio_mmio={}",
                   total_ram_bytes / (1024ULL * 1024ULL),
                   keel::bare::g_fdt_summary.cpu_count,
                   keel::bare::g_fdt_summary.pl011_base,
+                  keel::bare::g_fdt_summary.gicd_base,
                   keel::bare::g_fdt_summary.pcie_ecam_base,
                   keel::bare::g_fdt_summary.virtio_mmio_count);
 

@@ -12,7 +12,9 @@ endif()
 
 set(KEEL_BARE_PORTABLE_SOURCES
     src/kernel/acpi.cpp
+    src/kernel/cpu.cpp
     src/kernel/fdt.cpp
+    src/kernel/irq.cpp
     src/kernel/mmu_common.cpp
     src/kernel/page_alloc.cpp
     src/drivers/ram_block_device.cpp
@@ -234,6 +236,7 @@ else()
             set(_LINKER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/aarch64/linker.ld")
             add_executable(bare_boot_test
                 src/arch/aarch64/boot.S
+                src/arch/aarch64/gic_timer_aarch64.cpp
                 src/arch/aarch64/mmu_aarch64.cpp
                 src/arch/aarch64/platform.cpp
                 tests/qemu/kernel_selftest.cpp
@@ -276,6 +279,7 @@ else()
         elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
             add_executable(bare_boot_test
                 src/arch/x86_64/gdt_idt.cpp
+                src/arch/x86_64/lapic_timer_x86_64.cpp
                 src/arch/x86_64/mmu_x86_64.cpp
                 src/arch/x86_64/platform_uefi.cpp
                 tests/qemu/kernel_selftest.cpp

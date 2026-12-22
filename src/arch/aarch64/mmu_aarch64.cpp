@@ -1,5 +1,6 @@
 #include "keel/bare/fdt.h"
 #include "keel/bare/mmu.h"
+#include "keel/bare/spinlock.h"
 #include "keel/memory.h"
 
 extern "C" {
@@ -31,6 +32,8 @@ constinit bool g_mmu_ready = false;
 constinit u64 g_ttbr0_l0_phys = 0u;
 constinit u64 g_ttbr1_l0_phys = 0u;
 constinit PageBitmapAllocator* g_pt_pool = nullptr;
+constinit IrqSpinLock g_mmu_lock{};
+constinit IrqSpinLock g_probe_lock{};
 
 // Fault probe state accessed by bare_aarch64_handle_exception().
 volatile u8 g_probe_active = 0u;
@@ -300,6 +303,7 @@ u64 virt_to_phys_hhdm(const void* virt_addr) noexcept {
 
 Error mmu_map_page(u64 virt_addr, u64 phys_addr, PagePerms perms) noexcept {
     if (!g_mmu_ready) return Error{ErrorCode::InvalidArgument, 0};
+    IrqSpinLockGuard guard(g_mmu_lock);
     const Error e = map_page_in_root(root_table_for_va(virt_addr), virt_addr, phys_addr, perms);
     if (e.is_ok()) tlbi_page(virt_addr);
     return e;
@@ -309,6 +313,7 @@ Error mmu_unmap_page(u64 virt_addr) noexcept {
     if (!g_mmu_ready || (virt_addr & as<u64>(kPageMask)) != 0u) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
+    IrqSpinLockGuard guard(g_mmu_lock);
     u64 cur_phys = root_table_for_va(virt_addr);
     for (u32 lvl = 0u; lvl < 3u; ++lvl) {
         const u64 entry = table_virt(cur_phys)[pt_index(virt_addr, lvl)];
@@ -331,6 +336,7 @@ Error mmu_protect_page(u64 virt_addr, PagePerms perms) noexcept {
     if (!g_mmu_ready || !perms.is_wx_valid() || (virt_addr & as<u64>(kPageMask)) != 0u) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
+    IrqSpinLockGuard guard(g_mmu_lock);
     u64 cur_phys = root_table_for_va(virt_addr);
     for (u32 lvl = 0u; lvl < 3u; ++lvl) {
         const u64 entry = table_virt(cur_phys)[pt_index(virt_addr, lvl)];
@@ -352,6 +358,7 @@ Error mmu_protect_page(u64 virt_addr, PagePerms perms) noexcept {
 
 Optional<u64> mmu_translate(u64 virt_addr) noexcept {
     if (!g_mmu_ready) return kNullOpt;
+    IrqSpinLockGuard guard(g_mmu_lock);
     u64 cur_phys = root_table_for_va(virt_addr);
     for (u32 lvl = 0u; lvl < 3u; ++lvl) {
         const u64 entry = table_virt(cur_phys)[pt_index(virt_addr, lvl)];
@@ -370,6 +377,7 @@ Optional<u64> mmu_translate(u64 virt_addr) noexcept {
 
 Optional<PagePerms> mmu_query_perms(u64 virt_addr) noexcept {
     if (!g_mmu_ready) return kNullOpt;
+    IrqSpinLockGuard guard(g_mmu_lock);
     u64 cur_phys = root_table_for_va(virt_addr);
     for (u32 lvl = 0u; lvl < 3u; ++lvl) {
         const u64 entry = table_virt(cur_phys)[pt_index(virt_addr, lvl)];
@@ -385,6 +393,7 @@ Optional<PagePerms> mmu_query_perms(u64 virt_addr) noexcept {
 }
 
 FaultProbeResult mmu_probe_read_u8(u64 virt_addr) noexcept {
+    IrqSpinLockGuard guard(g_probe_lock);
     g_probe_faulted = false;
     g_probe_far = 0u;
     u8 val = 0u;
@@ -407,6 +416,7 @@ FaultProbeResult mmu_probe_read_u8(u64 virt_addr) noexcept {
 }
 
 FaultProbeResult mmu_probe_write_u8(u64 virt_addr, u8 val) noexcept {
+    IrqSpinLockGuard guard(g_probe_lock);
     g_probe_faulted = false;
     g_probe_far = 0u;
     u64 tmp_pc = 0u;
