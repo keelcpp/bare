@@ -6,6 +6,7 @@
 #include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/random.h"
+#include "keel/bare/smp.h"
 #include "keel/format.h"
 #include "keel/number.h"
 
@@ -432,9 +433,14 @@ extern "C" void bare_aarch64_entry(keel::u64 dtb_phys) noexcept {
         keel::bare::qemu_exit(false);
     }
 
-    keel::println("[KEEL-BARE] FDT: ram={}MiB cpus={} pl011=0x{:x} gicd=0x{:x} pcie_ecam=0x{:x} virtio_mmio={}",
+    // 7. Bring up all secondary CPU cores via PSCI CPU_ON.
+    const auto smp_res = keel::bare::smp_boot_secondary_cpus(keel::bare::g_boot_pages);
+    const keel::u32 online_cpus = smp_res.is_ok() ? smp_res.value() : keel::bare::online_cpu_count();
+
+    keel::println("[KEEL-BARE] FDT: ram={}MiB cpus={} online_cpus={} pl011=0x{:x} gicd=0x{:x} pcie_ecam=0x{:x} virtio_mmio={}",
                   total_ram_bytes / (1024ULL * 1024ULL),
                   keel::bare::g_fdt_summary.cpu_count,
+                  online_cpus,
                   keel::bare::g_fdt_summary.pl011_base,
                   keel::bare::g_fdt_summary.gicd_base,
                   keel::bare::g_fdt_summary.pcie_ecam_base,

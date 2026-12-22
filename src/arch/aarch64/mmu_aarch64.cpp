@@ -289,6 +289,9 @@ Error aarch64_init_mmu(PageBitmapAllocator& pages, ArrayRef<MemRange> ram_ranges
 
 bool mmu_is_active() noexcept { return g_mmu_ready; }
 
+u64 aarch64_ttbr0_phys() noexcept { return g_ttbr0_l0_phys; }
+u64 aarch64_ttbr1_phys() noexcept { return g_ttbr1_l0_phys; }
+
 void* phys_to_virt(u64 phys_addr) noexcept {
     return reinterpret_cast<void*>(as<usize>(kHhdmOffset + phys_addr));
 }

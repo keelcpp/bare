@@ -1,5 +1,7 @@
+#include "keel/bare/cpu.h"
 #include "keel/bare/framebuffer.h"
 #include "keel/bare/mmu.h"
+#include "keel/bare/smp.h"
 #include "keel/bare/spinlock.h"
 #include "keel/memory.h"
 #include "mmu_x86_64_init.h"
@@ -505,47 +507,126 @@ Error x86_64_init_mmu(PageBitmapAllocator& pages,
     return decode_x86_perms(leaf, false);
 }
 
+namespace {
+
+[[nodiscard]] bool can_shootdown_remote_tlbs() noexcept {
+    return online_cpu_count() <= 1u || (local_irqs_enabled() && !in_irq_context());
+}
+
+struct TlbRangeShootdown {
+    u64 start_va = 0u;
+    u64 end_va = 0u;
+    usize page_count = 0u;
+};
+
+void flush_all_local_tlb() noexcept {
+    u64 cr3 = 0u;
+    asm volatile("mov %%cr3, %0" : "=r"(cr3));
+    asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+}
+
+void tlb_shootdown_ipi_cb(void* ctx) noexcept {
+    invlpg(as<u64>(reinterpret_cast<usize>(ctx)));
+}
+
+void tlb_range_shootdown_ipi_cb(void* ctx) noexcept {
+    const auto* range = static_cast<const TlbRangeShootdown*>(ctx);
+    if (!range) return;
+    if (range->page_count > 32u) {
+        flush_all_local_tlb();
+        return;
+    }
+    for (u64 va = range->start_va; va < range->end_va; va += as<u64>(kPageSize)) {
+        invlpg(va);
+    }
+}
+
+void broadcast_tlb_shootdown(u64 virt_addr) noexcept {
+    if (online_cpu_count() > 1u && local_irqs_enabled() && !in_irq_context()) {
+        keel::discard(smp_call_on_others_sync(&tlb_shootdown_ipi_cb,
+                                              reinterpret_cast<void*>(as<usize>(virt_addr))));
+    }
+}
+
+} // namespace
+
 Error x86_64_ensure_mmio_uc(u64 phys_addr, usize byte_len) noexcept {
     if (!g_mmu_ready || phys_addr == 0u || byte_len == 0u) {
         return Error::ok();
     }
-    IrqSpinLockGuard guard(g_mmu_lock);
-    constexpr u64 kBlock2M = 2ULL * 1024ULL * 1024ULL;
-    const u64 s_pa = align_down_page_u64(phys_addr);
-    const u64 end_raw = (as<u64>(byte_len) > Limits<u64>::kMax - phys_addr)
-                            ? Limits<u64>::kMax
-                            : (phys_addr + as<u64>(byte_len));
-    const u64 e_pa = align_up_page_u64(end_raw);
-    const PagePerms mmio_perms = PagePerms::kernel_rw(CacheMode::DeviceMmio);
+    const bool can_sd = can_shootdown_remote_tlbs();
+    bool any_modified = false;
+    u64 mod_start = 0u;
+    u64 mod_end = 0u;
+    {
+        IrqSpinLockGuard guard(g_mmu_lock);
+        constexpr u64 kBlock2M = 2ULL * 1024ULL * 1024ULL;
+        const u64 s_pa = align_down_page_u64(phys_addr);
+        const u64 end_raw = (as<u64>(byte_len) > Limits<u64>::kMax - phys_addr)
+                                ? Limits<u64>::kMax
+                                : (phys_addr + as<u64>(byte_len));
+        const u64 e_pa = align_up_page_u64(end_raw);
+        const PagePerms mmio_perms = PagePerms::kernel_rw(CacheMode::DeviceMmio);
 
-    u64 pa = s_pa;
-    while (pa < e_pa) {
-        const u64 va = kHhdmOffset + pa;
-        const bool aligned_2m = (pa & (kBlock2M - 1u)) == 0u;
-        if (aligned_2m && (e_pa - pa) >= kBlock2M) {
-            if (const auto q = query_perms_locked(va); q.has_value() && q->cache == CacheMode::DeviceMmio && !q->executable) {
+        u64 pa = s_pa;
+        while (pa < e_pa) {
+            const u64 va = kHhdmOffset + pa;
+            const bool aligned_2m = (pa & (kBlock2M - 1u)) == 0u;
+            if (aligned_2m && (e_pa - pa) >= kBlock2M) {
+                if (const auto q = query_perms_locked(va); q.has_value() && q->cache == CacheMode::DeviceMmio && !q->executable) {
+                    pa += kBlock2M;
+                    continue;
+                }
+                if (!can_sd) {
+                    return Error{ErrorCode::InvalidArgument, 0};
+                }
+                const Error e = map_2m_page(va, pa, mmio_perms);
+                if (e.is_err()) return e;
+                invlpg(va);
+                if (!any_modified) {
+                    mod_start = va;
+                    any_modified = true;
+                }
+                mod_end = va + kBlock2M;
                 pa += kBlock2M;
                 continue;
             }
-            const Error e = map_2m_page(va, pa, mmio_perms);
+            if (const auto q = query_perms_locked(va); q.has_value() && q->cache == CacheMode::DeviceMmio && !q->executable) {
+                pa += as<u64>(kPageSize);
+                continue;
+            }
+            if (!can_sd) {
+                return Error{ErrorCode::InvalidArgument, 0};
+            }
+            const Error e = map_4k_page(va, pa, mmio_perms);
             if (e.is_err()) return e;
             invlpg(va);
-            pa += kBlock2M;
-            continue;
-        }
-        if (const auto q = query_perms_locked(va); q.has_value() && q->cache == CacheMode::DeviceMmio && !q->executable) {
+            if (!any_modified) {
+                mod_start = va;
+                any_modified = true;
+            }
+            mod_end = va + as<u64>(kPageSize);
             pa += as<u64>(kPageSize);
-            continue;
         }
-        const Error e = map_4k_page(va, pa, mmio_perms);
-        if (e.is_err()) return e;
-        invlpg(va);
-        pa += as<u64>(kPageSize);
+    }
+    if (any_modified && online_cpu_count() > 1u) {
+        TlbRangeShootdown range{mod_start, mod_end, as<usize>((mod_end - mod_start) / as<u64>(kPageSize))};
+        keel::discard(smp_call_on_others_sync(&tlb_range_shootdown_ipi_cb, &range));
     }
     return Error::ok();
 }
 
 bool mmu_is_active() noexcept { return g_mmu_ready; }
+
+u64 x86_64_pml4_phys() noexcept { return g_pml4_phys; }
+
+void x86_64_init_ap_efer_pat() noexcept {
+    wrmsr(kMsrEfer, rdmsr(kMsrEfer) | (1ULL << 11));
+    u64 pat = rdmsr(kMsrPat);
+    pat &= ~(0xFFULL << 32);
+    pat |= (0x01ULL << 32);
+    wrmsr(kMsrPat, pat);
+}
 
 void* phys_to_virt(u64 phys_addr) noexcept {
     return reinterpret_cast<void*>(as<usize>(kHhdmOffset + phys_addr));
@@ -561,70 +642,90 @@ u64 virt_to_phys_hhdm(const void* virt_addr) noexcept {
 
 Error mmu_map_page(u64 virt_addr, u64 phys_addr, PagePerms perms) noexcept {
     if (!g_mmu_ready) return Error{ErrorCode::InvalidArgument, 0};
-    IrqSpinLockGuard guard(g_mmu_lock);
-    const Error e = map_4k_page(virt_addr, phys_addr, perms);
-    if (e.is_ok()) invlpg(virt_addr);
-    return e;
+    const bool can_sd = can_shootdown_remote_tlbs();
+    bool was_present = false;
+    {
+        IrqSpinLockGuard guard(g_mmu_lock);
+        was_present = query_perms_locked(virt_addr).has_value();
+        if (was_present && !can_sd) {
+            return Error{ErrorCode::InvalidArgument, 0};
+        }
+        const Error e = map_4k_page(virt_addr, phys_addr, perms);
+        if (e.is_err()) return e;
+        invlpg(virt_addr);
+    }
+    if (was_present) {
+        broadcast_tlb_shootdown(virt_addr);
+    }
+    return Error::ok();
 }
 
 Error mmu_unmap_page(u64 virt_addr) noexcept {
-    if (!g_mmu_ready || (virt_addr & as<u64>(kPageMask)) != 0u) {
+    if (!g_mmu_ready || (virt_addr & as<u64>(kPageMask)) != 0u || !can_shootdown_remote_tlbs()) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
-    IrqSpinLockGuard guard(g_mmu_lock);
-    u64 cur_phys = g_pml4_phys;
-    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
-        u64* tbl = table_virt(cur_phys);
-        const usize idx = pt_index(virt_addr, lvl);
-        u64 entry = tbl[idx];
-        if ((entry & kPtePresent) == 0u) {
+    {
+        IrqSpinLockGuard guard(g_mmu_lock);
+        u64 cur_phys = g_pml4_phys;
+        for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+            u64* tbl = table_virt(cur_phys);
+            const usize idx = pt_index(virt_addr, lvl);
+            u64 entry = tbl[idx];
+            if ((entry & kPtePresent) == 0u) {
+                return Error{ErrorCode::NotFound, 0};
+            }
+            if (lvl == 2u && (entry & kPtePs) != 0u) {
+                const Error s_err = split_pd_2m_entry(tbl, idx);
+                if (s_err.is_err()) return s_err;
+                entry = tbl[idx];
+            }
+            cur_phys = entry & kPteAddrMask;
+        }
+        u64* pt = table_virt(cur_phys);
+        const usize idx = pt_index(virt_addr, 3u);
+        if ((pt[idx] & kPtePresent) == 0u) {
             return Error{ErrorCode::NotFound, 0};
         }
-        if (lvl == 2u && (entry & kPtePs) != 0u) {
-            const Error s_err = split_pd_2m_entry(tbl, idx);
-            if (s_err.is_err()) return s_err;
-            entry = tbl[idx];
-        }
-        cur_phys = entry & kPteAddrMask;
+        pt[idx] = 0u;
+        invlpg(virt_addr);
     }
-    u64* pt = table_virt(cur_phys);
-    const usize idx = pt_index(virt_addr, 3u);
-    if ((pt[idx] & kPtePresent) == 0u) {
-        return Error{ErrorCode::NotFound, 0};
-    }
-    pt[idx] = 0u;
-    invlpg(virt_addr);
+    // Broadcast synchronous TLB shootdown strictly AFTER releasing g_mmu_lock (IRQs restored).
+    broadcast_tlb_shootdown(virt_addr);
     return Error::ok();
 }
 
 Error mmu_protect_page(u64 virt_addr, PagePerms perms) noexcept {
-    if (!g_mmu_ready || !perms.is_wx_valid() || (virt_addr & as<u64>(kPageMask)) != 0u) {
+    if (!g_mmu_ready || !perms.is_wx_valid() || (virt_addr & as<u64>(kPageMask)) != 0u || !can_shootdown_remote_tlbs()) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
-    IrqSpinLockGuard guard(g_mmu_lock);
-    u64 cur_phys = g_pml4_phys;
-    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
-        u64* tbl = table_virt(cur_phys);
-        const usize idx = pt_index(virt_addr, lvl);
-        u64 entry = tbl[idx];
-        if ((entry & kPtePresent) == 0u) {
+    {
+        IrqSpinLockGuard guard(g_mmu_lock);
+        u64 cur_phys = g_pml4_phys;
+        for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+            u64* tbl = table_virt(cur_phys);
+            const usize idx = pt_index(virt_addr, lvl);
+            u64 entry = tbl[idx];
+            if ((entry & kPtePresent) == 0u) {
+                return Error{ErrorCode::NotFound, 0};
+            }
+            if (lvl == 2u && (entry & kPtePs) != 0u) {
+                const Error s_err = split_pd_2m_entry(tbl, idx);
+                if (s_err.is_err()) return s_err;
+                entry = tbl[idx];
+            }
+            cur_phys = entry & kPteAddrMask;
+        }
+        u64* pt = table_virt(cur_phys);
+        const usize idx = pt_index(virt_addr, 3u);
+        if ((pt[idx] & kPtePresent) == 0u) {
             return Error{ErrorCode::NotFound, 0};
         }
-        if (lvl == 2u && (entry & kPtePs) != 0u) {
-            const Error s_err = split_pd_2m_entry(tbl, idx);
-            if (s_err.is_err()) return s_err;
-            entry = tbl[idx];
-        }
-        cur_phys = entry & kPteAddrMask;
+        const u64 pa = pt[idx] & kPteAddrMask;
+        pt[idx] = pa | encode_4k_flags(perms);
+        invlpg(virt_addr);
     }
-    u64* pt = table_virt(cur_phys);
-    const usize idx = pt_index(virt_addr, 3u);
-    if ((pt[idx] & kPtePresent) == 0u) {
-        return Error{ErrorCode::NotFound, 0};
-    }
-    const u64 pa = pt[idx] & kPteAddrMask;
-    pt[idx] = pa | encode_4k_flags(perms);
-    invlpg(virt_addr);
+    // Broadcast synchronous TLB shootdown strictly AFTER releasing g_mmu_lock (IRQs restored).
+    broadcast_tlb_shootdown(virt_addr);
     return Error::ok();
 }
 

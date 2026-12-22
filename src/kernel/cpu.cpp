@@ -22,7 +22,7 @@ inline void wrmsr_cpu(u32 msr, u64 val) noexcept {
 thread_local bool g_host_irqs_enabled = true;
 #endif
 
-void init_cpu_slot(u32 cpu_id, u32 hw_id) noexcept {
+void init_cpu_slot(u32 cpu_id, u32 hw_id, bool mark_online) noexcept {
     if (cpu_id >= kMaxCpus) return;
     CpuLocal& slot = g_cpus[cpu_id];
     slot.self = &slot;
@@ -31,10 +31,13 @@ void init_cpu_slot(u32 cpu_id, u32 hw_id) noexcept {
     slot.irq_depth = 0u;
     slot.preempt_disable_count = 0u;
     slot.resched_pending = false;
-    const bool was_online = slot.online;
-    slot.online = true;
-    if (!was_online) {
-        g_online_cpus.fetch_add(1u, MemoryOrder::Release);
+    if (mark_online) {
+        const bool was_online = slot.online.exchange(true, MemoryOrder::AcqRel);
+        if (!was_online) {
+            g_online_cpus.fetch_add(1u, MemoryOrder::Release);
+        }
+    } else {
+        slot.online.store(false, MemoryOrder::Release);
     }
 
 #if defined(KEEL_FREESTANDING) && defined(__aarch64__)
@@ -78,12 +81,20 @@ void local_irq_restore(IrqState saved) noexcept {
 #endif
 
 void cpu_init_bsp(u32 hw_id) noexcept {
-    init_cpu_slot(0u, hw_id);
+    init_cpu_slot(0u, hw_id, true);
 }
 
 void cpu_init_ap(u32 cpu_id, u32 hw_id) noexcept {
     if (cpu_id == 0u || cpu_id >= kMaxCpus) return;
-    init_cpu_slot(cpu_id, hw_id);
+    init_cpu_slot(cpu_id, hw_id, false);
+}
+
+void cpu_mark_online() noexcept {
+    CpuLocal& slot = current_cpu();
+    const bool was_online = slot.online.exchange(true, MemoryOrder::AcqRel);
+    if (!was_online) {
+        g_online_cpus.fetch_add(1u, MemoryOrder::Release);
+    }
 }
 
 CpuLocal& current_cpu() noexcept {
@@ -102,7 +113,7 @@ CpuLocal& current_cpu() noexcept {
     if (!g_cpus[0].self) {
         g_cpus[0].self = &g_cpus[0];
         g_cpus[0].cpu_id = 0u;
-        g_cpus[0].online = true;
+        g_cpus[0].online.store(true, MemoryOrder::Release);
         u32 expected = 0u;
         keel::discard(g_online_cpus.compare_exchange_strong(expected, 1u, MemoryOrder::Release, MemoryOrder::Relaxed));
     }

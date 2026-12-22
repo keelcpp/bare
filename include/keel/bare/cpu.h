@@ -15,7 +15,7 @@ struct alignas(kCacheLineSize) CpuLocal {
     u32 hw_id = 0u;
     u32 irq_depth = 0u;
     u32 preempt_disable_count = 0u;
-    bool online = false;
+    Atomic<bool> online{false};
     bool resched_pending = false;
     u8 pad0[6] = {};
     Atomic<u64> timer_ticks{0u};
@@ -29,6 +29,7 @@ static_assert(sizeof(CpuLocal) == 128u, "CpuLocal must be exactly 128 bytes (cac
 
 void cpu_init_bsp(u32 hw_id) noexcept;
 void cpu_init_ap(u32 cpu_id, u32 hw_id) noexcept;
+void cpu_mark_online() noexcept;
 
 [[nodiscard]] CpuLocal& current_cpu() noexcept;
 [[nodiscard]] CpuLocal& cpu_by_id(u32 cpu_id) noexcept;

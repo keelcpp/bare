@@ -17,6 +17,7 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/kernel/irq.cpp
     src/kernel/mmu_common.cpp
     src/kernel/page_alloc.cpp
+    src/kernel/smp.cpp
     src/drivers/ram_block_device.cpp
     src/drivers/loopback_net_device.cpp
 )
@@ -239,6 +240,7 @@ else()
                 src/arch/aarch64/gic_timer_aarch64.cpp
                 src/arch/aarch64/mmu_aarch64.cpp
                 src/arch/aarch64/platform.cpp
+                src/arch/aarch64/smp_aarch64.cpp
                 tests/qemu/kernel_selftest.cpp
             )
             set_target_properties(bare_boot_test PROPERTIES SUFFIX ".elf")
@@ -264,7 +266,7 @@ else()
             find_program(QEMU_AARCH64_EXE NAMES qemu-system-aarch64 qemu-system-aarch64.exe HINTS "C:/Program Files/qemu")
             if(QEMU_AARCH64_EXE)
                 # Boot flat Image kernel8.img so QEMU generates and passes the DTB in x0, and attach virtio-rng.
-                set(_QEMU_ARGS "-M|virt|-cpu|cortex-a72|-m|1G|-nographic|-no-reboot|-device|virtio-rng-device|-semihosting-config|enable=on,target=native|-kernel|${_KERNEL_IMG}")
+                set(_QEMU_ARGS "-M|virt|-cpu|cortex-a72|-smp|4|-m|1G|-nographic|-no-reboot|-device|virtio-rng-device|-semihosting-config|enable=on,target=native|-kernel|${_KERNEL_IMG}")
                 add_test(
                     NAME qemu_aarch64_selftest
                     COMMAND "${CMAKE_COMMAND}"
@@ -282,6 +284,7 @@ else()
                 src/arch/x86_64/lapic_timer_x86_64.cpp
                 src/arch/x86_64/mmu_x86_64.cpp
                 src/arch/x86_64/platform_uefi.cpp
+                src/arch/x86_64/smp_x86_64.cpp
                 tests/qemu/kernel_selftest.cpp
             )
             set_target_properties(bare_boot_test PROPERTIES
@@ -310,7 +313,7 @@ else()
             find_program(QEMU_X86_64_EXE NAMES qemu-system-x86_64 qemu-system-x86_64.exe HINTS "C:/Program Files/qemu")
             set(_OVMF_CODE "C:/Program Files/qemu/share/edk2-x86_64-code.fd")
             if(QEMU_X86_64_EXE AND EXISTS "${_OVMF_CODE}")
-                set(_QEMU_ARGS "-machine|q35|-cpu|max|-m|256M|-net|none|-display|none|-serial|stdio|-no-reboot|-device|isa-debug-exit,iobase=0xf4,iosize=0x04|-drive|if=pflash,format=raw,readonly=on,file=${_OVMF_CODE}|-drive|format=raw,file=fat:rw:${_ESP_DIR}")
+                set(_QEMU_ARGS "-machine|q35|-cpu|max|-smp|4|-m|256M|-net|none|-display|none|-serial|stdio|-no-reboot|-device|isa-debug-exit,iobase=0xf4,iosize=0x04|-drive|if=pflash,format=raw,readonly=on,file=${_OVMF_CODE}|-drive|format=raw,file=fat:rw:${_ESP_DIR}")
                 add_test(
                     NAME qemu_x86_64_uefi_selftest
                     COMMAND "${CMAKE_COMMAND}"

@@ -63,6 +63,9 @@ void test_synthetic_fdt(keel::bare::tests::TestStats& st) {
     const keel::u32 s_dt = add_str("device_type");
     const keel::u32 s_compat = add_str("compatible");
     const keel::u32 s_reg = add_str("reg");
+    const keel::u32 s_method = add_str("method");
+    const keel::u32 s_enable_method = add_str("enable-method");
+    const keel::u32 s_release_addr = add_str("cpu-release-addr");
 
     keel::Array<keel::u8> structs;
     auto prop_u32 = [&](keel::u32 name_off, keel::u32 val) {
@@ -97,13 +100,21 @@ void test_synthetic_fdt(keel::bare::tests::TestStats& st) {
     prop_reg22(0x40000000ULL, 0x08000000ULL);
     push_be32(structs, 2u);
 
-    // /cpus with 4 cores
+    // /cpus with 4 cores (#address-cells=1, #size-cells=0)
     push_be32(structs, 1u); push_cstr_padded4(structs, "cpus");
+    prop_u32(s_ac, 1u); prop_u32(s_sc, 0u);
     for (keel::u32 c = 0u; c < 4u; ++c) {
         push_be32(structs, 1u); push_cstr_padded4(structs, "cpu");
         prop_str(s_dt, "cpu");
+        prop_u32(s_reg, c);
         push_be32(structs, 2u);
     }
+    push_be32(structs, 2u);
+
+    // /psci
+    push_be32(structs, 1u); push_cstr_padded4(structs, "psci");
+    prop_str(s_compat, "arm,psci-1.0");
+    prop_str(s_method, "hvc");
     push_be32(structs, 2u);
 
     // /pl011@9000000
@@ -163,6 +174,9 @@ void test_synthetic_fdt(keel::bare::tests::TestStats& st) {
         st.check(f.ram_range_count == 1u && f.ram_ranges[0].base == 0x40000000ULL &&
                      f.ram_ranges[0].size == 0x08000000ULL, "fdt.ram");
         st.check(f.cpu_count == 4u, "fdt.cpus");
+        st.check(f.cpu_mpidrs[0] == 0u && f.cpu_mpidrs[1] == 1u &&
+                     f.cpu_mpidrs[2] == 2u && f.cpu_mpidrs[3] == 3u, "fdt.cpu_mpidrs");
+        st.check(f.psci_method == keel::bare::PsciMethod::Hvc, "fdt.psci_hvc");
         st.check(f.pl011_base == 0x09000000ULL, "fdt.pl011");
         st.check(f.virtio_mmio_count == 1u && f.virtio_mmio_bases[0] == 0x0A000000ULL, "fdt.virtio");
         st.check(f.pcie_ecam_base == 0x4010000000ULL, "fdt.ecam");
@@ -214,6 +228,31 @@ void test_synthetic_fdt(keel::bare::tests::TestStats& st) {
                       0x100000000ULL, 0xF0000000u);
     rpi_prop_str(s_dt, "memory");
     push_be32(rpi_structs, 2u); // end memory@0
+
+    // /cpus with 2 RPi 4-style spin-table cores
+    auto rpi_prop_u64 = [&](keel::u32 name_off, keel::u64 val) {
+        push_be32(rpi_structs, 3u);
+        push_be32(rpi_structs, 8u);
+        push_be32(rpi_structs, name_off);
+        push_be32(rpi_structs, keel::as<keel::u32>(val >> 32));
+        push_be32(rpi_structs, keel::as<keel::u32>(val & 0xFFFFFFFFULL));
+    };
+    push_be32(rpi_structs, 1u); push_cstr_padded4(rpi_structs, "cpus");
+    rpi_prop_u32(s_ac, 1u); rpi_prop_u32(s_sc, 0u);
+    push_be32(rpi_structs, 1u); push_cstr_padded4(rpi_structs, "cpu@0");
+    rpi_prop_str(s_dt, "cpu");
+    rpi_prop_u32(s_reg, 0u);
+    rpi_prop_str(s_enable_method, "spin-table");
+    rpi_prop_u64(s_release_addr, 0xD8ULL);
+    push_be32(rpi_structs, 2u);
+    push_be32(rpi_structs, 1u); push_cstr_padded4(rpi_structs, "cpu@1");
+    rpi_prop_str(s_dt, "cpu");
+    rpi_prop_u32(s_reg, 1u);
+    rpi_prop_str(s_enable_method, "spin-table");
+    rpi_prop_u64(s_release_addr, 0xE0ULL);
+    push_be32(rpi_structs, 2u);
+    push_be32(rpi_structs, 2u); // end cpus
+
     push_be32(rpi_structs, 2u); // end root
     push_be32(rpi_structs, 9u); // FDT_END
 
@@ -244,6 +283,12 @@ void test_synthetic_fdt(keel::bare::tests::TestStats& st) {
             st.check(f.ram_ranges[1].base == 0x40000000ULL && f.ram_ranges[1].size == 0xBC000000ULL, "fdt.rpi4_bank1");
             st.check(f.ram_ranges[2].base == 0x100000000ULL && f.ram_ranges[2].size == 0xF0000000ULL, "fdt.rpi4_bank2");
         }
+        st.check(f.cpu_count == 2u, "fdt.rpi4_cpu_count");
+        st.check(f.cpu_enable_methods[0] == keel::bare::CpuEnableMethod::SpinTable &&
+                     f.cpu_enable_methods[1] == keel::bare::CpuEnableMethod::SpinTable,
+                 "fdt.rpi4_spin_table_method");
+        st.check(f.cpu_release_addrs[0] == 0xD8ULL && f.cpu_release_addrs[1] == 0xE0ULL,
+                 "fdt.rpi4_release_addrs");
     }
     keel::println("[PASS] FDT parser (synthetic DTB + RPi4 multi-bank reg + bounds/magic validation)");
 }

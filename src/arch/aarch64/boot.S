@@ -24,8 +24,17 @@ _start_code:
     and x0, x0, x1
     cbz x0, .Lprimary_core
 .Lpark:
+    adrp x1, g_aarch64_park_mailbox
+    add x1, x1, :lo12:g_aarch64_park_mailbox
+.Lpark_wait:
+    ldr x2, [x1, #0]
+    cmp x2, x0
+    b.eq .Lpark_wake
     wfe
-    b .Lpark
+    b .Lpark_wait
+.Lpark_wake:
+    ldr x0, [x1, #8]
+    b bare_aarch64_secondary_entry
 
 .Lprimary_core:
     /* Drop from EL2 to EL1 if launched in EL2 (QEMU virt / Raspberry Pi 4). */
@@ -146,6 +155,94 @@ _start_code:
 .Lhang:
     wfe
     b .Lhang
+
+/* Secondary core entry point invoked by spin-table firmware (e.g. Raspberry Pi 4 armstub8). */
+.global bare_aarch64_spintable_entry
+bare_aarch64_spintable_entry:
+    adrp x1, g_aarch64_park_mailbox
+    add x1, x1, :lo12:g_aarch64_park_mailbox
+    ldr x0, [x1, #8]
+    b bare_aarch64_secondary_entry
+
+/* Secondary core entry point invoked by PSCI_0_2_FN64_CPU_ON with x0 = phys(&AArch64ApBootSlot).
+ * Slot layout:
+ *   [0]:  u64 ttbr0_phys
+ *   [8]:  u64 ttbr1_phys
+ *   [16]: u64 stack_top (KernelVM Guard-Paged virtual stack)
+ *   [24]: u64 slot_hhdm_va
+ */
+.global bare_aarch64_secondary_entry
+bare_aarch64_secondary_entry:
+    mov x19, x0
+
+    mrs x0, CurrentEL
+    and x0, x0, #0xC
+    cmp x0, #0x8
+    b.ne .Lap_el1
+
+    mrs x0, cnthctl_el2
+    orr x0, x0, #0x3
+    msr cnthctl_el2, x0
+    msr cntvoff_el2, xzr
+
+    mov x0, #(1 << 31)
+    msr hcr_el2, x0
+
+    mov x0, #0x3C5
+    msr spsr_el2, x0
+    adr x0, .Lap_el1
+    msr elr_el2, x0
+    eret
+
+.Lap_el1:
+    mov x0, #(3 << 20)
+    msr cpacr_el1, x0
+    msr tpidr_el1, xzr
+    isb
+
+    adrp x0, bare_aarch64_vectors
+    add x0, x0, :lo12:bare_aarch64_vectors
+    msr vbar_el1, x0
+    isb
+
+    ldr x2, =0x00000000004400FF
+    msr mair_el1, x2
+
+    mrs x3, id_aa64mmfr0_el1
+    and x3, x3, #0xF
+    cmp x3, #5
+    b.ls .Lap_ips_ok
+    mov x3, #5
+.Lap_ips_ok:
+    ldr x2, =0x00000000B5103510
+    orr x2, x2, x3, lsl #32
+    msr tcr_el1, x2
+
+    ldr x0, [x19, #0]
+    ldr x1, [x19, #8]
+    msr ttbr0_el1, x0
+    msr ttbr1_el1, x1
+    dsb ish
+    tlbi vmalle1
+    ic iallu
+    dsb ish
+    isb
+
+    mrs x2, sctlr_el1
+    orr x2, x2, #(1 << 0)
+    orr x2, x2, #(1 << 2)
+    orr x2, x2, #(1 << 12)
+    msr sctlr_el1, x2
+    isb
+
+    ldr x0, [x19, #16]
+    mov sp, x0
+    ldr x0, [x19, #24]
+    bl bare_aarch64_ap_main
+
+.Lap_park:
+    wfe
+    b .Lap_park
 
 /* Exception vector entry: allocates 816-byte TrapFrame (GPRs + sysregs + FPCR/FPSR + Q0..Q31). */
 .macro VEC_ENTRY id

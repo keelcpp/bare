@@ -3,11 +3,14 @@
 #include "keel/bare/fdt.h"
 #include "keel/bare/irq.h"
 #include "keel/bare/mmu.h"
+#include "keel/bare/smp.h"
 #include "keel/bare/spinlock.h"
 
 namespace keel::bare {
 
 const FdtSummary& aarch64_fdt_summary() noexcept;
+void smp_handle_resched_ipi() noexcept;
+void smp_handle_call_ipi() noexcept;
 
 namespace {
 
@@ -21,6 +24,7 @@ constexpr u32 kGicdIcEnabler = 0x180u;
 constexpr u32 kGicdIcPendr   = 0x280u;
 constexpr u32 kGicdIPriority = 0x400u;
 constexpr u32 kGicdITargets  = 0x800u;
+constexpr u32 kGicdSgir      = 0xF00u;
 
 constexpr u32 kGiccCtlr = 0x000u;
 constexpr u32 kGiccPmr  = 0x004u;
@@ -28,6 +32,8 @@ constexpr u32 kGiccBpr  = 0x008u;
 constexpr u32 kGiccIar  = 0x00Cu;
 constexpr u32 kGiccEoir = 0x010u;
 
+constexpr u32 kSgiReschedule   = 0u;
+constexpr u32 kSgiCallFunction = 1u;
 constexpr u32 kArmVirtTimerIrq = 27u; // PPI 11 (Virtual Timer CNTV)
 
 constinit u64 g_gicd_phys = kDefaultGicdPhys;
@@ -36,7 +42,17 @@ constinit u32 g_max_irqs = 256u;
 constinit u32 g_timer_hz = 0u;
 constinit u64 g_reload_ticks = 0u;
 constinit bool g_timer_registered = false;
+constinit bool g_sgis_registered = false;
+constinit u8 g_cpu_gic_mask[kMaxCpus]{};
 constinit IrqSpinLock g_gicd_lock{};
+
+void sgi_resched_isr(u32 /*irq_num*/, void* /*ctx*/) noexcept {
+    smp_handle_resched_ipi();
+}
+
+void sgi_call_isr(u32 /*irq_num*/, void* /*ctx*/) noexcept {
+    smp_handle_call_ipi();
+}
 
 [[nodiscard]] volatile u32* gicd32(u32 off) noexcept {
     return reinterpret_cast<volatile u32*>(as<usize>(reinterpret_cast<usize>(phys_to_virt(g_gicd_phys + off))));
@@ -105,17 +121,35 @@ Error irq_init_controller() noexcept {
         *gicd32(kGicdITargets + i) = target_word;
     }
 
-    // 4. Enable Group 0 & Group 1 distributor forwarding.
+    // 4. Register SGI handlers (Reschedule=0, CallFunction=1).
+    if (!g_sgis_registered) {
+        const Error e0 = irq_register(kSgiReschedule, &sgi_resched_isr, nullptr);
+        if (e0.is_err()) return e0;
+        const Error e1 = irq_register(kSgiCallFunction, &sgi_call_isr, nullptr);
+        if (e1.is_err()) return e1;
+        g_sgis_registered = true;
+    }
+
+    // 5. Enable Group 0 & Group 1 distributor forwarding.
     *gicd32(kGicdCtlr) = 0x3u;
 
-    // 5. Initialize the boot CPU's banked PPI/SGI state and GICC interface.
+    // 6. Initialize the boot CPU's banked PPI/SGI state and GICC interface.
     aarch64_init_local_gic();
     return Error::ok();
 }
 
 void aarch64_init_local_gic() noexcept {
-    // Mask unused banked PPIs 16..31, clear pending SGIs/PPIs, set default priorities.
+    // Record this CPU's banked GICv2 target bitmask (GICD_ITARGETSR0..3).
+    u8 mask = as<u8>(*gicd32(kGicdITargets) & 0xFFu);
+    if (mask == 0u && current_cpu_id() < 8u) {
+        mask = as<u8>(u32{1} << current_cpu_id());
+    }
+    if (current_cpu_id() < kMaxCpus) {
+        g_cpu_gic_mask[current_cpu_id()] = mask;
+    }
+    // Mask unused banked PPIs 16..31, enable SGIs 0..1, clear pending SGIs/PPIs, set default priorities.
     *gicd32(kGicdIcEnabler) = 0xFFFF0000u;
+    *gicd32(kGicdIsEnabler) = 0x00000003u;
     *gicd32(kGicdIcPendr) = 0xFFFFFFFFu;
     for (u32 i = 0u; i < 32u; i += 4u) {
         *gicd32(kGicdIPriority + i) = 0x80808080u;
@@ -124,6 +158,33 @@ void aarch64_init_local_gic() noexcept {
     *gicc32(kGiccBpr) = 0u;
     *gicc32(kGiccCtlr) = 0x3u;
     asm volatile("dsb sy\nisb\n" ::: "memory");
+}
+
+Error smp_send_ipi(u32 target_cpu_id, IpiKind kind) noexcept {
+    if (target_cpu_id >= kMaxCpus || !cpu_by_id(target_cpu_id).online.load(MemoryOrder::Acquire)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const u8 mask = g_cpu_gic_mask[target_cpu_id];
+    if (mask == 0u) {
+        return Error{ErrorCode::NotSupported, 0};
+    }
+    const u32 sgi_id = (kind == IpiKind::CallFunction) ? kSgiCallFunction : kSgiReschedule;
+    asm volatile("dsb ishst" ::: "memory");
+    *gicd32(kGicdSgir) = (as<u32>(mask) << 16) | sgi_id;
+    asm volatile("dsb ishst\nisb\n" ::: "memory");
+    return Error::ok();
+}
+
+void smp_broadcast_ipi_others(IpiKind kind) noexcept {
+    const u32 sgi_id = (kind == IpiKind::CallFunction) ? kSgiCallFunction : kSgiReschedule;
+    asm volatile("dsb ishst" ::: "memory");
+    // TargetListFilter = 0b01 -> forward to all PEs except the requesting PE.
+    *gicd32(kGicdSgir) = (u32{1} << 24) | sgi_id;
+    asm volatile("dsb ishst\nisb\n" ::: "memory");
+}
+
+void arch_smp_broadcast_call_ipi() noexcept {
+    smp_broadcast_ipi_others(IpiKind::CallFunction);
 }
 
 Error irq_enable_line(u32 irq_num, u8 priority) noexcept {

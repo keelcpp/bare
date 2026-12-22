@@ -76,6 +76,10 @@ struct NodeState {
     bool is_pcie_ecam = false;
     bool is_virtio_mmio = false;
     bool is_gic_v2 = false;
+    bool is_psci = false;
+    PsciMethod psci_method = PsciMethod::None;
+    CpuEnableMethod cpu_enable_method = CpuEnableMethod::Unknown;
+    u64 cpu_release_addr = 0u;
     bool has_reg = false;
     u64 reg_base = 0u;
     u64 reg_size = 0u;
@@ -174,6 +178,9 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
             if (name.starts_with("memory@") || name == "memory") {
                 st.is_memory = true;
             }
+            if (name == "psci") {
+                st.is_psci = true;
+            }
             stack[depth] = st;
             ++depth;
             continue;
@@ -190,7 +197,21 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
             overflow_depth = false;
             const NodeState& node = stack[depth];
             if (node.is_cpu && node.in_cpus_branch) {
+                const u32 p_addr_cells = (depth >= 1u) ? stack[depth - 1u].addr_cells : 1u;
+                const u32 p_size_cells = (depth >= 1u) ? stack[depth - 1u].size_cells : 0u;
+                const usize entry_bytes = as<usize>(p_addr_cells + p_size_cells) * 4u;
+                const u64 mpidr = (entry_bytes > 0u && node.raw_reg.size() >= entry_bytes)
+                                      ? read_be_cells(node.raw_reg.data(), p_addr_cells)
+                                      : as<u64>(out.cpu_count);
+                if (out.cpu_count < FdtSummary::kMaxCpus) {
+                    out.cpu_mpidrs[out.cpu_count] = mpidr & 0xFF00FFFFFFULL;
+                    out.cpu_enable_methods[out.cpu_count] = node.cpu_enable_method;
+                    out.cpu_release_addrs[out.cpu_count] = node.cpu_release_addr;
+                }
                 ++out.cpu_count;
+            }
+            if (node.is_psci && node.psci_method != PsciMethod::None && out.psci_method == PsciMethod::None) {
+                out.psci_method = node.psci_method;
             }
             if (node.is_memory && !node.raw_reg.empty()) {
                 const u32 p_addr_cells = (depth >= 1u) ? stack[depth - 1u].addr_cells : 2u;
@@ -267,6 +288,29 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
                     compat_list_contains(prop_val, "arm,gic-400") ||
                     compat_list_contains(prop_val, "arm,gic-v2")) {
                     cur.is_gic_v2 = true;
+                }
+                if (compat_list_contains(prop_val, "arm,psci-1.0") ||
+                    compat_list_contains(prop_val, "arm,psci-0.2") ||
+                    compat_list_contains(prop_val, "arm,psci")) {
+                    cur.is_psci = true;
+                }
+            } else if (prop_name == "method") {
+                if (prop_string_eq(prop_val, "hvc")) {
+                    cur.psci_method = PsciMethod::Hvc;
+                } else if (prop_string_eq(prop_val, "smc")) {
+                    cur.psci_method = PsciMethod::Smc;
+                }
+            } else if (prop_name == "enable-method") {
+                if (prop_string_eq(prop_val, "psci")) {
+                    cur.cpu_enable_method = CpuEnableMethod::Psci;
+                } else if (prop_string_eq(prop_val, "spin-table")) {
+                    cur.cpu_enable_method = CpuEnableMethod::SpinTable;
+                }
+            } else if (prop_name == "cpu-release-addr") {
+                if (prop_len == 8u) {
+                    cur.cpu_release_addr = read_be_cells(prop_val.data(), 2u);
+                } else if (prop_len == 4u) {
+                    cur.cpu_release_addr = as<u64>(read_be32(prop_val.data()));
                 }
             } else if (prop_name == "reg") {
                 cur.raw_reg = prop_val;

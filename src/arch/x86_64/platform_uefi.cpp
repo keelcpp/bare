@@ -6,6 +6,7 @@
 #include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/random.h"
+#include "keel/bare/smp.h"
 #include "keel/format.h"
 #include "keel/memory.h"
 #include "mmu_x86_64_init.h"
@@ -41,6 +42,7 @@ using EfiPhysicalAddress = u64;
 
 constexpr EfiStatus kEfiSuccess = 0u;
 constexpr u32 kAllocateAnyPages = 0u;
+constexpr u32 kAllocateMaxAddress = 1u;
 constexpr u32 kEfiLoaderData = 2u;
 
 [[nodiscard]] constexpr bool is_usable_ram_type(u32 type) noexcept {
@@ -466,15 +468,31 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         }
     }
 
-    // 3. Allocate contiguous physical region for early heap + PageBitmapAllocator.
-    keel::bare::EfiPhysicalAddress alloc_base = 0u;
-    if (bs->allocate_pages(keel::bare::kAllocateAnyPages,
+    // 4. Allocate contiguous physical region (< 4 GiB so PML4 fits 32-bit CR3 in AP trampoline)
+    //    for early heap + PageBitmapAllocator, plus a 4 KiB AP trampoline page below 640 KiB.
+    keel::bare::EfiPhysicalAddress alloc_base = 0xFFFFFFFFULL;
+    if (bs->allocate_pages(keel::bare::kAllocateMaxAddress,
                            keel::bare::kEfiLoaderData,
                            keel::bare::kTotalAllocPages,
                            &alloc_base) != keel::bare::kEfiSuccess) {
-        keel::bare::console_write("[KEEL-BARE] FATAL: UEFI AllocatePages failed\n");
-        keel::bare::qemu_exit(false);
+        alloc_base = 0u;
+        if (bs->allocate_pages(keel::bare::kAllocateAnyPages,
+                               keel::bare::kEfiLoaderData,
+                               keel::bare::kTotalAllocPages,
+                               &alloc_base) != keel::bare::kEfiSuccess) {
+            keel::bare::console_write("[KEEL-BARE] FATAL: UEFI AllocatePages failed\n");
+            keel::bare::qemu_exit(false);
+        }
     }
+
+    keel::bare::EfiPhysicalAddress tramp_phys = 0x9FFFFULL;
+    if (bs->allocate_pages(keel::bare::kAllocateMaxAddress,
+                           keel::bare::kEfiLoaderData,
+                           1u,
+                           &tramp_phys) != keel::bare::kEfiSuccess) {
+        tramp_phys = 0u;
+    }
+    keel::bare::x86_64_set_ap_trampoline_phys(tramp_phys);
 
     // 5. Get memory map and call ExitBootServices.
     keel::usize map_entries = 0u;
@@ -597,12 +615,17 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         keel::bare::qemu_exit(false);
     }
 
+    // 11. Bring up all secondary AP cores via INIT-SIPI-SIPI.
+    const auto smp_res = keel::bare::smp_boot_secondary_cpus(keel::bare::g_boot_pages);
+    const keel::u32 online_cpus = smp_res.is_ok() ? smp_res.value() : keel::bare::online_cpu_count();
+
     keel::println("[KEEL-BARE] ExitBootServices ok: map_entries={} ram_mib={} gop={}",
                   map_entries,
                   usable_ram_bytes / (1024ULL * 1024ULL),
                   has_gop ? "yes" : "no");
-    keel::println("[KEEL-BARE] ACPI: cpus={} lapic=0x{:x} ecam=0x{:x} hpet=0x{:x} tsc_hz={}",
+    keel::println("[KEEL-BARE] ACPI: cpus={} online_cpus={} lapic=0x{:x} ecam=0x{:x} hpet=0x{:x} tsc_hz={}",
                   keel::bare::g_acpi_info.cpu_count,
+                  online_cpus,
                   keel::bare::g_acpi_info.lapic_phys,
                   keel::bare::g_acpi_info.pcie_ecam_phys,
                   keel::bare::g_acpi_info.hpet_phys,

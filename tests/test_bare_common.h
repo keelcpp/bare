@@ -13,6 +13,7 @@
 #include "keel/bare/net_device.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/random.h"
+#include "keel/bare/smp.h"
 #include "keel/bare/spinlock.h"
 #include "keel/format.h"
 #include "keel/hash_map.h"
@@ -229,7 +230,7 @@ inline void synthetic_irq_handler(u32 irq_num, void* raw_ctx) noexcept {
 inline void test_cpu_spinlock_irq_table(TestStats& st) noexcept {
     CpuLocal& cpu = current_cpu();
     st.check(cpu.self == &cpu, "cpu.self_ptr");
-    st.check(cpu.online, "cpu.online");
+    st.check(cpu.online.load(MemoryOrder::Acquire), "cpu.online");
     st.check(online_cpu_count() >= 1u, "cpu.online_count");
     st.check(!in_irq_context(), "cpu.not_in_irq");
 
@@ -280,6 +281,8 @@ inline void test_cpu_spinlock_irq_table(TestStats& st) noexcept {
     st.check(!in_irq_context(), "irq.depth_restored");
     st.check(irq_unregister(200u).is_ok(), "irq.unregister");
     st.check(!irq_dispatch(200u), "irq.dispatch_after_unreg");
+
+    st.check(smp_call_on_others_sync(nullptr, nullptr).code == ErrorCode::InvalidArgument, "smp.null_cb_reject");
 
     keel::println("[PASS] CpuLocal + TicketSpinLock + IrqSpinLock + IRQ dispatch table");
 }
@@ -429,6 +432,157 @@ inline void test_live_timer_interrupts(TestStats& st) noexcept {
                   irqs1 - irqs0,
                   (ns1 - ns0) / 1000ULL);
 }
+
+struct SmpStressCtx {
+    Atomic<u32> seen_mask{0u};
+    Atomic<u32> ready_count{0u};
+    Atomic<u32> in_irq_ok{0u};
+    u32 expected_others = 0u;
+    IrqSpinLock lock{};
+    u32 non_atomic_counter = 0u;
+};
+
+inline void smp_stress_cb(void* raw) noexcept {
+    auto* c = static_cast<SmpStressCtx*>(raw);
+    const u32 id = current_cpu_id();
+    if (in_irq_context()) {
+        c->in_irq_ok.fetch_add(1u, MemoryOrder::Relaxed);
+    }
+    c->seen_mask.fetch_or(u32{1} << id, MemoryOrder::Release);
+    c->ready_count.fetch_add(1u, MemoryOrder::Release);
+    u32 spins = 0u;
+    while (c->ready_count.load(MemoryOrder::Acquire) < c->expected_others && ++spins < 500000u) {
+        cpu_relax();
+    }
+    for (u32 i = 0u; i < 1000u; ++i) {
+        IrqSpinLockGuard g(c->lock);
+        ++c->non_atomic_counter;
+    }
+}
+
+struct SmpTlbCtx {
+    u64 va = 0u;
+    Atomic<u32> touched{0u};
+    Atomic<u32> faults{0u};
+    IrqSpinLock lock{};
+};
+
+inline void smp_tlb_populate_cb(void* raw) noexcept {
+    auto* c = static_cast<SmpTlbCtx*>(raw);
+    volatile u8* p = reinterpret_cast<volatile u8*>(as<usize>(c->va));
+    IrqSpinLockGuard g(c->lock);
+    const u8 cur = *p;
+    if (cur == 0x42u || cur == 0x55u) {
+        *p = 0x55u;
+        c->touched.fetch_add(1u, MemoryOrder::Release);
+    }
+}
+
+inline void smp_tlb_probe_write_cb(void* raw) noexcept {
+    auto* c = static_cast<SmpTlbCtx*>(raw);
+    const FaultProbeResult r = mmu_probe_write_u8(c->va, 0xEEu);
+    if (r.faulted && r.fault_addr == c->va) {
+        c->faults.fetch_add(1u, MemoryOrder::Release);
+    }
+}
+
+inline void smp_tlb_probe_read_cb(void* raw) noexcept {
+    auto* c = static_cast<SmpTlbCtx*>(raw);
+    const FaultProbeResult r = mmu_probe_read_u8(c->va);
+    if (r.faulted && r.fault_addr == c->va) {
+        c->faults.fetch_add(1u, MemoryOrder::Release);
+    }
+}
+
+struct SmpPageStressCtx {
+    PageBitmapAllocator* pages = nullptr;
+    Atomic<u32> failures{0u};
+};
+
+inline void smp_page_stress_cb(void* raw) noexcept {
+    auto* c = static_cast<SmpPageStressCtx*>(raw);
+    if (!c || !c->pages) return;
+    const u64 stamp = u64{0x5A00000000000000ULL} | as<u64>(current_cpu_id() + 1u);
+    for (u32 i = 0u; i < 32u; ++i) {
+        const u64 pa = c->pages->alloc_page();
+        if (pa == 0u) {
+            c->failures.fetch_add(1u, MemoryOrder::Relaxed);
+            continue;
+        }
+        volatile u64* ptr = static_cast<volatile u64*>(phys_to_virt(pa));
+        const u64 pattern = stamp ^ as<u64>(i);
+        *ptr = pattern;
+        if (*ptr != pattern) {
+            c->failures.fetch_add(1u, MemoryOrder::Relaxed);
+        }
+        if (c->pages->free_pages(pa, 1u).is_err()) {
+            c->failures.fetch_add(1u, MemoryOrder::Relaxed);
+        }
+    }
+}
+
+inline void test_smp_multicore(PageBitmapAllocator& pages, TestStats& st) noexcept {
+    const u32 online = online_cpu_count();
+    st.check(online == 4u, "smp.four_cores_online");
+    if (online <= 1u) return;
+
+    // 1. Verify all 4 cores are online, have valid CpuLocal pointers, and tick independent timers.
+    sleep_us(10000u);
+    bool all_timers_ok = true;
+    for (u32 i = 0u; i < online; ++i) {
+        CpuLocal& c = cpu_by_id(i);
+        if (!c.online.load(MemoryOrder::Acquire) || c.self != &c || c.cpu_id != i ||
+            c.timer_ticks.load(MemoryOrder::Relaxed) == 0u) {
+            all_timers_ok = false;
+        }
+    }
+    st.check(all_timers_ok, "smp.per_core_timers_ticking");
+
+    // 2. Synchronous CallFunction IPI + contended 3-core IrqSpinLock stress.
+    SmpStressCtx sctx{};
+    sctx.expected_others = online - 1u;
+    st.check(smp_call_on_others_sync(&smp_stress_cb, &sctx).is_ok(), "smp.ipi_stress_call");
+    const u32 expected_mask = (u32{1} << online) - 2u; // bits 1..online-1
+    st.check(sctx.seen_mask.load(MemoryOrder::Acquire) == expected_mask, "smp.ipi_all_other_cores");
+    st.check(sctx.in_irq_ok.load(MemoryOrder::Acquire) == online - 1u, "smp.ipi_in_irq_ctx");
+    st.check(sctx.non_atomic_counter == (online - 1u) * 1000u, "smp.contended_irqlock_3000");
+
+    // 3. Cross-core synchronous TLB shootdown on RO protect and unmap.
+    auto ga_res = mmu_alloc_guarded(pages, 1u);
+    st.check(ga_res.is_ok(), "smp.tlb_alloc");
+    if (ga_res.is_ok()) {
+        const GuardedAllocation ga = ga_res.value();
+        volatile u8* p = reinterpret_cast<volatile u8*>(as<usize>(ga.usable_va));
+        *p = 0x42u;
+
+        SmpTlbCtx tctx{};
+        tctx.va = ga.usable_va;
+        st.check(smp_call_on_others_sync(&smp_tlb_populate_cb, &tctx).is_ok(), "smp.tlb_populate_call");
+        st.check(tctx.touched.load(MemoryOrder::Acquire) == online - 1u, "smp.tlb_remote_populated");
+
+        // Switch to RO on BSP -> must shoot down remote writable TLB entries.
+        st.check(mmu_protect_page(ga.usable_va, PagePerms::kernel_ro()).is_ok(), "smp.tlb_protect_ro");
+        tctx.faults.store(0u, MemoryOrder::Relaxed);
+        st.check(smp_call_on_others_sync(&smp_tlb_probe_write_cb, &tctx).is_ok(), "smp.tlb_ro_probe_call");
+        st.check(tctx.faults.load(MemoryOrder::Acquire) == online - 1u, "smp.tlb_shootdown_ro_fault");
+        st.check(*p == 0x55u, "smp.tlb_ro_data_intact");
+
+        // Free/unmap on BSP -> must shoot down remote readable TLB entries.
+        st.check(mmu_free_guarded(pages, ga).is_ok(), "smp.tlb_free_unmap");
+        tctx.faults.store(0u, MemoryOrder::Relaxed);
+        st.check(smp_call_on_others_sync(&smp_tlb_probe_read_cb, &tctx).is_ok(), "smp.tlb_unmap_probe_call");
+        st.check(tctx.faults.load(MemoryOrder::Acquire) == online - 1u, "smp.tlb_shootdown_unmap_fault");
+    }
+
+    // 4. Concurrent 3-AP PageBitmapAllocator alloc/write/verify/free stress.
+    const usize free_before = pages.free_pages();
+    SmpPageStressCtx pctx{&pages, {}};
+    st.check(smp_call_on_others_sync(&smp_page_stress_cb, &pctx).is_ok(), "smp.page_alloc_stress_call");
+    st.check(pctx.failures.load(MemoryOrder::Acquire) == 0u, "smp.page_alloc_stress_ok");
+    st.check(pages.free_pages() == free_before, "smp.page_alloc_stress_restored");
+
+    keel::println("[PASS] SMP 4-core (per-core timers, CallFunction IPIs, contended IrqSpinLock, TLB shootdown, PageBitmapAllocator)");
+}
 #endif
 
 inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
@@ -457,6 +611,7 @@ inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     test_higher_half_mmu(pages, st);
     test_hw_discovery(st);
     test_live_timer_interrupts(st);
+    test_smp_multicore(pages, st);
     const u64 t1 = monotonic_ticks();
     st.check(t1 >= t0, "clock.monotonic");
     st.check(freq > 0u, "clock.calibrated_freq");

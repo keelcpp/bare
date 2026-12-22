@@ -3,12 +3,15 @@
 #include "keel/bare/cpu.h"
 #include "keel/bare/irq.h"
 #include "keel/bare/mmu.h"
+#include "keel/bare/smp.h"
 #include "keel/bare/spinlock.h"
 #include "mmu_x86_64_init.h"
 
 namespace keel::bare {
 
 const AcpiInfo& x86_64_acpi_info() noexcept;
+void smp_handle_resched_ipi() noexcept;
+void smp_handle_call_ipi() noexcept;
 
 namespace {
 
@@ -19,16 +22,20 @@ constexpr u32 kLapicId       = 0x020u;
 constexpr u32 kLapicTpr      = 0x080u;
 constexpr u32 kLapicEoi      = 0x0B0u;
 constexpr u32 kLapicSvr      = 0x0F0u;
-constexpr u32 kLapicEsr      = 0x280u;
-constexpr u32 kLapicLvtTimer = 0x320u;
-constexpr u32 kLapicLvtLint0 = 0x350u;
-constexpr u32 kLapicLvtLint1 = 0x360u;
-constexpr u32 kLapicLvtError = 0x370u;
+constexpr u32 kLapicEsr       = 0x280u;
+constexpr u32 kLapicIcrLow    = 0x300u;
+constexpr u32 kLapicIcrHigh   = 0x310u;
+constexpr u32 kLapicLvtTimer  = 0x320u;
+constexpr u32 kLapicLvtLint0  = 0x350u;
+constexpr u32 kLapicLvtLint1  = 0x360u;
+constexpr u32 kLapicLvtError  = 0x370u;
 constexpr u32 kLapicTimerInit = 0x380u;
 constexpr u32 kLapicTimerCur  = 0x390u;
 constexpr u32 kLapicTimerDiv  = 0x3E0u;
 
 constexpr u32 kTimerVector = 32u;
+constexpr u32 kIpiRescheduleVector = 240u;
+constexpr u32 kIpiCallVector = 241u;
 constexpr u32 kSpuriousVector = 255u;
 
 constinit bool g_x2apic = false;
@@ -36,6 +43,15 @@ constinit u64 g_lapic_phys = 0xFEE00000ULL;
 constinit u32 g_timer_hz = 0u;
 constinit u32 g_timer_reload = 0u;
 constinit bool g_timer_registered = false;
+constinit bool g_ipis_registered = false;
+
+void ipi_resched_isr(u32 /*irq_num*/, void* /*ctx*/) noexcept {
+    smp_handle_resched_ipi();
+}
+
+void ipi_call_isr(u32 /*irq_num*/, void* /*ctx*/) noexcept {
+    smp_handle_call_ipi();
+}
 
 inline void outb_pic(u16 port, u8 val) noexcept {
     asm volatile("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -71,6 +87,21 @@ void lapic_write(u32 reg, u32 val) noexcept {
         return;
     }
     *reinterpret_cast<volatile u32*>(as<usize>(reinterpret_cast<usize>(phys_to_virt(g_lapic_phys + reg)))) = val;
+}
+
+void lapic_send_icr(u32 target_apic_id, u32 icr_low) noexcept {
+    IrqGuard guard;
+    if (g_x2apic) {
+        const u64 val = (as<u64>(target_apic_id) << 32) | as<u64>(icr_low);
+        wrmsr_lapic(kMsrX2ApicBase + (kLapicIcrLow >> 4), val);
+        return;
+    }
+    lapic_write(kLapicIcrHigh, target_apic_id << 24);
+    lapic_write(kLapicIcrLow, icr_low);
+    u32 spins = 0u;
+    while ((lapic_read(kLapicIcrLow) & (u32{1} << 12)) != 0u && ++spins < 100000u) {
+        cpu_relax();
+    }
 }
 
 void disable_legacy_pic() noexcept {
@@ -134,8 +165,45 @@ Error irq_init_controller() noexcept {
         }
     }
 
+    if (!g_ipis_registered) {
+        const Error e0 = irq_register(kIpiRescheduleVector, &ipi_resched_isr, nullptr);
+        if (e0.is_err()) return e0;
+        const Error e1 = irq_register(kIpiCallVector, &ipi_call_isr, nullptr);
+        if (e1.is_err()) return e1;
+        g_ipis_registered = true;
+    }
+
     x86_64_init_local_lapic();
     return Error::ok();
+}
+
+void x86_64_lapic_send_init(u32 target_apic_id) noexcept {
+    // INIT Assert (delivery mode 0b101 = 0x500, level assert = 0x4000).
+    lapic_send_icr(target_apic_id, 0x00004500u);
+}
+
+void x86_64_lapic_send_sipi(u32 target_apic_id, u8 vector) noexcept {
+    // Startup IPI (delivery mode 0b110 = 0x600, level assert = 0x4000).
+    lapic_send_icr(target_apic_id, 0x00004600u | as<u32>(vector));
+}
+
+Error smp_send_ipi(u32 target_cpu_id, IpiKind kind) noexcept {
+    if (target_cpu_id >= kMaxCpus || !cpu_by_id(target_cpu_id).online.load(MemoryOrder::Acquire)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const u32 vector = (kind == IpiKind::CallFunction) ? kIpiCallVector : kIpiRescheduleVector;
+    lapic_send_icr(cpu_by_id(target_cpu_id).hw_id, 0x00004000u | vector);
+    return Error::ok();
+}
+
+void smp_broadcast_ipi_others(IpiKind kind) noexcept {
+    const u32 vector = (kind == IpiKind::CallFunction) ? kIpiCallVector : kIpiRescheduleVector;
+    // Shorthand 0b11 (all excluding self) = 0x000C0000.
+    lapic_send_icr(0u, 0x000C4000u | vector);
+}
+
+void arch_smp_broadcast_call_ipi() noexcept {
+    smp_broadcast_ipi_others(IpiKind::CallFunction);
 }
 
 void x86_64_handle_hw_irq(u32 vector) noexcept {

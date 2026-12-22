@@ -24,5 +24,7 @@ struct X86PeImageRange {
                                     const FramebufferInfo* fb) noexcept;
 
 [[nodiscard]] Error x86_64_ensure_mmio_uc(u64 phys_addr, usize byte_len) noexcept;
+void x86_64_set_ap_trampoline_phys(u64 phys_addr) noexcept;
+[[nodiscard]] u64 x86_64_ap_trampoline_phys() noexcept;
 
 } // namespace keel::bare

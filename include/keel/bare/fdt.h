@@ -12,15 +12,33 @@ struct MemRange {
     u64 size = 0u;
 };
 
+enum class PsciMethod : u8 {
+    None = 0,
+    Hvc = 1,
+    Smc = 2,
+};
+
+enum class CpuEnableMethod : u8 {
+    Unknown = 0,
+    Psci = 1,
+    SpinTable = 2,
+};
+
 // Summary of hardware discovered from a Flattened Device Tree (FDT / DTB blob).
 struct FdtSummary {
     static constexpr usize kMaxRamRanges = 8u;
     static constexpr usize kMaxVirtioMmio = 32u;
+    static constexpr usize kMaxCpus = 64u;
 
     StaticArray<MemRange, kMaxRamRanges> ram_ranges{};
     usize ram_range_count = 0u;
 
     u32 cpu_count = 0u;
+    StaticArray<u64, kMaxCpus> cpu_mpidrs{};
+    StaticArray<CpuEnableMethod, kMaxCpus> cpu_enable_methods{};
+    StaticArray<u64, kMaxCpus> cpu_release_addrs{};
+    PsciMethod psci_method = PsciMethod::None;
+
     u64 pl011_base = 0u;
     u64 pcie_ecam_base = 0u;
     u64 gicd_base = 0u;

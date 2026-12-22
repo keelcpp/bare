@@ -58,6 +58,7 @@ Error PageBitmapAllocator::init(u64 base_addr, usize total_pages, MutArrayRef<u6
     if (bitmap.data() == nullptr || bitmap.size() < needed) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
+    IrqSpinLockGuard guard(m_lock);
     m_base_addr = base_addr;
     m_total_pages = total_pages;
     m_used_pages = 0u;
@@ -67,6 +68,16 @@ Error PageBitmapAllocator::init(u64 base_addr, usize total_pages, MutArrayRef<u6
         m_bitmap[i] = 0u;
     }
     return Error::ok();
+}
+
+usize PageBitmapAllocator::used_pages() const noexcept {
+    IrqSpinLockGuard guard(m_lock);
+    return m_used_pages;
+}
+
+usize PageBitmapAllocator::free_pages() const noexcept {
+    IrqSpinLockGuard guard(m_lock);
+    return m_total_pages - m_used_pages;
 }
 
 bool PageBitmapAllocator::is_page_used(usize idx) const noexcept {
@@ -92,7 +103,7 @@ bool PageBitmapAllocator::range_is_free(usize start_idx, usize count) const noex
     return true;
 }
 
-u64 PageBitmapAllocator::alloc_page() noexcept {
+u64 PageBitmapAllocator::alloc_page_locked() noexcept {
     if (!is_initialized() || m_used_pages >= m_total_pages) return 0u;
     const usize words = m_bitmap.size();
     const usize start_word = m_next_hint / kBitsPerWord;
@@ -111,12 +122,18 @@ u64 PageBitmapAllocator::alloc_page() noexcept {
     return 0u;
 }
 
+u64 PageBitmapAllocator::alloc_page() noexcept {
+    IrqSpinLockGuard guard(m_lock);
+    return alloc_page_locked();
+}
+
 u64 PageBitmapAllocator::alloc_pages(usize count, usize align_pages) noexcept {
-    if (!is_initialized() || count == 0u || count > free_pages() || !is_pow2(align_pages)) {
+    IrqSpinLockGuard guard(m_lock);
+    if (!is_initialized() || count == 0u || count > (m_total_pages - m_used_pages) || !is_pow2(align_pages)) {
         return 0u;
     }
     if (count == 1u && align_pages == 1u) {
-        return alloc_page();
+        return alloc_page_locked();
     }
 
     const u64 base_page = m_base_addr / as<u64>(kPageSize);
@@ -149,6 +166,7 @@ u64 PageBitmapAllocator::alloc_pages(usize count, usize align_pages) noexcept {
 }
 
 Error PageBitmapAllocator::free_pages(u64 addr, usize count) noexcept {
+    IrqSpinLockGuard guard(m_lock);
     if (!is_initialized() || count == 0u || (addr & as<u64>(kPageSize - 1u)) != 0u) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
@@ -176,6 +194,7 @@ Error PageBitmapAllocator::free_pages(u64 addr, usize count) noexcept {
 }
 
 void PageBitmapAllocator::reserve_range(u64 start_addr, u64 size_bytes) noexcept {
+    IrqSpinLockGuard guard(m_lock);
     if (!is_initialized() || size_bytes == 0u) return;
     const u64 pool_end = m_base_addr + as<u64>(m_total_pages) * as<u64>(kPageSize);
     if (start_addr >= pool_end) return;

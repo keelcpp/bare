@@ -1,4 +1,5 @@
 #include "keel/bare/arch.h"
+#include "keel/bare/cpu.h"
 #include "keel/core.h"
 #include "keel/number.h"
 
@@ -59,11 +60,11 @@ struct X86TrapFrame {
     u64 ss;
 };
 
-alignas(16) u64 g_gdt[7]{};
-alignas(16) Tss64 g_tss{};
+alignas(16) u64 g_percpu_gdt[kMaxCpus][7]{};
+alignas(16) Tss64 g_percpu_tss[kMaxCpus]{};
 alignas(16) IdtEntry g_idt[256]{};
-alignas(16) u8 g_ist1_stack[16384]{}; // #DF (vector 8)
-alignas(16) u8 g_ist2_stack[16384]{}; // #NMI (vector 2)
+alignas(16) u8 g_ist1_stack[16384]{}; // BSP #DF (vector 8)
+alignas(16) u8 g_ist2_stack[16384]{}; // BSP #NMI (vector 2)
 
 void set_idt_entry(usize vec, void (*handler)(), u8 ist, u8 type_attr) noexcept {
     const u64 addr = reinterpret_cast<u64>(handler);
@@ -270,7 +271,8 @@ asm(
     ".text\n"
 );
 
-void x86_64_init_gdt_idt() noexcept {
+void x86_64_init_cpu_gdt_tss(u32 cpu_id, u64 ist1_top, u64 ist2_top) noexcept {
+    if (cpu_id >= kMaxCpus) return;
     // Enable CR4.OSFXSR (bit 9) and CR4.OSXMMEXCPT (bit 10) for fxsave64 / fxrstor64 in ISRs.
     u64 cr4 = 0u;
     asm volatile(
@@ -282,27 +284,31 @@ void x86_64_init_gdt_idt() noexcept {
         : "memory"
     );
 
+    u64* gdt = g_percpu_gdt[cpu_id];
+    Tss64& tss = g_percpu_tss[cpu_id];
+    tss = Tss64{};
+
     // Populate 64-bit GDT (Kernel CS=0x08, DS=0x10, User DS=0x18, CS=0x20, TSS=0x28..0x30).
-    g_gdt[0] = 0x0000000000000000ULL;
-    g_gdt[1] = 0x00AF9A000000FFFFULL;
-    g_gdt[2] = 0x00CF92000000FFFFULL;
-    g_gdt[3] = 0x00CFF2000000FFFFULL;
-    g_gdt[4] = 0x00AFFA000000FFFFULL;
+    gdt[0] = 0x0000000000000000ULL;
+    gdt[1] = 0x00AF9A000000FFFFULL;
+    gdt[2] = 0x00CF92000000FFFFULL;
+    gdt[3] = 0x00CFF2000000FFFFULL;
+    gdt[4] = 0x00AFFA000000FFFFULL;
 
-    g_tss.ist1 = reinterpret_cast<u64>(g_ist1_stack + sizeof(g_ist1_stack));
-    g_tss.ist2 = reinterpret_cast<u64>(g_ist2_stack + sizeof(g_ist2_stack));
-    g_tss.iomap_base = as<u16>(sizeof(Tss64));
+    tss.ist1 = ist1_top;
+    tss.ist2 = ist2_top;
+    tss.iomap_base = as<u16>(sizeof(Tss64));
 
-    const u64 tss_base = reinterpret_cast<u64>(&g_tss);
+    const u64 tss_base = reinterpret_cast<u64>(&tss);
     const u64 tss_limit = as<u64>(sizeof(Tss64) - 1u);
-    g_gdt[5] = (tss_limit & 0xFFFFu) |
-               ((tss_base & 0xFFFFFFu) << 16) |
-               (u64{0x89} << 40) |
-               (((tss_limit >> 16) & 0xFu) << 48) |
-               (((tss_base >> 24) & 0xFFu) << 56);
-    g_gdt[6] = (tss_base >> 32) & 0xFFFFFFFFULL;
+    gdt[5] = (tss_limit & 0xFFFFu) |
+             ((tss_base & 0xFFFFFFu) << 16) |
+             (u64{0x89} << 40) |
+             (((tss_limit >> 16) & 0xFu) << 48) |
+             (((tss_base >> 24) & 0xFFu) << 56);
+    gdt[6] = (tss_base >> 32) & 0xFFFFFFFFULL;
 
-    const Gdtr gdtr{as<u16>(sizeof(g_gdt) - 1u), reinterpret_cast<u64>(g_gdt)};
+    const Gdtr gdtr{as<u16>(sizeof(g_percpu_gdt[0]) - 1u), reinterpret_cast<u64>(gdt)};
     asm volatile(
         "lgdt (%0)\n"
         "movw $0x10, %%ax\n"
@@ -322,6 +328,19 @@ void x86_64_init_gdt_idt() noexcept {
         : "r"(&gdtr)
         : "rax", "memory"
     );
+}
+
+void x86_64_load_idt() noexcept {
+    const Idtr idtr{as<u16>(sizeof(g_idt) - 1u), reinterpret_cast<u64>(g_idt)};
+    asm volatile("lidt (%0)" : : "r"(&idtr) : "memory");
+}
+
+void x86_64_init_gdt_idt() noexcept {
+    x86_64_init_cpu_gdt_tss(
+        0u,
+        reinterpret_cast<u64>(g_ist1_stack + sizeof(g_ist1_stack)),
+        reinterpret_cast<u64>(g_ist2_stack + sizeof(g_ist2_stack))
+    );
 
     for (usize i = 0u; i < 256u; ++i) {
         u8 ist = 0u;
@@ -333,8 +352,7 @@ void x86_64_init_gdt_idt() noexcept {
         set_idt_entry(i, bare_x86_isr_table[i], ist, 0x8Eu);
     }
 
-    const Idtr idtr{as<u16>(sizeof(g_idt) - 1u), reinterpret_cast<u64>(g_idt)};
-    asm volatile("lidt (%0)" : : "r"(&idtr) : "memory");
+    x86_64_load_idt();
 }
 
 } // namespace keel::bare
