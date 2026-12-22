@@ -3,6 +3,7 @@
 #include "keel/bare/fdt.h"
 #include "keel/bare/irq.h"
 #include "keel/bare/mmu.h"
+#include "keel/bare/sched.h"
 #include "keel/bare/smp.h"
 #include "keel/bare/spinlock.h"
 
@@ -82,6 +83,7 @@ void arm_timer_isr(u32 /*irq_num*/, void* /*ctx*/) noexcept {
         : "r"(reload)
         : "memory"
     );
+    sched_timer_tick();
 }
 
 } // namespace

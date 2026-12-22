@@ -2,6 +2,7 @@
 #include "keel/atomic.h"
 #include "keel/bare/arch.h"
 #include "keel/bare/cpu.h"
+#include "keel/bare/sched.h"
 #include "keel/bare/spinlock.h"
 
 namespace keel::bare {
@@ -55,6 +56,7 @@ Error smp_call_on_others_sync(SmpCallFn fn, void* ctx) noexcept {
 
     // Hold TicketSpinLock with local IRQs ENABLED so competing senders still handle incoming IPIs.
     SpinLockGuard lock_guard(g_call_lock);
+    PreemptGuard preempt_guard;
 
     const u32 caller_id = current_cpu_id();
     u64 target_mask = 0u;

@@ -1,5 +1,6 @@
 #include "keel/bare/arch.h"
 #include "keel/bare/cpu.h"
+#include "keel/bare/sched.h"
 #include "keel/core.h"
 #include "keel/number.h"
 
@@ -97,6 +98,9 @@ extern void (*const bare_x86_isr_table[256])();
 void bare_x86_64_handle_exception(X86TrapFrame* frame) noexcept {
     if (frame && frame->vector >= 32u) {
         x86_64_handle_hw_irq(as<u32>(frame->vector));
+        if ((frame->rflags & 0x200ULL) != 0u) {
+            sched_preempt_from_irq();
+        }
         return;
     }
     const u64 cr2 = (frame && frame->vector == 14u) ? read_cr2() : 0u;
@@ -232,6 +236,61 @@ asm(
     "    popq %rax\n"
     "    addq $16, %rsp\n"        // Pop vector and error_code
     "    iretq\n"
+    // ms_abi callee-saved context switch: %rcx = prev, %rdx = next (240 bytes).
+    ".global bare_x86_64_context_switch\n"
+    ".balign 16\n"
+    "bare_x86_64_context_switch:\n"
+    "    movq %rsp, 0x00(%rcx)\n"
+    "    movq %rbx, 0x08(%rcx)\n"
+    "    movq %rbp, 0x10(%rcx)\n"
+    "    movq %rdi, 0x18(%rcx)\n"
+    "    movq %rsi, 0x20(%rcx)\n"
+    "    movq %r12, 0x28(%rcx)\n"
+    "    movq %r13, 0x30(%rcx)\n"
+    "    movq %r14, 0x38(%rcx)\n"
+    "    movq %r15, 0x40(%rcx)\n"
+    "    stmxcsr 0x48(%rcx)\n"
+    "    movups %xmm6,  0x50(%rcx)\n"
+    "    movups %xmm7,  0x60(%rcx)\n"
+    "    movups %xmm8,  0x70(%rcx)\n"
+    "    movups %xmm9,  0x80(%rcx)\n"
+    "    movups %xmm10, 0x90(%rcx)\n"
+    "    movups %xmm11, 0xA0(%rcx)\n"
+    "    movups %xmm12, 0xB0(%rcx)\n"
+    "    movups %xmm13, 0xC0(%rcx)\n"
+    "    movups %xmm14, 0xD0(%rcx)\n"
+    "    movups %xmm15, 0xE0(%rcx)\n"
+    "    movups 0x50(%rdx), %xmm6\n"
+    "    movups 0x60(%rdx), %xmm7\n"
+    "    movups 0x70(%rdx), %xmm8\n"
+    "    movups 0x80(%rdx), %xmm9\n"
+    "    movups 0x90(%rdx), %xmm10\n"
+    "    movups 0xA0(%rdx), %xmm11\n"
+    "    movups 0xB0(%rdx), %xmm12\n"
+    "    movups 0xC0(%rdx), %xmm13\n"
+    "    movups 0xD0(%rdx), %xmm14\n"
+    "    movups 0xE0(%rdx), %xmm15\n"
+    "    ldmxcsr 0x48(%rdx)\n"
+    "    movq 0x08(%rdx), %rbx\n"
+    "    movq 0x10(%rdx), %rbp\n"
+    "    movq 0x18(%rdx), %rdi\n"
+    "    movq 0x20(%rdx), %rsi\n"
+    "    movq 0x28(%rdx), %r12\n"
+    "    movq 0x30(%rdx), %r13\n"
+    "    movq 0x38(%rdx), %r14\n"
+    "    movq 0x40(%rdx), %r15\n"
+    "    movq 0x00(%rdx), %rsp\n"
+    "    retq\n"
+    ".global bare_x86_64_thread_start\n"
+    ".balign 16\n"
+    "bare_x86_64_thread_start:\n"
+    "    xorq %rbp, %rbp\n"
+    "    movq %r12, %rcx\n"
+    "    subq $32, %rsp\n"
+    "    callq bare_thread_bootstrap\n"
+    "1:\n"
+    "    hlt\n"
+    "    jmp 1b\n"
     ".section .rdata,\"dr\"\n"
     ".balign 8\n"
     ".global bare_x86_isr_table\n"
@@ -328,6 +387,13 @@ void x86_64_init_cpu_gdt_tss(u32 cpu_id, u64 ist1_top, u64 ist2_top) noexcept {
         : "r"(&gdtr)
         : "rax", "memory"
     );
+}
+
+void x86_64_set_kernel_stack_top(u64 rsp0) noexcept {
+    const u32 cid = current_cpu_id();
+    if (cid < kMaxCpus) {
+        g_percpu_tss[cid].rsp0 = rsp0;
+    }
 }
 
 void x86_64_load_idt() noexcept {

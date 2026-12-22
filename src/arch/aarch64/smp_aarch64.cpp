@@ -5,6 +5,7 @@
 #include "keel/bare/fdt.h"
 #include "keel/bare/irq.h"
 #include "keel/bare/mmu.h"
+#include "keel/bare/sched.h"
 
 extern "C" {
 void bare_aarch64_secondary_entry() noexcept;
@@ -70,9 +71,7 @@ extern "C" [[noreturn]] void bare_aarch64_ap_main(AArch64ApBootSlot* slot) noexc
     keel::discard(aarch64_start_local_timer());
     cpu_mark_online();
     slot->ready.store(1u, MemoryOrder::Release);
-    for (;;) {
-        asm volatile("wfi" ::: "memory");
-    }
+    sched_ap_idle_loop();
 }
 
 Result<u32> smp_boot_secondary_cpus(PageBitmapAllocator& pages) noexcept {

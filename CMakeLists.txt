@@ -17,7 +17,9 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/kernel/irq.cpp
     src/kernel/mmu_common.cpp
     src/kernel/page_alloc.cpp
+    src/kernel/sched.cpp
     src/kernel/smp.cpp
+    src/kernel/tls.cpp
     src/drivers/ram_block_device.cpp
     src/drivers/loopback_net_device.cpp
 )
@@ -206,6 +208,7 @@ else()
         ${_KEEL_CORE_SOURCES}
         src/pal/cxx_abi.cpp
         src/pal/keel_freestanding.cpp
+        src/pal/keel_sync_thread_pal.cpp
     )
     target_compile_features(keel_bare_runtime PUBLIC cxx_std_20)
     target_include_directories(keel_bare_runtime PUBLIC

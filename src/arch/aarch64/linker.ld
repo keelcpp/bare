@@ -18,16 +18,28 @@ SECTIONS
     .rodata : ALIGN(4096) {
         __rodata_start = .;
         *(.rodata .rodata.*)
-        . = ALIGN(4096);
-        __rodata_end = .;
-    }
-
-    .init_array : ALIGN(8) {
+        . = ALIGN(8);
         __init_array_start = .;
         KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
         KEEP(*(.init_array .ctors))
         __init_array_end = .;
     }
+
+    .tdata : ALIGN(64) {
+        __tdata_start = .;
+        *(.tdata .tdata.*)
+        __tdata_end = .;
+    }
+
+    .tbss (NOLOAD) : ALIGN(64) {
+        __tbss_start = .;
+        *(.tbss .tbss.*)
+        *(.tcommon)
+        __tbss_end = .;
+    }
+
+    . = ALIGN(4096);
+    __rodata_end = .;
 
     .data : ALIGN(4096) {
         __data_start = .;

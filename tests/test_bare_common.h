@@ -13,12 +13,18 @@
 #include "keel/bare/net_device.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/random.h"
+#include "keel/bare/sched.h"
 #include "keel/bare/smp.h"
 #include "keel/bare/spinlock.h"
+#include "keel/bare/tls.h"
 #include "keel/format.h"
 #include "keel/hash_map.h"
 #include "keel/number.h"
 #include "keel/string.h"
+#include "keel/sync.h"
+#include "keel/thread.h"
+#include "keel/thread_pool.h"
+#include "keel/time.h"
 #include "keel/utf8.h"
 
 namespace keel::bare::tests {
@@ -291,6 +297,7 @@ inline void test_cpu_spinlock_irq_table(TestStats& st) noexcept {
 } // namespace keel::bare::tests
 
 namespace keel::bare {
+usize freestanding_heap_free_bytes() noexcept;
 #if defined(__aarch64__)
 const FdtSummary& aarch64_fdt_summary() noexcept;
 #elif defined(__x86_64__)
@@ -541,8 +548,13 @@ inline void test_smp_multicore(PageBitmapAllocator& pages, TestStats& st) noexce
     // 2. Synchronous CallFunction IPI + contended 3-core IrqSpinLock stress.
     SmpStressCtx sctx{};
     sctx.expected_others = online - 1u;
-    st.check(smp_call_on_others_sync(&smp_stress_cb, &sctx).is_ok(), "smp.ipi_stress_call");
-    const u32 expected_mask = (u32{1} << online) - 2u; // bits 1..online-1
+    u32 caller_id = 0u;
+    {
+        PreemptGuard pg;
+        caller_id = current_cpu_id();
+        st.check(smp_call_on_others_sync(&smp_stress_cb, &sctx).is_ok(), "smp.ipi_stress_call");
+    }
+    const u32 expected_mask = ((u32{1} << online) - 1u) & ~(u32{1} << caller_id);
     st.check(sctx.seen_mask.load(MemoryOrder::Acquire) == expected_mask, "smp.ipi_all_other_cores");
     st.check(sctx.in_irq_ok.load(MemoryOrder::Acquire) == online - 1u, "smp.ipi_in_irq_ctx");
     st.check(sctx.non_atomic_counter == (online - 1u) * 1000u, "smp.contended_irqlock_3000");
@@ -585,6 +597,366 @@ inline void test_smp_multicore(PageBitmapAllocator& pages, TestStats& st) noexce
 }
 #endif
 
+struct GlobalDynTlsProbe {
+    u64 magic = 0u;
+    GlobalDynTlsProbe() noexcept : magic(0x7788u) {}
+};
+
+// Module-level TLS variables exercised across threads and preemptions.
+inline thread_local u64 g_test_tls_tdata = 0x123456789ABCDEF0ULL;
+inline thread_local u64 g_test_tls_tbss = 0u;
+inline thread_local GlobalDynTlsProbe g_dyn_tls_probe{};
+
+struct TlsDtorProbe {
+    u64 tag = 0u;
+    Atomic<u32>* counter = nullptr;
+    TlsDtorProbe() noexcept = default;
+    ~TlsDtorProbe() noexcept {
+        if (counter) {
+            counter->fetch_add(1u, MemoryOrder::Release);
+        }
+    }
+};
+
+inline void test_threading_and_tls(TestStats& st) {
+    // 1. Hardware thread_local isolation (.tdata + .tbss + dynamic local + thread-exit destructor).
+    Atomic<u32> tls_ok_count{0u};
+    Atomic<u32> tls_dtor_count{0u};
+    {
+        StaticArray<Thread, 4> threads{};
+        for (u32 i = 0u; i < 4u; ++i) {
+            auto r = Thread::spawn([i, &tls_ok_count, &tls_dtor_count]() {
+                thread_local TlsDtorProbe local_probe{};
+                const bool init_ok = (g_test_tls_tdata == 0x123456789ABCDEF0ULL) &&
+                                     (g_test_tls_tbss == 0u) &&
+                                     (g_dyn_tls_probe.magic == 0x7788u);
+                g_test_tls_tdata += as<u64>(i + 1u);
+                g_test_tls_tbss += as<u64>(i + 1u) * 10u;
+                g_dyn_tls_probe.magic += as<u64>(i + 1u);
+                local_probe.tag = as<u64>(i + 100u);
+                local_probe.counter = &tls_dtor_count;
+                thread_yield();
+                keel::sleep_ms(1u);
+                const bool kept_ok = (g_test_tls_tdata == (0x123456789ABCDEF0ULL + as<u64>(i + 1u))) &&
+                                     (g_test_tls_tbss == as<u64>(i + 1u) * 10u) &&
+                                     (g_dyn_tls_probe.magic == (0x7788u + as<u64>(i + 1u))) &&
+                                     (local_probe.tag == as<u64>(i + 100u));
+                if (init_ok && kept_ok) {
+                    tls_ok_count.fetch_add(1u, MemoryOrder::Release);
+                }
+            }, "tls-test");
+            st.check(r.is_ok(), "thread.tls_spawn");
+            if (r.is_ok()) {
+                threads[i] = keel::move(r.value());
+            }
+        }
+        for (u32 i = 0u; i < 4u; ++i) {
+            threads[i].join();
+        }
+    }
+    st.check(tls_ok_count.load(MemoryOrder::Acquire) == 4u, "thread.tls_isolation");
+    st.check(tls_dtor_count.load(MemoryOrder::Acquire) == 4u, "thread.tls_dtors");
+
+    // 2. Contended Mutex, SharedMutex, and OnceFlag.
+    Mutex mu;
+    u32 protected_sum = 0u;
+    SharedMutex rw;
+    u32 rw_val = 0u;
+    OnceFlag once;
+    Atomic<u32> once_hits{0u};
+    Atomic<u32> rw_ok{0u};
+    {
+        StaticArray<Thread, 4> threads{};
+        for (u32 i = 0u; i < 4u; ++i) {
+            auto r = Thread::spawn([&]() {
+                call_once(once, [&]() noexcept { once_hits.fetch_add(1u, MemoryOrder::Release); });
+                for (u32 k = 0u; k < 1000u; ++k) {
+                    LockGuard<Mutex> lk(mu);
+                    ++protected_sum;
+                }
+                for (u32 k = 0u; k < 100u; ++k) {
+                    {
+                        LockGuard<SharedMutex> wl(rw);
+                        ++rw_val;
+                    }
+                    {
+                        SharedLock<SharedMutex> rl(rw);
+                        if (rw_val > 0u) {
+                            rw_ok.fetch_add(1u, MemoryOrder::Relaxed);
+                        }
+                    }
+                }
+            }, "sync-test");
+            st.check(r.is_ok(), "thread.sync_spawn");
+            if (r.is_ok()) {
+                threads[i] = keel::move(r.value());
+            }
+        }
+        for (u32 i = 0u; i < 4u; ++i) {
+            threads[i].join();
+        }
+    }
+    st.check(protected_sum == 4000u, "sync.mutex_4000");
+    st.check(rw_val == 400u && rw_ok.load(MemoryOrder::Acquire) == 400u, "sync.shared_mutex");
+    st.check(once_hits.load(MemoryOrder::Acquire) == 1u, "sync.once_flag");
+
+    // 2b. 20-mutex stripe-collision regression test (in-place FIFO BareMutex queue has zero cross-mutex aliasing).
+    {
+        StaticArray<Mutex, 20> many_mu{};
+        StaticArray<u32, 20> many_sum{};
+        Atomic<bool> parked_ready{false};
+        Atomic<bool> mu0_acquired{false};
+        Atomic<bool> bad_try_lock{false};
+        many_mu[0].lock();
+        auto waiter0 = Thread::spawn([&]() {
+            parked_ready.store(true, MemoryOrder::Release);
+            LockGuard<Mutex> lk(many_mu[0]);
+            mu0_acquired.store(true, MemoryOrder::Release);
+            ++many_sum[0];
+        }, "mu0-wait");
+        st.check(waiter0.is_ok(), "sync.mu_collision_waiter_spawn");
+        while (!parked_ready.load(MemoryOrder::Acquire)) {
+            thread_yield();
+        }
+        keel::sleep_ms(5u);
+
+        StaticArray<Thread, 2> hammer{};
+        for (u32 w = 0u; w < 2u; ++w) {
+            auto r = Thread::spawn([&]() {
+                for (u32 iter = 0u; iter < 200u; ++iter) {
+                    if (many_mu[0].try_lock()) {
+                        bad_try_lock.store(true, MemoryOrder::Release);
+                        many_mu[0].unlock();
+                    }
+                    for (usize m = 1u; m < 20u; ++m) {
+                        LockGuard<Mutex> lk(many_mu[m]);
+                        ++many_sum[m];
+                    }
+                }
+            }, "mu-hammer");
+            st.check(r.is_ok(), "sync.mu_collision_hammer_spawn");
+            if (r.is_ok()) {
+                hammer[w] = keel::move(r.value());
+            }
+        }
+        for (u32 w = 0u; w < 2u; ++w) {
+            hammer[w].join();
+        }
+        many_mu[0].unlock();
+        if (waiter0.is_ok()) {
+            waiter0.value().join();
+        }
+        bool sums_ok = (many_sum[0] == 1u);
+        for (usize m = 1u; m < 20u; ++m) {
+            if (many_sum[m] != 400u) {
+                sums_ok = false;
+            }
+        }
+        st.check(!bad_try_lock.load(MemoryOrder::Acquire), "sync.mu_collision_try_lock");
+        st.check(mu0_acquired.load(MemoryOrder::Acquire), "sync.mu_collision_waiter_woke");
+        st.check(sums_ok, "sync.mu_collision_sums_ok");
+    }
+
+    // 3. CondVar timeout & notify, Event, CountingSemaphore.
+    {
+        Mutex cv_mu;
+        CondVar cv;
+        bool ready = false;
+        {
+            LockGuard<Mutex> lk(cv_mu);
+            st.check(!cv.wait_for_ms(cv_mu, 5u), "sync.condvar_timeout");
+        }
+        auto waiter = Thread::spawn([&]() {
+            LockGuard<Mutex> lk(cv_mu);
+            cv.wait(cv_mu, [&]() noexcept { return ready; });
+        }, "cv-wait");
+        st.check(waiter.is_ok(), "sync.cv_spawn");
+        keel::sleep_ms(5u);
+        {
+            LockGuard<Mutex> lk(cv_mu);
+            ready = true;
+            cv.notify_one();
+        }
+        if (waiter.is_ok()) {
+            waiter.value().join();
+        }
+
+        Event ev(true, false);
+        CountingSemaphore sem(0);
+        auto sig_t = Thread::spawn([&]() {
+            keel::sleep_ms(2u);
+            ev.set();
+            sem.release(2);
+        }, "ev-sig");
+        st.check(sig_t.is_ok(), "sync.ev_spawn");
+        st.check(ev.wait_for_ms(200u), "sync.event_wait");
+        st.check(sem.try_acquire_for_ms(200u), "sync.sem_acq1");
+        st.check(sem.try_acquire(), "sync.sem_acq2");
+        if (sig_t.is_ok()) {
+            sig_t.value().join();
+        }
+    }
+
+    // 4. Detached thread execution and cleanup.
+    {
+        Atomic<bool> detached_done{false};
+        auto dt = Thread::spawn([&detached_done]() {
+            keel::sleep_ms(1u);
+            detached_done.store(true, MemoryOrder::Release);
+        }, "detach-test");
+        st.check(dt.is_ok(), "thread.detach_spawn");
+        if (dt.is_ok()) {
+            dt.value().detach();
+            const u64 t0 = keel::monotonic_ns();
+            while (!detached_done.load(MemoryOrder::Acquire) &&
+                   (keel::monotonic_ns() - t0) < 500000000ULL) {
+                thread_yield();
+            }
+            st.check(detached_done.load(MemoryOrder::Acquire), "thread.detach_completed");
+            sched_reap_detached();
+        }
+    }
+
+    // 5. ThreadPool, parallel_for (including nested inline call), and parallel_team barrier.
+    {
+        constexpr usize kN = 1024u;
+        Array<u32> out;
+        out.resize(kN, 0u);
+        ThreadPool pool(4u);
+        pool.run(kN, [&](usize begin, usize end) {
+            for (usize i = begin; i < end; ++i) {
+                out[i] = as<u32>(i * 3u + 1u);
+            }
+        });
+        bool pool_ok = true;
+        for (usize i = 0u; i < kN; ++i) {
+            if (out[i] != as<u32>(i * 3u + 1u)) {
+                pool_ok = false;
+                break;
+            }
+        }
+        st.check(pool_ok, "pool.run_1024");
+
+        // Nested parallel_for inside pool.run must execute inline without deadlocking.
+        Atomic<u32> nested_sum{0u};
+        pool.run(8u, [&](usize begin, usize end) {
+            parallel_for(end - begin, 1u, [&](usize b2, usize e2) {
+                nested_sum.fetch_add(as<u32>(e2 - b2), MemoryOrder::Relaxed);
+            });
+        });
+        st.check(nested_sum.load(MemoryOrder::Acquire) == 8u, "pool.nested_inline_ok");
+
+        // 3-phase TeamBarrier across 4 threads.
+        StaticArray<u32, 4> phase_data{};
+        Atomic<bool> team_ok{true};
+        parallel_team(4u, [&](u32 tid, u32 nt, TeamBarrier& barrier) noexcept {
+            u32 sense = 0u;
+            phase_data[tid] = tid + 1u;
+            barrier.wait(sense);
+            u32 sum = 0u;
+            for (u32 j = 0u; j < nt; ++j) sum += phase_data[j];
+            barrier.wait(sense);
+            phase_data[tid] = sum;
+            barrier.wait(sense);
+            const u32 expected = (nt * (nt + 1u)) / 2u;
+            if (phase_data[tid] != expected) {
+                team_ok.store(false, MemoryOrder::Release);
+            }
+        });
+        st.check(team_ok.load(MemoryOrder::Acquire), "pool.parallel_team_barrier");
+    }
+
+    keel::println("[PASS] Threading + hardware TLS + dtors + Mutex/SharedMutex/CondVar/OnceFlag + ThreadPool/Team");
+}
+
+#if defined(KEEL_FREESTANDING)
+[[nodiscard]] inline f64 fp_recurrence_test(u32 seed) noexcept {
+    f64 x = as<f64>(seed + 1u) * 0.375;
+    for (u32 i = 0u; i < 50000u; ++i) {
+        x = x * 1.000001 + 0.125;
+    }
+    return x;
+}
+
+inline void test_preemptive_smp_scheduler(PageBitmapAllocator& pages, TestStats& st) {
+    sched_reap_detached();
+    const usize free_before = pages.free_pages();
+    const usize heap_before = freestanding_heap_free_bytes();
+    const SchedStats st0 = sched_stats();
+
+    // 1. 8 pure-CPU-bound threads on 4 cores (2x oversubscription) with ZERO thread_yield() calls.
+    //    Phase 1 barrier only succeeds if the 1000 Hz timer preempts spinning threads on all 4 cores.
+    constexpr u32 kNumThreads = 8u;
+    StaticArray<f64, kNumThreads> expected_fp{};
+    for (u32 i = 0u; i < kNumThreads; ++i) {
+        expected_fp[i] = fp_recurrence_test(i);
+    }
+
+    Atomic<u32> arrived{0u};
+    Atomic<u32> fp_ok{0u};
+    {
+        StaticArray<Thread, kNumThreads> workers{};
+        for (u32 i = 0u; i < kNumThreads; ++i) {
+            const f64 exp = expected_fp[i];
+            auto r = Thread::spawn([i, exp, &arrived, &fp_ok]() {
+                arrived.fetch_add(1u, MemoryOrder::Release);
+                while (arrived.load(MemoryOrder::Acquire) < kNumThreads) {
+                    cpu_relax();
+                }
+                const f64 got = fp_recurrence_test(i);
+                const u64 b_got = __builtin_bit_cast(u64, got);
+                const u64 b_exp = __builtin_bit_cast(u64, exp);
+                if (b_got == b_exp) {
+                    fp_ok.fetch_add(1u, MemoryOrder::Release);
+                }
+            }, "preempt-fp");
+            st.check(r.is_ok(), "sched.preempt_spawn");
+            if (r.is_ok()) {
+                workers[i] = keel::move(r.value());
+            }
+        }
+        for (u32 i = 0u; i < kNumThreads; ++i) {
+            workers[i].join();
+        }
+    }
+    st.check(arrived.load(MemoryOrder::Acquire) == kNumThreads, "sched.preempt_barrier_8_on_4");
+    st.check(fp_ok.load(MemoryOrder::Acquire) == kNumThreads, "sched.preempt_fp_exact_bits");
+
+    // 2. Bare WaitQueue timed timeout + explicit wake_one + wake_all.
+    WaitQueue wq;
+    const u64 now0 = keel::bare::monotonic_ns();
+    st.check(!wq.wait_until_ns(now0 + 5000000ULL), "sched.wq_timeout");
+    Atomic<u32> wq_woken{0u};
+    auto wt1 = Thread::spawn([&]() {
+        if (wq.wait_until_ns(keel::bare::monotonic_ns() + 500000000ULL)) {
+            wq_woken.fetch_add(1u, MemoryOrder::Release);
+        }
+    }, "wq1");
+    auto wt2 = Thread::spawn([&]() {
+        if (wq.wait_until_ns(keel::bare::monotonic_ns() + 500000000ULL)) {
+            wq_woken.fetch_add(1u, MemoryOrder::Release);
+        }
+    }, "wq2");
+    keel::sleep_ms(5u);
+    wq.wake_one();
+    keel::sleep_ms(3u);
+    wq.wake_all();
+    if (wt1.is_ok()) wt1.value().join();
+    if (wt2.is_ok()) wt2.value().join();
+    st.check(wq_woken.load(MemoryOrder::Acquire) == 2u, "sched.wq_woken_both");
+
+    sched_reap_detached();
+    const SchedStats st1 = sched_stats();
+    st.check(st1.context_switches >= st0.context_switches + 8u, "sched.context_switches_advanced");
+    const usize after_pages = pages.free_pages();
+    st.check(after_pages <= free_before && (free_before - after_pages) <= 2u, "sched.zero_stack_page_leaks");
+    st.check(freestanding_heap_free_bytes() == heap_before, "sched.zero_heap_leaks");
+
+    keel::println("[PASS] Preemptive SMP scheduler (8/4 oversubscribed barrier, exact FP/SIMD, WaitQueue, ctx_sw={})",
+                  st1.context_switches - st0.context_switches);
+}
+#endif
+
 inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     keel::println("[KEEL-BARE] arch={} page_size={}", arch_name(current_arch()), kPageSize);
     if (fb && fb->is_valid()) {
@@ -606,12 +978,14 @@ inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     test_framebuffer_helper(st);
     test_hw_rng(st);
     test_cpu_spinlock_irq_table(st);
+    test_threading_and_tls(st);
 
 #if defined(KEEL_FREESTANDING)
     test_higher_half_mmu(pages, st);
     test_hw_discovery(st);
     test_live_timer_interrupts(st);
     test_smp_multicore(pages, st);
+    test_preemptive_smp_scheduler(pages, st);
     const u64 t1 = monotonic_ticks();
     st.check(t1 >= t0, "clock.monotonic");
     st.check(freq > 0u, "clock.calibrated_freq");

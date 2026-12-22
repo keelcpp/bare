@@ -6,7 +6,9 @@
 #include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/random.h"
+#include "keel/bare/sched.h"
 #include "keel/bare/smp.h"
+#include "keel/bare/tls.h"
 #include "keel/format.h"
 #include "keel/memory.h"
 #include "mmu_x86_64_init.h"
@@ -339,8 +341,8 @@ bool try_rdrand64(u64& out) noexcept {
     return false;
 }
 
-constexpr usize kBootHeapBytes = 4u * 1024u * 1024u;
-constexpr usize kBootPoolPages = 3072u; // 12 MiB physical page pool
+constexpr usize kBootHeapBytes = 8u * 1024u * 1024u;
+constexpr usize kBootPoolPages = 4096u; // 16 MiB physical page pool
 constexpr usize kTotalAllocPages = (kBootHeapBytes / kPageSize) + kBootPoolPages;
 constexpr usize kBootBitmapWords = PageBitmapAllocator::required_bitmap_words(kBootPoolPages);
 
@@ -573,8 +575,17 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         keel::bare::qemu_exit(false);
     }
 
-    // 8. Run global C++ constructors in .CRT$XCU after heap, page pool, and MMU are live.
+    // 8. Initialize BSP hardware TLS (%gs:0x58 + IA32_FS_BASE) before global C++ constructors.
+    const keel::Error tls_err = keel::bare::tls_init_early_bsp();
+    if (tls_err.is_err()) {
+        keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize BSP TLS\n");
+        keel::bare::qemu_exit(false);
+    }
+
+    // 9. Run global C++ constructors in .CRT$XCU after heap, page pool, MMU, and TLS are live.
     keel::bare::run_global_constructors();
+    // Eagerly run .CRT$XDU dynamic thread_local initializers for the BSP thread.
+    keel::bare::tls_run_current_thread_inits();
 
     // 9. Parse ACPI tables via HHDM, enforce UC MMIO on discovered ACPI regions, and calibrate TSC frequency.
     if (rsdp_phys != 0u) {
@@ -618,6 +629,13 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
     // 11. Bring up all secondary AP cores via INIT-SIPI-SIPI.
     const auto smp_res = keel::bare::smp_boot_secondary_cpus(keel::bare::g_boot_pages);
     const keel::u32 online_cpus = smp_res.is_ok() ? smp_res.value() : keel::bare::online_cpu_count();
+
+    // 12. Initialize preemptive SMP scheduler across all online cores.
+    const keel::Error sched_err = keel::bare::sched_init(keel::bare::g_boot_pages);
+    if (sched_err.is_err()) {
+        keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize SMP scheduler\n");
+        keel::bare::qemu_exit(false);
+    }
 
     keel::println("[KEEL-BARE] ExitBootServices ok: map_entries={} ram_mib={} gop={}",
                   map_entries,

@@ -5,6 +5,7 @@
 #include "keel/bare/cpu.h"
 #include "keel/bare/irq.h"
 #include "keel/bare/mmu.h"
+#include "keel/bare/sched.h"
 #include "keel/memory.h"
 #include "mmu_x86_64_init.h"
 
@@ -78,9 +79,7 @@ extern const u8 bare_x86_ap_tramp_end[];
     x86_64_start_local_timer();
     cpu_mark_online();
     mbox->ready.store(1u, MemoryOrder::Release);
-    for (;;) {
-        asm volatile("hlt" ::: "memory");
-    }
+    sched_ap_idle_loop();
 }
 } // extern "C"
 

@@ -1,6 +1,7 @@
 #include "keel/arena.h"
 #include "keel/bare/arch.h"
 #include "keel/bare/cpu.h"
+#include "keel/bare/sched.h"
 #include "keel/bare/spinlock.h"
 #include "keel/core.h"
 #include "keel/io.h"
@@ -178,8 +179,9 @@ constinit Allocator* g_default_alloc = &g_system_alloc;
 constinit OomHandler g_oom_handler = nullptr;
 constinit void* g_oom_user_data = nullptr;
 
-// Ping-pong scratch arena slab size (lazily allocated per CPU from system_allocator on first use).
+// Ping-pong scratch arena slab size (lazily allocated per thread or per CPU in IRQ/early boot).
 constexpr usize kScratchSlotBytes = 64u * 1024u;
+constexpr usize kThreadScratchSlotBytes = 32u * 1024u;
 
 } // namespace
 
@@ -286,7 +288,18 @@ void* arena_adapter_realloc(void* ctx, void* ptr, usize old_size, usize new_size
 
 void arena_adapter_free(void*, void*, usize, usize) noexcept {}
 
-void ensure_scratch_arenas() noexcept {
+Arena** ensure_scratch_slots() noexcept {
+    if (Arena** thread_slots = bare::detail::sched_current_thread_scratch_slots()) {
+        for (usize i = 0u; i < 2u; ++i) {
+            if (!thread_slots[i]) {
+                void* mem = system_allocator()->try_alloc_bytes(sizeof(Arena), alignof(Arena));
+                if (mem) {
+                    thread_slots[i] = ::new (mem) Arena(bare::kThreadScratchSlotBytes, system_allocator());
+                }
+            }
+        }
+        return thread_slots;
+    }
     bare::IrqGuard irq_guard;
     bare::CpuLocal& cpu = bare::current_cpu();
     for (usize i = 0u; i < 2u; ++i) {
@@ -297,6 +310,7 @@ void ensure_scratch_arenas() noexcept {
             }
         }
     }
+    return &cpu.scratch_arenas[0];
 }
 
 } // namespace
@@ -535,9 +549,8 @@ void Arena::release_memory() noexcept {
 bool Arena::validate() const noexcept { return true; }
 
 ArenaTemp get_scratch(Arena* const* conflicts, usize conflict_count) noexcept {
-    ensure_scratch_arenas();
-    bare::CpuLocal& cpu = bare::current_cpu();
-    if (!cpu.scratch_arenas[0] || !cpu.scratch_arenas[1]) {
+    Arena** slots = ensure_scratch_slots();
+    if (!slots || !slots[0] || !slots[1]) {
         return ArenaTemp{};
     }
     auto check_conflict = [&](const Arena* candidate) noexcept {
@@ -547,19 +560,21 @@ ArenaTemp get_scratch(Arena* const* conflicts, usize conflict_count) noexcept {
         }
         return false;
     };
-    Arena* chosen = cpu.scratch_arenas[0];
+    Arena* chosen = slots[0];
     if (check_conflict(chosen)) {
-        chosen = cpu.scratch_arenas[1];
+        chosen = slots[1];
     }
     return chosen->begin_temp();
 }
 
 ArenaTemp get_scratch(const Allocator* conflict_alloc) noexcept {
-    ensure_scratch_arenas();
-    bare::CpuLocal& cpu = bare::current_cpu();
-    Arena* chosen = cpu.scratch_arenas[0];
+    Arena** slots = ensure_scratch_slots();
+    if (!slots) {
+        return ArenaTemp{};
+    }
+    Arena* chosen = slots[0];
     if (conflict_alloc && chosen && chosen->allocator() == conflict_alloc) {
-        chosen = cpu.scratch_arenas[1];
+        chosen = slots[1];
     }
     return chosen ? chosen->begin_temp() : ArenaTemp{};
 }

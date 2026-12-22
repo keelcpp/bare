@@ -6,7 +6,9 @@
 #include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/random.h"
+#include "keel/bare/sched.h"
 #include "keel/bare/smp.h"
+#include "keel/bare/tls.h"
 #include "keel/format.h"
 #include "keel/number.h"
 
@@ -34,8 +36,8 @@ namespace {
 constexpr u64 kDefaultPl011Phys = 0x09000000ULL;
 constinit u64 g_pl011_phys = kDefaultPl011Phys;
 
-constexpr usize kBootHeapBytes = 4u * 1024u * 1024u;
-constexpr usize kBootPoolPages = 3072u; // 12 MiB physical page pool
+constexpr usize kBootHeapBytes = 8u * 1024u * 1024u;
+constexpr usize kBootPoolPages = 4096u; // 16 MiB physical page pool
 constexpr usize kBootBitmapWords = PageBitmapAllocator::required_bitmap_words(kBootPoolPages);
 
 alignas(64) u64 g_boot_bitmap[kBootBitmapWords]{};
@@ -329,6 +331,9 @@ Error hw_random_bytes(MutByteRef out) noexcept {
 extern "C" void bare_aarch64_handle_exception(keel::bare::AArch64TrapFrame* frame) noexcept {
     if (frame && (frame->vec_id == 5u || frame->vec_id == 9u)) {
         keel::bare::aarch64_handle_irq();
+        if ((frame->spsr & 0x80ULL) == 0u) {
+            keel::bare::sched_preempt_from_irq();
+        }
         return;
     }
     if (frame && keel::bare::aarch64_try_recover_fault_probe(frame->esr, frame->far, frame->elr)) {
@@ -413,12 +418,17 @@ extern "C" void bare_aarch64_entry(keel::u64 dtb_phys) noexcept {
         keel::bare::qemu_exit(false);
     }
 
-    // 4. Initialize BSP CpuLocal (TPIDR_EL1) before running global constructors.
+    // 4. Initialize BSP CpuLocal (TPIDR_EL1) and hardware TLS (TPIDR_EL0) before global constructors.
     keel::u64 mpidr = 0u;
     asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
     keel::bare::cpu_init_bsp(keel::as<keel::u32>(mpidr & 0xFFFFFFULL));
+    const keel::Error tls_err = keel::bare::tls_init_early_bsp();
+    if (tls_err.is_err()) {
+        keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize BSP TLS\n");
+        keel::bare::qemu_exit(false);
+    }
 
-    // 5. Run global C++ constructors after heap, page pool, MMU, and CpuLocal are live.
+    // 5. Run global C++ constructors after heap, page pool, MMU, CpuLocal, and TLS are live.
     keel::bare::run_global_constructors();
 
     // 6. Initialize GICv2 and start 1000 Hz periodic virtual timer interrupts.
@@ -433,9 +443,16 @@ extern "C" void bare_aarch64_entry(keel::u64 dtb_phys) noexcept {
         keel::bare::qemu_exit(false);
     }
 
-    // 7. Bring up all secondary CPU cores via PSCI CPU_ON.
+    // 7. Bring up all secondary CPU cores via PSCI CPU_ON / spin-table.
     const auto smp_res = keel::bare::smp_boot_secondary_cpus(keel::bare::g_boot_pages);
     const keel::u32 online_cpus = smp_res.is_ok() ? smp_res.value() : keel::bare::online_cpu_count();
+
+    // 8. Initialize preemptive SMP scheduler across all online cores.
+    const keel::Error sched_err = keel::bare::sched_init(keel::bare::g_boot_pages);
+    if (sched_err.is_err()) {
+        keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize SMP scheduler\n");
+        keel::bare::qemu_exit(false);
+    }
 
     keel::println("[KEEL-BARE] FDT: ram={}MiB cpus={} online_cpus={} pl011=0x{:x} gicd=0x{:x} pcie_ecam=0x{:x} virtio_mmio={}",
                   total_ram_bytes / (1024ULL * 1024ULL),

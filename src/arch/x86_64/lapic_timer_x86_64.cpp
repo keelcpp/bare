@@ -3,6 +3,7 @@
 #include "keel/bare/cpu.h"
 #include "keel/bare/irq.h"
 #include "keel/bare/mmu.h"
+#include "keel/bare/sched.h"
 #include "keel/bare/smp.h"
 #include "keel/bare/spinlock.h"
 #include "mmu_x86_64_init.h"
@@ -121,6 +122,7 @@ void disable_legacy_pic() noexcept {
 
 void lapic_timer_isr(u32 /*irq_num*/, void* /*ctx*/) noexcept {
     current_cpu().timer_ticks.fetch_add(1u, MemoryOrder::Relaxed);
+    sched_timer_tick();
 }
 
 } // namespace

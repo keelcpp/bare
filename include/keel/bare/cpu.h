@@ -23,9 +23,17 @@ struct alignas(kCacheLineSize) CpuLocal {
     void* current_thread = nullptr;
     void* idle_thread = nullptr;
     Arena* scratch_arenas[2] = {nullptr, nullptr};
-    u8 cache_pad[48] = {};
+    void* prev_exiting_thread = nullptr;
+    // Must stay at offset 88 (0x58) so x86_64 PE/COFF `%gs:88` loads the active thread's TLS array.
+    void** x86_tls_array = nullptr;
+    u64 pending_nudge_mask = 0u;
+    u8 cache_pad[24] = {};
 };
 static_assert(sizeof(CpuLocal) == 128u, "CpuLocal must be exactly 128 bytes (cache-line multiple)");
+#if defined(__clang__) || defined(__GNUC__)
+static_assert(__builtin_offsetof(CpuLocal, x86_tls_array) == 88u,
+              "CpuLocal::x86_tls_array must stay at %gs:0x58 for PE/COFF thread_local");
+#endif
 
 void cpu_init_bsp(u32 hw_id) noexcept;
 void cpu_init_ap(u32 cpu_id, u32 hw_id) noexcept;

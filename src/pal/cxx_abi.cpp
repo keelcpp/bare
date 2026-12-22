@@ -1,8 +1,25 @@
+#include "keel/bare/arch.h"
+#include "keel/bare/cpu.h"
+#include "keel/bare/sched.h"
+#include "keel/bare/spinlock.h"
+#include "keel/bare/tls.h"
 #include <cstddef>
 #include <cstdint>
 
 namespace keel::bare {
 [[noreturn]] void halt_forever() noexcept;
+
+namespace {
+constinit IrqSpinLock g_cxa_guard_lock{};
+
+void yield_or_relax_guard() noexcept {
+    if (sched_is_active() && local_irqs_enabled() && !in_irq_context()) {
+        sched_yield();
+    } else {
+        cpu_relax();
+    }
+}
+} // namespace
 } // namespace keel::bare
 
 extern "C" {
@@ -91,18 +108,102 @@ int __cxa_atexit(void (*)(void*), void*, void*) noexcept {
 
 void* __dso_handle = nullptr;
 
-// Single-core early boot guard (will upgrade to SMP spinlock/futex in Milestone 2).
+// SMP-safe C++11 function-local static initialization guard (Itanium ABI).
 int __cxa_guard_acquire(uint64_t* guard) noexcept {
-    auto* flag = reinterpret_cast<volatile uint8_t*>(guard);
-    return (*flag == 0) ? 1 : 0;
+    auto* bytes = reinterpret_cast<volatile uint8_t*>(guard);
+    for (;;) {
+        {
+            keel::bare::IrqSpinLockGuard lk(keel::bare::g_cxa_guard_lock);
+            if (bytes[0] != 0u) {
+                return 0;
+            }
+            if (bytes[1] == 0u) {
+                bytes[1] = 1u;
+                return 1;
+            }
+        }
+        keel::bare::yield_or_relax_guard();
+    }
 }
 
 void __cxa_guard_release(uint64_t* guard) noexcept {
-    auto* flag = reinterpret_cast<volatile uint8_t*>(guard);
-    *flag = 1;
+    auto* bytes = reinterpret_cast<volatile uint8_t*>(guard);
+    keel::bare::IrqSpinLockGuard lk(keel::bare::g_cxa_guard_lock);
+    bytes[0] = 1u;
+    bytes[1] = 0u;
 }
 
-void __cxa_guard_abort(uint64_t*) noexcept {}
+void __cxa_guard_abort(uint64_t* guard) noexcept {
+    auto* bytes = reinterpret_cast<volatile uint8_t*>(guard);
+    keel::bare::IrqSpinLockGuard lk(keel::bare::g_cxa_guard_lock);
+    bytes[1] = 0u;
+}
+
+int __cxa_thread_atexit(void (*dtor)(void*), void* obj, void* /*dso_handle*/) noexcept {
+    const keel::Error e = keel::bare::tls_register_dtor(
+        reinterpret_cast<keel::bare::TlsDtorArgFn>(dtor), obj, nullptr);
+    return e.is_ok() ? 0 : -1;
+}
+
+#if defined(__x86_64__)
+// PE/COFF TLS directory sentinels, dynamic TLS init hooks, and MSVC magic-static ABI runtime.
+uint32_t _tls_index = 0u;
+__attribute__((section(".tls"), used, aligned(1))) uint8_t g_keel_tls_start = 0u;
+__attribute__((section(".tls$ZZZ"), used, aligned(1))) uint8_t g_keel_tls_end = 0u;
+__attribute__((section(".CRT$XDA"), used)) void (*g_keel_xda[1])() = {nullptr};
+__attribute__((section(".CRT$XDZ"), used)) void (*g_keel_xdz[1])() = {nullptr};
+thread_local uint8_t __tls_guard = 0u;
+
+void __dyn_tls_on_demand_init() noexcept {
+    if (__tls_guard != 0u) return;
+    __tls_guard = 1u;
+    for (void (**fn)() = g_keel_xda + 1; fn < g_keel_xdz; ++fn) {
+        if (*fn) (*fn)();
+    }
+}
+
+void __dyn_tls_init(void*, uint32_t, void*) noexcept {
+    __dyn_tls_on_demand_init();
+}
+
+int __tlregdtor(void (*dtor)()) noexcept {
+    const keel::Error e = keel::bare::tls_register_dtor(
+        nullptr, nullptr, reinterpret_cast<keel::bare::TlsDtorNoArgFn>(dtor));
+    return e.is_ok() ? 0 : -1;
+}
+
+int _Init_global_epoch = (-2147483647 - 1);
+thread_local int _Init_thread_epoch = (-2147483647 - 1);
+
+void _Init_thread_header(int* p_once) noexcept {
+    for (;;) {
+        {
+            keel::bare::IrqSpinLockGuard lk(keel::bare::g_cxa_guard_lock);
+            if (*p_once == 0) {
+                *p_once = -1;
+                return;
+            }
+            if (*p_once != -1) {
+                _Init_thread_epoch = _Init_global_epoch;
+                return;
+            }
+        }
+        keel::bare::yield_or_relax_guard();
+    }
+}
+
+void _Init_thread_footer(int* p_once) noexcept {
+    keel::bare::IrqSpinLockGuard lk(keel::bare::g_cxa_guard_lock);
+    ++_Init_global_epoch;
+    *p_once = _Init_global_epoch;
+    _Init_thread_epoch = _Init_global_epoch;
+}
+
+void _Init_thread_abort(int* p_once) noexcept {
+    keel::bare::IrqSpinLockGuard lk(keel::bare::g_cxa_guard_lock);
+    *p_once = 0;
+}
+#endif
 
 [[noreturn]] void abort() noexcept {
     keel::bare::halt_forever();
