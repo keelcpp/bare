@@ -1,0 +1,8 @@
+build/
+build-*/
+.vs/
+.cache/
+*.img
+*.efi
+*.elf
+compile_commands.json

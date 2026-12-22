@@ -1,0 +1,21 @@
+#pragma once
+
+#include <cstddef>
+
+namespace std {
+
+enum class align_val_t : size_t {};
+
+struct nothrow_t {
+    explicit nothrow_t() = default;
+};
+
+inline constexpr nothrow_t nothrow{};
+
+} // namespace std
+
+// Placement new / delete only — global dynamic operator new/delete are intentionally omitted in freestanding mode.
+inline void* operator new(std::size_t, void* ptr) noexcept { return ptr; }
+inline void* operator new[](std::size_t, void* ptr) noexcept { return ptr; }
+inline void operator delete(void*, void*) noexcept {}
+inline void operator delete[](void*, void*) noexcept {}

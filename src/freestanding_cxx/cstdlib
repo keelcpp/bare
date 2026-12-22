@@ -1,0 +1,15 @@
+#pragma once
+
+extern "C" {
+[[noreturn]] void abort() noexcept;
+}
+
+#if defined(_WIN32) && defined(_MSC_VER)
+inline constexpr unsigned int _WRITE_ABORT_MSG = 0x1u;
+inline constexpr unsigned int _CALL_REPORTFAULT = 0x2u;
+inline unsigned int _set_abort_behavior(unsigned int, unsigned int) noexcept { return 0u; }
+#endif
+
+namespace std {
+using ::abort;
+} // namespace std

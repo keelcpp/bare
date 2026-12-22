@@ -1,0 +1,17 @@
+#pragma once
+
+#include <stddef.h>
+
+namespace std {
+
+using ::ptrdiff_t;
+using ::size_t;
+using nullptr_t = decltype(nullptr);
+
+struct max_align_t {
+    long long m_ll;
+    long double m_ld;
+    void* m_ptr;
+};
+
+} // namespace std

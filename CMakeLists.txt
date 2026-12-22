@@ -1,0 +1,317 @@
+cmake_minimum_required(VERSION 3.21)
+project(keel_bare VERSION 0.1.0 LANGUAGES CXX)
+
+option(KEEL_BARE_FREESTANDING "Build keel_bare without host OS/CRT/STL" OFF)
+option(KEEL_BARE_NO_EXCEPTIONS_RTTI "Compile keel_bare without C++ exceptions and RTTI" OFF)
+option(KEEL_BARE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors in keel_bare" ${PROJECT_IS_TOP_LEVEL})
+option(KEEL_BARE_BUILD_TESTS "Build keel_bare unit/QEMU tests" ${PROJECT_IS_TOP_LEVEL})
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Generic")
+    set(KEEL_BARE_FREESTANDING ON)
+endif()
+
+set(KEEL_BARE_PORTABLE_SOURCES
+    src/kernel/page_alloc.cpp
+    src/drivers/ram_block_device.cpp
+    src/drivers/loopback_net_device.cpp
+)
+
+if(NOT KEEL_BARE_FREESTANDING)
+    # =========================================================================
+    # Host mode (Windows / Linux / macOS) — links keel::keel & runs unit tests
+    # =========================================================================
+    if(NOT TARGET keel::keel)
+        if(KEEL_BARE_NO_EXCEPTIONS_RTTI)
+            set(KEEL_NO_EXCEPTIONS_RTTI ON CACHE BOOL "" FORCE)
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/keel/CMakeLists.txt")
+            add_subdirectory(third_party/keel EXCLUDE_FROM_ALL)
+        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../keel/CMakeLists.txt")
+            add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../keel" "${CMAKE_CURRENT_BINARY_DIR}/keel" EXCLUDE_FROM_ALL)
+        else()
+            find_package(keel REQUIRED CONFIG)
+        endif()
+    endif()
+
+    add_library(keel_bare STATIC ${KEEL_BARE_PORTABLE_SOURCES})
+    add_library(keel::bare ALIAS keel_bare)
+    target_compile_features(keel_bare PUBLIC cxx_std_20)
+    set_target_properties(keel_bare PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        POSITION_INDEPENDENT_CODE ON
+    )
+    target_include_directories(keel_bare PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    )
+    target_link_libraries(keel_bare PUBLIC keel::keel)
+
+    if(MSVC)
+        if(KEEL_BARE_NO_EXCEPTIONS_RTTI)
+            string(REGEX REPLACE "/EH[a-z]+" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+            string(REGEX REPLACE "/GR" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+            target_compile_options(keel_bare PUBLIC /EHs-c- /GR-)
+            target_compile_definitions(keel_bare PUBLIC _HAS_EXCEPTIONS=0)
+        endif()
+    else()
+        if(KEEL_BARE_NO_EXCEPTIONS_RTTI)
+            target_compile_options(keel_bare PUBLIC -fno-exceptions -fno-rtti)
+        endif()
+    endif()
+
+    if(KEEL_BARE_BUILD_TESTS)
+        enable_testing()
+    endif()
+
+    if(COMMAND keel_enforce_guidelines)
+        keel_enforce_guidelines(keel_bare
+            SCOPE ALL
+            BAN_STL ON
+            BAN_RAW_INTS ALL
+            BAN_RAW_FLOATS ALL
+            BAN_ARITHMETIC_STATIC_CAST ALL
+            BAN_VOID_CAST ALL
+            ALLOW_STDEXCEPT OFF
+            HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            SCAN_DIRS
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/kernel"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers"
+            STANDALONE_HEADERS ${KEEL_BARE_BUILD_TESTS}
+            TEST_NAME test_guidelines_headers
+            WARNINGS ON
+            WARNINGS_AS_ERRORS ${KEEL_BARE_WARNINGS_AS_ERRORS}
+        )
+    endif()
+
+    include(CMakePackageConfigHelpers)
+    install(TARGETS keel_bare EXPORT keel_bareTargets
+        ARCHIVE DESTINATION lib
+        LIBRARY DESTINATION lib
+        RUNTIME DESTINATION bin
+    )
+    install(DIRECTORY include/keel DESTINATION include)
+    install(EXPORT keel_bareTargets
+        FILE keel_bareTargets.cmake
+        NAMESPACE keel::
+        DESTINATION lib/cmake/keel_bare
+    )
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/keel_bareConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/keel_bareConfig.cmake"
+        INSTALL_DESTINATION lib/cmake/keel_bare
+    )
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/keel_bareConfigVersion.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMinorVersion
+    )
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/keel_bareConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/keel_bareConfigVersion.cmake"
+        DESTINATION lib/cmake/keel_bare
+    )
+
+    if(KEEL_BARE_BUILD_TESTS)
+        add_executable(test_bare_host tests/host/test_bare_host.cpp)
+        target_link_libraries(test_bare_host PRIVATE keel::bare)
+        target_include_directories(test_bare_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+        if(COMMAND keel_enforce_guidelines)
+            keel_enforce_guidelines(test_bare_host
+                SCOPE ALL
+                BAN_STL ON
+                BAN_RAW_INTS ALL
+                BAN_RAW_FLOATS ALL
+                BAN_ARITHMETIC_STATIC_CAST ALL
+                BAN_VOID_CAST ALL
+                ALLOW_STDEXCEPT OFF
+                SCAN_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+                WARNINGS ON
+                WARNINGS_AS_ERRORS ${KEEL_BARE_WARNINGS_AS_ERRORS}
+            )
+        endif()
+        add_test(NAME test_bare_host COMMAND test_bare_host)
+
+        get_target_property(KEEL_CORE_INC_DIRS keel::keel INTERFACE_INCLUDE_DIRECTORIES)
+        set(KEEL_CORE_INC_CLEAN "")
+        foreach(IDIR IN LISTS KEEL_CORE_INC_DIRS)
+            string(REGEX REPLACE "\\$<BUILD_INTERFACE:([^>]+)>" "\\1" IDIR_STRIPPED "${IDIR}")
+            if(NOT IDIR_STRIPPED MATCHES "\\$<INSTALL_INTERFACE:" AND EXISTS "${IDIR_STRIPPED}")
+                list(APPEND KEEL_CORE_INC_CLEAN "${IDIR_STRIPPED}")
+            endif()
+        endforeach()
+        string(REPLACE ";" "|" KEEL_DEP_INC_JOINED "${KEEL_CORE_INC_CLEAN}")
+        string(REPLACE ";" "|" KEEL_STD_INC_JOINED "${CMAKE_CXX_STANDARD_INCLUDE_DIRECTORIES}")
+
+        add_test(
+            NAME test_header_purity
+            COMMAND ${CMAKE_COMMAND}
+                "-DKEEL_INCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include"
+                "-DKEEL_DEP_INC_DIRS=${KEEL_DEP_INC_JOINED}"
+                "-DCOMPILER_PATH=${CMAKE_CXX_COMPILER}"
+                "-DCOMPILER_ID=${CMAKE_CXX_COMPILER_ID}"
+                "-DSTD_INC_DIRS=${KEEL_STD_INC_JOINED}"
+                "-DCMAKE_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckHeaderPurity.cmake"
+        )
+    endif()
+
+else()
+    # =========================================================================
+    # Freestanding Bare-Metal mode (AArch64 ELF / x86_64 UEFI PE/COFF)
+    # =========================================================================
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/keel/include/keel/core.h")
+        set(KEEL_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/keel")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../keel/include/keel/core.h")
+        set(KEEL_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../keel")
+    else()
+        message(FATAL_ERROR "Could not locate keel sources (expected ../keel or third_party/keel).")
+    endif()
+
+    execute_process(
+        COMMAND "${CMAKE_CXX_COMPILER}" -print-resource-dir
+        OUTPUT_VARIABLE _CLANG_RESOURCE_DIR
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _RES_RC
+    )
+    if(NOT _RES_RC EQUAL 0 OR NOT EXISTS "${_CLANG_RESOURCE_DIR}/include")
+        message(FATAL_ERROR "Failed to query Clang resource include directory.")
+    endif()
+
+    set(_FREESTANDING_SYS_INCS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/freestanding_cxx"
+        "${_CLANG_RESOURCE_DIR}/include"
+    )
+
+    set(_KEEL_CORE_SOURCES
+        "${KEEL_ROOT_DIR}/src/atomic.cpp"
+        "${KEEL_ROOT_DIR}/src/calendar.cpp"
+        "${KEEL_ROOT_DIR}/src/complex.cpp"
+        "${KEEL_ROOT_DIR}/src/core.cpp"
+        "${KEEL_ROOT_DIR}/src/format.cpp"
+        "${KEEL_ROOT_DIR}/src/math.cpp"
+        "${KEEL_ROOT_DIR}/src/number.cpp"
+        "${KEEL_ROOT_DIR}/src/tensor_layout.cpp"
+        "${KEEL_ROOT_DIR}/src/utf8.cpp"
+    )
+
+    add_library(keel_bare_runtime STATIC
+        ${_KEEL_CORE_SOURCES}
+        src/pal/cxx_abi.cpp
+        src/pal/keel_freestanding.cpp
+    )
+    target_compile_features(keel_bare_runtime PUBLIC cxx_std_20)
+    target_include_directories(keel_bare_runtime PUBLIC
+        "${KEEL_ROOT_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    )
+    target_include_directories(keel_bare_runtime SYSTEM PUBLIC ${_FREESTANDING_SYS_INCS})
+    target_compile_definitions(keel_bare_runtime PUBLIC KEEL_FREESTANDING=1)
+    target_compile_options(keel_bare_runtime PRIVATE -Wall -Wextra)
+
+    add_library(keel_bare STATIC ${KEEL_BARE_PORTABLE_SOURCES})
+    add_library(keel::bare ALIAS keel_bare)
+    target_compile_features(keel_bare PUBLIC cxx_std_20)
+    target_include_directories(keel_bare PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${KEEL_ROOT_DIR}/include"
+    )
+    target_link_libraries(keel_bare PUBLIC keel_bare_runtime)
+    target_compile_options(keel_bare PRIVATE -Wall -Wextra -Wpedantic)
+    if(KEEL_BARE_WARNINGS_AS_ERRORS)
+        target_compile_options(keel_bare PRIVATE -Werror)
+    endif()
+
+    if(KEEL_BARE_BUILD_TESTS)
+        enable_testing()
+
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+            enable_language(ASM)
+            set(_LINKER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/aarch64/linker.ld")
+            add_executable(bare_boot_test
+                src/arch/aarch64/boot.S
+                src/arch/aarch64/platform.cpp
+                tests/qemu/kernel_selftest.cpp
+            )
+            set_target_properties(bare_boot_test PROPERTIES SUFFIX ".elf")
+            target_include_directories(bare_boot_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+            target_link_libraries(bare_boot_test PRIVATE keel_bare keel_bare_runtime)
+            target_compile_options(bare_boot_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+            if(KEEL_BARE_WARNINGS_AS_ERRORS)
+                target_compile_options(bare_boot_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Werror>)
+            endif()
+            target_link_options(bare_boot_test PRIVATE "-Wl,-T,${_LINKER_SCRIPT}" "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/bare_boot_test.map")
+            set_property(TARGET bare_boot_test APPEND PROPERTY LINK_DEPENDS "${_LINKER_SCRIPT}")
+
+            set(_KERNEL_IMG "${CMAKE_CURRENT_BINARY_DIR}/kernel8.img")
+            add_custom_command(
+                OUTPUT "${_KERNEL_IMG}"
+                COMMAND "${CMAKE_OBJCOPY}" -O binary "$<TARGET_FILE:bare_boot_test>" "${_KERNEL_IMG}"
+                DEPENDS bare_boot_test
+                COMMENT "Generating AArch64 flat image kernel8.img"
+                VERBATIM
+            )
+            add_custom_target(bare_kernel_image ALL DEPENDS "${_KERNEL_IMG}")
+
+            find_program(QEMU_AARCH64_EXE NAMES qemu-system-aarch64 qemu-system-aarch64.exe HINTS "C:/Program Files/qemu")
+            if(QEMU_AARCH64_EXE)
+                set(_QEMU_ARGS "-M|virt|-cpu|cortex-a72|-m|128M|-nographic|-no-reboot|-semihosting-config|enable=on,target=native|-kernel|$<TARGET_FILE:bare_boot_test>")
+                add_test(
+                    NAME qemu_aarch64_selftest
+                    COMMAND "${CMAKE_COMMAND}"
+                        "-DQEMU_EXE=${QEMU_AARCH64_EXE}"
+                        "-DQEMU_ARGS=${_QEMU_ARGS}"
+                        "-DEXPECTED_SUBSTRING=[KEEL-BARE] ALL TESTS PASSED"
+                        "-DEXPECTED_EXIT_CODE=0"
+                        "-P" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunQemuTest.cmake"
+                )
+            endif()
+
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+            add_executable(bare_boot_test
+                src/arch/x86_64/platform_uefi.cpp
+                tests/qemu/kernel_selftest.cpp
+            )
+            set_target_properties(bare_boot_test PROPERTIES
+                OUTPUT_NAME "BOOTX64"
+                SUFFIX ".efi"
+            )
+            target_include_directories(bare_boot_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+            target_link_libraries(bare_boot_test PRIVATE keel_bare keel_bare_runtime)
+            target_compile_options(bare_boot_test PRIVATE -Wall -Wextra -Wpedantic)
+            if(KEEL_BARE_WARNINGS_AS_ERRORS)
+                target_compile_options(bare_boot_test PRIVATE -Werror)
+            endif()
+
+            set(_ESP_DIR "${CMAKE_CURRENT_BINARY_DIR}/esp")
+            set(_ESP_BOOT_EFI "${_ESP_DIR}/EFI/BOOT/BOOTX64.EFI")
+            add_custom_command(
+                OUTPUT "${_ESP_BOOT_EFI}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ESP_DIR}/EFI/BOOT"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:bare_boot_test>" "${_ESP_BOOT_EFI}"
+                DEPENDS bare_boot_test
+                COMMENT "Staging UEFI image EFI/BOOT/BOOTX64.EFI"
+                VERBATIM
+            )
+            add_custom_target(bare_esp_image ALL DEPENDS "${_ESP_BOOT_EFI}")
+
+            find_program(QEMU_X86_64_EXE NAMES qemu-system-x86_64 qemu-system-x86_64.exe HINTS "C:/Program Files/qemu")
+            set(_OVMF_CODE "C:/Program Files/qemu/share/edk2-x86_64-code.fd")
+            if(QEMU_X86_64_EXE AND EXISTS "${_OVMF_CODE}")
+                set(_QEMU_ARGS "-machine|q35|-m|256M|-net|none|-display|none|-serial|stdio|-no-reboot|-device|isa-debug-exit,iobase=0xf4,iosize=0x04|-drive|if=pflash,format=raw,readonly=on,file=${_OVMF_CODE}|-drive|format=raw,file=fat:rw:${_ESP_DIR}")
+                add_test(
+                    NAME qemu_x86_64_uefi_selftest
+                    COMMAND "${CMAKE_COMMAND}"
+                        "-DQEMU_EXE=${QEMU_X86_64_EXE}"
+                        "-DQEMU_ARGS=${_QEMU_ARGS}"
+                        "-DEXPECTED_SUBSTRING=[KEEL-BARE] ALL TESTS PASSED"
+                        "-DEXPECTED_EXIT_CODE=33"
+                        "-P" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunQemuTest.cmake"
+                )
+            endif()
+        else()
+            message(FATAL_ERROR "Unsupported bare-metal processor: ${CMAKE_SYSTEM_PROCESSOR}")
+        endif()
+    endif()
+endif()
