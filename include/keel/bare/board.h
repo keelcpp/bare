@@ -40,5 +40,7 @@ void register_builtin_board_profiles() noexcept;
 // Built-in isolated board profiles (src/boards/board_*.cpp).
 [[nodiscard]] const BoardProfile& board_profile_x86_64_uefi_pc() noexcept;
 [[nodiscard]] const BoardProfile& board_profile_qemu_virt_aarch64() noexcept;
+[[nodiscard]] const BoardProfile& board_profile_qemu_virt_riscv64() noexcept;
+[[nodiscard]] const BoardProfile& board_profile_qemu_virt_loongarch64() noexcept;
 
 } // namespace keel::bare

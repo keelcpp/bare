@@ -137,8 +137,8 @@ struct DhcpParsed {
     }
     // Parameter Request List: Subnet Mask (1), Router (3), DNS (6)
     buf[pos++] = 55u; buf[pos++] = 3u; buf[pos++] = 1u; buf[pos++] = 3u; buf[pos++] = 6u;
-    buf[pos++] = 255u; // End
-    return (pos < 300u) ? 300u : pos;
+    buf[pos] = 255u; // End
+    return 300u;
 }
 
 // Skips a DNS domain name with RFC 1035 compression pointer loop protection (max 16 hops).

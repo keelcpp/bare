@@ -4,7 +4,7 @@
 
 #if defined(KEEL_FREESTANDING)
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
 extern "C" {
 extern keel::u8 __tdata_start[];
 extern keel::u8 __tdata_end[];
@@ -62,7 +62,7 @@ void wrmsr_fs_base(u64 val) noexcept {
 #endif
 
 void query_tls_template(const u8*& out_src, usize& out_copy_bytes, usize& out_total_bytes) noexcept {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
     out_src = __tdata_start;
     out_copy_bytes = as<usize>(__tdata_end - __tdata_start);
     const usize span = as<usize>(__tbss_end - __tdata_start);
@@ -94,7 +94,12 @@ void init_tls_memory(u8* mem, const u8* tmpl, usize copy_bytes, usize total_byte
 #endif
     out.alloc_bytes = total_bytes;
     out.alloc_align = kTlsAlign;
+#if defined(__riscv) || defined(__loongarch__)
+    // RISC-V and LoongArch ELF TLS Variant I address `%tprel`/`%le_*` directly from `tp = data_base`.
+    out.arch_tcb = data_base;
+#else
     out.arch_tcb = mem;
+#endif
 }
 
 } // namespace
@@ -164,6 +169,10 @@ void tls_activate(const TlsBlock& blk) noexcept {
 #elif defined(__x86_64__)
     current_cpu().x86_tls_array = static_cast<void**>(blk.arch_tcb);
     wrmsr_fs_base(reinterpret_cast<u64>(blk.arch_tcb));
+#elif defined(__riscv)
+    asm volatile("mv tp, %0" : : "r"(blk.arch_tcb) : "memory");
+#elif defined(__loongarch__)
+    asm volatile("move $tp, %0" : : "r"(blk.arch_tcb) : "memory");
 #endif
 }
 

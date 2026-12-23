@@ -287,7 +287,7 @@ void NetStackState::tcp_run_timers_locked(u64 now_ms, TxFrameBatch& tx) noexcept
         }
 
         if (c.persist_armed && now_ms >= c.persist_deadline_ms) {
-            if (c.tx_len == 0u || c.peer_wnd > 0u || (c.snd_nxt_data - c.snd_una_data) > 0u ||
+            if (c.tx_len == 0u || c.peer_wnd > 0u || c.snd_nxt_data != c.snd_una_data ||
                 (c.state != TcpState::Established && c.state != TcpState::CloseWait)) {
                 c.persist_armed = false;
             } else {

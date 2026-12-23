@@ -81,6 +81,68 @@ inline void local_irq_restore(IrqState saved) noexcept {
     }
 }
 
+#elif defined(KEEL_FREESTANDING) && defined(__riscv)
+
+[[nodiscard]] inline bool local_irqs_enabled() noexcept {
+    u64 sstatus = 0u;
+    asm volatile("csrr %0, sstatus" : "=r"(sstatus));
+    return (sstatus & 0x2ULL) != 0u;
+}
+
+inline void local_irq_enable() noexcept {
+    asm volatile("csrsi sstatus, 2" ::: "memory");
+}
+
+inline void local_irq_disable() noexcept {
+    asm volatile("csrci sstatus, 2" ::: "memory");
+}
+
+[[nodiscard]] inline IrqState local_irq_save() noexcept {
+    u64 prev = 0u;
+    asm volatile("csrrci %0, sstatus, 2" : "=r"(prev) :: "memory");
+    return prev & 0x2ULL;
+}
+
+inline void local_irq_restore(IrqState saved) noexcept {
+    if ((saved & 0x2ULL) != 0u) {
+        local_irq_enable();
+    }
+}
+
+#elif defined(KEEL_FREESTANDING) && defined(__loongarch__)
+
+[[nodiscard]] inline bool local_irqs_enabled() noexcept {
+    u64 crmd = 0u;
+    asm volatile("csrrd %0, 0x0" : "=r"(crmd));
+    return (crmd & 0x4ULL) != 0u;
+}
+
+// On LoongArch64 `csrxchg rd, rj, csr` requires `rj` != $r0/$r1 (otherwise it encodes csrrd/csrwr).
+inline void local_irq_enable() noexcept {
+    register u64 mask asm("$t0") = 0x4ULL;
+    register u64 val asm("$t1") = 0x4ULL;
+    asm volatile("csrxchg %0, %1, 0x0" : "+r"(val) : "r"(mask) : "memory");
+}
+
+inline void local_irq_disable() noexcept {
+    register u64 mask asm("$t0") = 0x4ULL;
+    register u64 val asm("$t1") = 0u;
+    asm volatile("csrxchg %0, %1, 0x0" : "+r"(val) : "r"(mask) : "memory");
+}
+
+[[nodiscard]] inline IrqState local_irq_save() noexcept {
+    register u64 mask asm("$t0") = 0x4ULL;
+    register u64 val asm("$t1") = 0u;
+    asm volatile("csrxchg %0, %1, 0x0" : "+r"(val) : "r"(mask) : "memory");
+    return val & 0x4ULL;
+}
+
+inline void local_irq_restore(IrqState saved) noexcept {
+    if ((saved & 0x4ULL) != 0u) {
+        local_irq_enable();
+    }
+}
+
 #else
 
 // Host-mode simulated per-thread IRQ mask implemented in src/kernel/cpu.cpp.

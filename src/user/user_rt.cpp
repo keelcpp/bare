@@ -29,6 +29,32 @@ i64 sys_call(SyscallId id, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) noexc
                  : "D"(rdi), "S"(rsi), "d"(rdx), "r"(r10), "r"(r8), "r"(r9)
                  : "rcx", "r11", "memory");
     return as<i64>(rax);
+#elif defined(__riscv)
+    register u64 r_a7 asm("a7") = as<u64>(to_underlying(id));
+    register u64 r_a0 asm("a0") = a0;
+    register u64 r_a1 asm("a1") = a1;
+    register u64 r_a2 asm("a2") = a2;
+    register u64 r_a3 asm("a3") = a3;
+    register u64 r_a4 asm("a4") = a4;
+    register u64 r_a5 asm("a5") = a5;
+    asm volatile("ecall"
+                 : "+r"(r_a0)
+                 : "r"(r_a7), "r"(r_a1), "r"(r_a2), "r"(r_a3), "r"(r_a4), "r"(r_a5)
+                 : "memory");
+    return as<i64>(r_a0);
+#elif defined(__loongarch__)
+    register u64 r_a7 asm("$a7") = as<u64>(to_underlying(id));
+    register u64 r_a0 asm("$a0") = a0;
+    register u64 r_a1 asm("$a1") = a1;
+    register u64 r_a2 asm("$a2") = a2;
+    register u64 r_a3 asm("$a3") = a3;
+    register u64 r_a4 asm("$a4") = a4;
+    register u64 r_a5 asm("$a5") = a5;
+    asm volatile("syscall 0"
+                 : "+r"(r_a0)
+                 : "r"(r_a7), "r"(r_a1), "r"(r_a2), "r"(r_a3), "r"(r_a4), "r"(r_a5)
+                 : "$t0", "$t1", "$t2", "$t3", "$t4", "$t5", "$t6", "$t7", "$t8", "memory");
+    return as<i64>(r_a0);
 #else
     keel::discard(id);
     keel::discard(a0);

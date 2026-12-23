@@ -47,12 +47,17 @@ struct FdtSummary {
     usize reserved_range_count = 0u;
 
     u32 cpu_count = 0u;
+    u64 timebase_freq_hz = 0u;
     StaticArray<u64, kMaxCpus> cpu_mpidrs{};
+    StaticArray<u32, kMaxCpus> cpu_intc_phandles{};
     StaticArray<CpuEnableMethod, kMaxCpus> cpu_enable_methods{};
     StaticArray<u64, kMaxCpus> cpu_release_addrs{};
     PsciMethod psci_method = PsciMethod::None;
 
     u64 pl011_base = 0u;
+    u64 ns16550a_base = 0u;
+    u64 sifive_test_base = 0u;
+    u64 ged_poweroff_base = 0u;
     u64 fw_cfg_base = 0u;
     u64 pcie_ecam_base = 0u;
     u64 pcie_ecam_size = 0u;
@@ -62,6 +67,20 @@ struct FdtSummary {
     u64 gicc_base = 0u;
     u64 gicv2m_base = 0u;
     u64 gicv2m_size = 0u;
+    u64 plic_base = 0u;
+    u64 plic_size = 0u;
+    u64 imsic_s_base = 0u;
+    u64 imsic_s_size = 0u;
+    u32 imsic_s_num_ids = 0u;
+    StaticArray<u32, kMaxCpus> imsic_s_intc_phandles{};
+    usize imsic_s_hart_count = 0u;
+    u64 pch_pic_base = 0u;
+    u64 pch_msi_base = 0u;
+    u32 pch_msi_base_vec = 0u;
+    u32 pch_msi_num_vecs = 0u;
+    StaticArray<u8, 32> rng_seed{};
+    bool has_rng_seed = false;
+    bool riscv_has_svpbmt = false;
 
     StaticArray<u64, kMaxVirtioMmio> virtio_mmio_bases{};
     usize virtio_mmio_count = 0u;

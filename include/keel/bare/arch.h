@@ -9,6 +9,8 @@ enum class ArchKind : u8 {
     Host = 0,
     AArch64 = 1,
     X86_64 = 2,
+    Riscv64 = 3,
+    LoongArch64 = 4,
 };
 
 inline constexpr usize kPageShift = 12u;
@@ -40,6 +42,10 @@ inline constexpr usize kPageMask = kPageSize - 1u;
     return ArchKind::AArch64;
 #elif defined(KEEL_FREESTANDING) && (defined(__x86_64__) || defined(_M_X64))
     return ArchKind::X86_64;
+#elif defined(KEEL_FREESTANDING) && defined(__riscv) && (__riscv_xlen == 64)
+    return ArchKind::Riscv64;
+#elif defined(KEEL_FREESTANDING) && defined(__loongarch64)
+    return ArchKind::LoongArch64;
 #else
     return ArchKind::Host;
 #endif
@@ -53,6 +59,10 @@ inline constexpr usize kPageMask = kPageSize - 1u;
         return "aarch64";
     case ArchKind::X86_64:
         return "x86_64";
+    case ArchKind::Riscv64:
+        return "riscv64";
+    case ArchKind::LoongArch64:
+        return "loongarch64";
     }
     return "unknown";
 }
@@ -62,6 +72,10 @@ inline void cpu_relax() noexcept {
     asm volatile("yield" ::: "memory");
 #elif defined(__x86_64__)
     asm volatile("pause" ::: "memory");
+#elif defined(__riscv)
+    asm volatile(".insn i 0x0F, 0, x0, x0, 0x010" ::: "memory");
+#elif defined(__loongarch__)
+    asm volatile("dbar 0" ::: "memory");
 #endif
 }
 

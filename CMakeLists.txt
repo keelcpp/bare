@@ -31,6 +31,8 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/boards/board_registry.cpp
     src/boards/board_x86_64_uefi_pc.cpp
     src/boards/board_qemu_virt_aarch64.cpp
+    src/boards/board_qemu_virt_riscv64.cpp
+    src/boards/board_qemu_virt_loongarch64.cpp
     src/elf/elf_format.cpp
     src/elf/kmod_loader.cpp
     src/drivers/e1000.cpp
@@ -244,18 +246,23 @@ else()
     endif()
 
     execute_process(
-        COMMAND "${CMAKE_CXX_COMPILER}" -print-resource-dir
+        COMMAND "${CMAKE_CXX_COMPILER}" ${KEEL_CXX_SUBCMD} -print-resource-dir
         OUTPUT_VARIABLE _CLANG_RESOURCE_DIR
         OUTPUT_STRIP_TRAILING_WHITESPACE
         RESULT_VARIABLE _RES_RC
     )
-    if(NOT _RES_RC EQUAL 0 OR NOT EXISTS "${_CLANG_RESOURCE_DIR}/include")
+    get_filename_component(_CXX_COMPILER_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    if(_RES_RC EQUAL 0 AND EXISTS "${_CLANG_RESOURCE_DIR}/include")
+        set(_CLANG_BUILTIN_INC "${_CLANG_RESOURCE_DIR}/include")
+    elseif(EXISTS "${_CXX_COMPILER_DIR}/lib/include/stddef.h")
+        set(_CLANG_BUILTIN_INC "${_CXX_COMPILER_DIR}/lib/include")
+    else()
         message(FATAL_ERROR "Failed to query Clang resource include directory.")
     endif()
 
     set(_FREESTANDING_SYS_INCS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/freestanding_cxx"
-        "${_CLANG_RESOURCE_DIR}/include"
+        "${_CLANG_BUILTIN_INC}"
     )
 
     set(_KEEL_CORE_SOURCES
@@ -458,18 +465,24 @@ else()
         enable_testing()
 
         set(_KEEL_ELF_LLVM_HINTS
+            "C:/Program Files/LLVM/bin"
             "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/bin"
             "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin"
             "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin"
-            "C:/Program Files/LLVM/bin"
         )
         find_program(KEEL_ELF_LLD NAMES ld.lld ld.lld.exe HINTS ${_KEEL_ELF_LLVM_HINTS})
         if(NOT KEEL_ELF_LLD)
             message(FATAL_ERROR "M5 ELF64 payload build requires ld.lld.")
         endif()
 
+        set(_M5_LLD_EXTRA_FLAGS "")
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
             set(_M5_TARGET_FLAGS --target=aarch64-none-elf -mcpu=cortex-a72)
+        elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
+            set(_M5_TARGET_FLAGS --target=riscv64-unknown-none-elf -march=rv64imafdc_zicsr_zifencei_zba_zbb_zbc_zbs -mabi=lp64d -mcmodel=medany -mno-relax -ffixed-x3)
+            set(_M5_LLD_EXTRA_FLAGS --no-relax)
+        elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "loongarch64")
+            set(_M5_TARGET_FLAGS -target ${KEEL_LOONGARCH64_TARGET} -g0)
         else()
             set(_M5_TARGET_FLAGS --target=x86_64-unknown-none-elf -mno-red-zone)
         endif()
@@ -481,7 +494,7 @@ else()
             "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
             "-I${KEEL_ROOT_DIR}/include"
             "-isystem${CMAKE_CURRENT_SOURCE_DIR}/src/freestanding_cxx"
-            "-isystem${_CLANG_RESOURCE_DIR}/include"
+            "-isystem${_CLANG_BUILTIN_INC}"
         )
 
         set(_M5_KMOD_SRC "${CMAKE_CURRENT_SOURCE_DIR}/tests/payloads/test_plugin.cpp")
@@ -498,14 +511,14 @@ else()
 
         add_custom_command(
             OUTPUT "${_M5_KMOD_OBJ}"
-            COMMAND "${CMAKE_CXX_COMPILER}" ${_M5_COMMON_CXX_FLAGS} -fPIC -c "${_M5_KMOD_SRC}" -o "${_M5_KMOD_OBJ}"
+            COMMAND "${CMAKE_CXX_COMPILER}" ${KEEL_CXX_SUBCMD} ${_M5_COMMON_CXX_FLAGS} -fPIC -c "${_M5_KMOD_SRC}" -o "${_M5_KMOD_OBJ}"
             DEPENDS "${_M5_KMOD_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/bare/kmod.h"
             COMMENT "Compiling M5 ELF64 kernel module test_plugin.o"
             VERBATIM
         )
         add_custom_command(
             OUTPUT "${_M5_KMOD_ELF}"
-            COMMAND "${KEEL_ELF_LLD}" -shared -z max-page-size=4096 -z separate-code -z now -z noexecstack
+            COMMAND "${KEEL_ELF_LLD}" -shared -z max-page-size=4096 -z separate-code -z now -z noexecstack ${_M5_LLD_EXTRA_FLAGS}
                 "${_M5_KMOD_OBJ}" -o "${_M5_KMOD_ELF}"
             DEPENDS "${_M5_KMOD_OBJ}"
             COMMENT "Linking M5 ELF64 kernel module test_plugin.elf"
@@ -513,7 +526,7 @@ else()
         )
         add_custom_command(
             OUTPUT "${_M5_USER_RT_OBJ}"
-            COMMAND "${CMAKE_CXX_COMPILER}" ${_M5_COMMON_CXX_FLAGS} -fPIE -c "${_M5_USER_RT_SRC}" -o "${_M5_USER_RT_OBJ}"
+            COMMAND "${CMAKE_CXX_COMPILER}" ${KEEL_CXX_SUBCMD} ${_M5_COMMON_CXX_FLAGS} -fPIE -c "${_M5_USER_RT_SRC}" -o "${_M5_USER_RT_OBJ}"
             DEPENDS "${_M5_USER_RT_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/bare/user_sdk.h"
                     "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/bare/syscall_abi.h"
             COMMENT "Compiling M5 user runtime user_rt.o"
@@ -521,14 +534,14 @@ else()
         )
         add_custom_command(
             OUTPUT "${_M5_KAPP_OBJ}"
-            COMMAND "${CMAKE_CXX_COMPILER}" ${_M5_COMMON_CXX_FLAGS} -fPIE -c "${_M5_KAPP_SRC}" -o "${_M5_KAPP_OBJ}"
+            COMMAND "${CMAKE_CXX_COMPILER}" ${KEEL_CXX_SUBCMD} ${_M5_COMMON_CXX_FLAGS} -fPIE -c "${_M5_KAPP_SRC}" -o "${_M5_KAPP_OBJ}"
             DEPENDS "${_M5_KAPP_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/bare/user_sdk.h"
             COMMENT "Compiling M5 user worker user_worker.o"
             VERBATIM
         )
         add_custom_command(
             OUTPUT "${_M5_KAPP_BIN}"
-            COMMAND "${KEEL_ELF_LLD}" -pie -e _start -z max-page-size=4096 -z separate-code -z now -z noexecstack
+            COMMAND "${KEEL_ELF_LLD}" -pie -e _start -z max-page-size=4096 -z separate-code -z now -z noexecstack ${_M5_LLD_EXTRA_FLAGS}
                 "${_M5_USER_RT_OBJ}" "${_M5_KAPP_OBJ}" -o "${_M5_KAPP_BIN}"
             DEPENDS "${_M5_USER_RT_OBJ}" "${_M5_KAPP_OBJ}"
             COMMENT "Linking M5 user app user_worker.kapp"
@@ -624,6 +637,152 @@ else()
                         "-DQEMU_ARGS=${_QEMU_ARGS}"
                         "-DDISK_IMAGES=${_AARCH64_VIRTIO_IMG}|${_AARCH64_NVME_IMG}|${_AARCH64_USB_IMG}"
                         "-DDISK_SIZE_MB=16"
+                        "-DEXPECTED_SUBSTRING=[KEEL-BARE] ALL TESTS PASSED"
+                        "-DEXPECTED_EXIT_CODE=0"
+                        "-P" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunQemuTest.cmake"
+                )
+            endif()
+
+        elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
+            enable_language(ASM)
+            set(_LINKER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/riscv64/linker.ld")
+            add_executable(bare_boot_test
+                src/arch/riscv64/boot.S
+                src/arch/riscv64/plic_timer_riscv64.cpp
+                src/arch/riscv64/mmu_riscv64.cpp
+                src/arch/riscv64/platform.cpp
+                src/arch/riscv64/smp_riscv64.cpp
+                tests/qemu/kernel_selftest.cpp
+                "${_M5_PAYLOAD_HDR}"
+            )
+            set_target_properties(bare_boot_test PROPERTIES SUFFIX ".elf")
+            target_include_directories(bare_boot_test PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+                "${CMAKE_CURRENT_BINARY_DIR}"
+            )
+            target_link_libraries(bare_boot_test PRIVATE ${_KEEL_BARE_EXTRA_LIBS} keel_bare keel_bare_runtime)
+            target_compile_options(bare_boot_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+            if(KEEL_BARE_WARNINGS_AS_ERRORS)
+                target_compile_options(bare_boot_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Werror>)
+            endif()
+            target_link_options(bare_boot_test PRIVATE "-Wl,-T,${_LINKER_SCRIPT}" "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/bare_boot_test.map")
+            set_property(TARGET bare_boot_test APPEND PROPERTY LINK_DEPENDS "${_LINKER_SCRIPT}")
+
+            set(_KERNEL_IMG "${CMAKE_CURRENT_BINARY_DIR}/kernel_rv64.img")
+            add_custom_command(
+                OUTPUT "${_KERNEL_IMG}"
+                COMMAND "${CMAKE_OBJCOPY}" -O binary "$<TARGET_FILE:bare_boot_test>" "${_KERNEL_IMG}"
+                DEPENDS bare_boot_test
+                COMMENT "Generating RISC-V 64 flat image kernel_rv64.img"
+                VERBATIM
+            )
+            add_custom_target(bare_kernel_image ALL DEPENDS "${_KERNEL_IMG}")
+
+            # Standalone interactive live boot image (does not disturb bare_boot_test / ctest).
+            add_executable(keel_bare_live
+                src/arch/riscv64/boot.S
+                src/arch/riscv64/plic_timer_riscv64.cpp
+                src/arch/riscv64/mmu_riscv64.cpp
+                src/arch/riscv64/platform.cpp
+                src/arch/riscv64/smp_riscv64.cpp
+                apps/live/live_main.cpp
+            )
+            set_target_properties(keel_bare_live PROPERTIES SUFFIX ".elf")
+            target_link_libraries(keel_bare_live PRIVATE ${_KEEL_BARE_EXTRA_LIBS} keel_bare keel_bare_runtime)
+            target_compile_options(keel_bare_live PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+            if(KEEL_BARE_WARNINGS_AS_ERRORS)
+                target_compile_options(keel_bare_live PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Werror>)
+            endif()
+            target_link_options(keel_bare_live PRIVATE "-Wl,-T,${_LINKER_SCRIPT}" "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/keel_bare_live.map")
+            set_property(TARGET keel_bare_live APPEND PROPERTY LINK_DEPENDS "${_LINKER_SCRIPT}")
+
+            set(_LIVE_KERNEL_IMG "${CMAKE_CURRENT_BINARY_DIR}/keel_bare_live_rv64.img")
+            add_custom_command(
+                OUTPUT "${_LIVE_KERNEL_IMG}"
+                COMMAND "${CMAKE_OBJCOPY}" -O binary "$<TARGET_FILE:keel_bare_live>" "${_LIVE_KERNEL_IMG}"
+                DEPENDS keel_bare_live
+                COMMENT "Generating RISC-V 64 live image keel_bare_live_rv64.img"
+                VERBATIM
+            )
+            add_custom_target(bare_live_kernel_image ALL DEPENDS "${_LIVE_KERNEL_IMG}")
+
+            find_program(QEMU_RISCV64_EXE NAMES qemu-system-riscv64 qemu-system-riscv64.exe HINTS "C:/Program Files/qemu")
+            if(QEMU_RISCV64_EXE)
+                set(_RV64_VIRTIO_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_virtio.img")
+                set(_RV64_NVME_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_nvme.img")
+                set(_RV64_USB_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_usb.img")
+                set(_QEMU_ARGS "-M|virt,aia=aplic-imsic|-cpu|rv64|-smp|4|-m|1G|-display|none|-serial|stdio|-no-reboot|-device|ramfb|-device|virtio-rng-device|-drive|if=none,id=vdisk0,format=raw,file=${_RV64_VIRTIO_IMG}|-device|virtio-blk-device,drive=vdisk0|-drive|if=none,id=nvmedisk0,format=raw,file=${_RV64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-device|qemu-xhci,id=xhci0,p2=8,p3=8|-device|usb-hub,bus=xhci0.0,port=1|-device|usb-kbd,bus=xhci0.0,port=1.1|-device|usb-tablet,bus=xhci0.0,port=1.2|-drive|if=none,id=usbdisk0,format=raw,file=${_RV64_USB_IMG}|-device|usb-storage,bus=xhci0.0,port=2,drive=usbdisk0|-audiodev|none,id=snd0|-device|usb-audio,bus=xhci0.0,port=4,audiodev=snd0,multi=on|-netdev|user,id=slirp0,restrict=on|-netdev|hubport,id=hp_slirp,hubid=0,netdev=slirp0|-netdev|hubport,id=hp0,hubid=0|-device|virtio-net-device,netdev=hp0,mac=52:54:00:12:34:56|-netdev|hubport,id=hp1,hubid=0|-device|e1000,netdev=hp1,mac=52:54:00:12:34:57|-netdev|hubport,id=hp2,hubid=0|-device|usb-net,bus=xhci0.0,port=3,netdev=hp2,mac=52:54:00:12:34:58|-kernel|${_KERNEL_IMG}")
+                add_test(
+                    NAME qemu_riscv64_selftest
+                    COMMAND "${CMAKE_COMMAND}"
+                        "-DQEMU_EXE=${QEMU_RISCV64_EXE}"
+                        "-DQEMU_ARGS=${_QEMU_ARGS}"
+                        "-DDISK_IMAGES=${_RV64_VIRTIO_IMG}|${_RV64_NVME_IMG}|${_RV64_USB_IMG}"
+                        "-DDISK_SIZE_MB=16"
+                        "-DQEMU_TIMEOUT_SECONDS=60"
+                        "-DEXPECTED_SUBSTRING=[KEEL-BARE] ALL TESTS PASSED"
+                        "-DEXPECTED_EXIT_CODE=0"
+                        "-P" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunQemuTest.cmake"
+                )
+            endif()
+
+        elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "loongarch64")
+            enable_language(ASM)
+            set(_LINKER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/loongarch64/linker.ld")
+            add_executable(bare_boot_test
+                src/arch/loongarch64/boot.S
+                src/arch/loongarch64/eiointc_timer_loongarch64.cpp
+                src/arch/loongarch64/mmu_loongarch64.cpp
+                src/arch/loongarch64/platform.cpp
+                src/arch/loongarch64/smp_loongarch64.cpp
+                tests/qemu/kernel_selftest.cpp
+                "${_M5_PAYLOAD_HDR}"
+            )
+            set_target_properties(bare_boot_test PROPERTIES SUFFIX ".elf")
+            target_include_directories(bare_boot_test PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+                "${CMAKE_CURRENT_BINARY_DIR}"
+            )
+            target_link_libraries(bare_boot_test PRIVATE ${_KEEL_BARE_EXTRA_LIBS} keel_bare keel_bare_runtime)
+            target_compile_options(bare_boot_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+            if(KEEL_BARE_WARNINGS_AS_ERRORS)
+                target_compile_options(bare_boot_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Werror>)
+            endif()
+            target_link_options(bare_boot_test PRIVATE "-T" "${_LINKER_SCRIPT}" "-Map=${CMAKE_CURRENT_BINARY_DIR}/bare_boot_test.map")
+            set_property(TARGET bare_boot_test APPEND PROPERTY LINK_DEPENDS "${_LINKER_SCRIPT}")
+
+            # Standalone interactive live boot ELF image (does not disturb bare_boot_test / ctest).
+            add_executable(keel_bare_live
+                src/arch/loongarch64/boot.S
+                src/arch/loongarch64/eiointc_timer_loongarch64.cpp
+                src/arch/loongarch64/mmu_loongarch64.cpp
+                src/arch/loongarch64/platform.cpp
+                src/arch/loongarch64/smp_loongarch64.cpp
+                apps/live/live_main.cpp
+            )
+            set_target_properties(keel_bare_live PROPERTIES SUFFIX ".elf")
+            target_link_libraries(keel_bare_live PRIVATE ${_KEEL_BARE_EXTRA_LIBS} keel_bare keel_bare_runtime)
+            target_compile_options(keel_bare_live PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+            if(KEEL_BARE_WARNINGS_AS_ERRORS)
+                target_compile_options(keel_bare_live PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Werror>)
+            endif()
+            target_link_options(keel_bare_live PRIVATE "-T" "${_LINKER_SCRIPT}" "-Map=${CMAKE_CURRENT_BINARY_DIR}/keel_bare_live.map")
+            set_property(TARGET keel_bare_live APPEND PROPERTY LINK_DEPENDS "${_LINKER_SCRIPT}")
+
+            find_program(QEMU_LOONGARCH64_EXE NAMES qemu-system-loongarch64 qemu-system-loongarch64.exe HINTS "C:/Program Files/qemu")
+            if(QEMU_LOONGARCH64_EXE)
+                set(_LA64_VIRTIO_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_virtio.img")
+                set(_LA64_NVME_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_nvme.img")
+                set(_LA64_USB_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_usb.img")
+                set(_QEMU_ARGS "-M|virt|-cpu|la464|-smp|4|-m|1G|-display|none|-serial|stdio|-no-reboot|-device|ramfb|-device|virtio-rng-pci,disable-legacy=on|-drive|if=none,id=vdisk0,format=raw,file=${_LA64_VIRTIO_IMG}|-device|virtio-blk-pci,drive=vdisk0,disable-legacy=on|-drive|if=none,id=nvmedisk0,format=raw,file=${_LA64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-device|qemu-xhci,id=xhci0,p2=8,p3=8|-device|usb-hub,bus=xhci0.0,port=1|-device|usb-kbd,bus=xhci0.0,port=1.1|-device|usb-tablet,bus=xhci0.0,port=1.2|-drive|if=none,id=usbdisk0,format=raw,file=${_LA64_USB_IMG}|-device|usb-storage,bus=xhci0.0,port=2,drive=usbdisk0|-audiodev|none,id=snd0|-device|usb-audio,bus=xhci0.0,port=4,audiodev=snd0,multi=on|-netdev|user,id=slirp0,restrict=on|-netdev|hubport,id=hp_slirp,hubid=0,netdev=slirp0|-netdev|hubport,id=hp0,hubid=0|-device|virtio-net-pci,netdev=hp0,disable-legacy=on,mac=52:54:00:12:34:56|-netdev|hubport,id=hp1,hubid=0|-device|e1000,netdev=hp1,mac=52:54:00:12:34:57|-netdev|hubport,id=hp2,hubid=0|-device|usb-net,bus=xhci0.0,port=3,netdev=hp2,mac=52:54:00:12:34:58|-kernel|$<TARGET_FILE:bare_boot_test>")
+                add_test(
+                    NAME qemu_loongarch64_selftest
+                    COMMAND "${CMAKE_COMMAND}"
+                        "-DQEMU_EXE=${QEMU_LOONGARCH64_EXE}"
+                        "-DQEMU_ARGS=${_QEMU_ARGS}"
+                        "-DDISK_IMAGES=${_LA64_VIRTIO_IMG}|${_LA64_NVME_IMG}|${_LA64_USB_IMG}"
+                        "-DDISK_SIZE_MB=16"
+                        "-DQEMU_TIMEOUT_SECONDS=60"
                         "-DEXPECTED_SUBSTRING=[KEEL-BARE] ALL TESTS PASSED"
                         "-DEXPECTED_EXIT_CODE=0"
                         "-P" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunQemuTest.cmake"

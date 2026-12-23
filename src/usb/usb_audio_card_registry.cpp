@@ -14,15 +14,15 @@ namespace {
 } // namespace
 
 const UsbAudioCardProfile* find_usb_audio_card_profile(const UsbDeviceRecord& dev) noexcept {
-    static const UsbAudioCardProfile* const kProfiles[] = {
-        &motu_m_series_card_profile(),
+    using CardProfileFn = const UsbAudioCardProfile& (*)() noexcept;
+    static constexpr CardProfileFn kProfiles[] = {
+        &motu_m_series_card_profile,
     };
     for (usize i = 0u; i < (sizeof(kProfiles) / sizeof(kProfiles[0])); ++i) {
-        const UsbAudioCardProfile* profile = kProfiles[i];
-        if (!profile) continue;
-        for (usize j = 0u; j < profile->matches.size(); ++j) {
-            if (matches_entry(dev.dev_desc, profile->matches[j])) {
-                return profile;
+        const UsbAudioCardProfile& profile = kProfiles[i]();
+        for (usize j = 0u; j < profile.matches.size(); ++j) {
+            if (matches_entry(dev.dev_desc, profile.matches[j])) {
+                return &profile;
             }
         }
     }

@@ -48,6 +48,37 @@ void bare_x86_64_context_switch(ArchThreadContext* prev, const ArchThreadContext
 void bare_x86_64_thread_start() noexcept;
 }
 void x86_64_set_kernel_stack_top(u64 rsp0) noexcept;
+#elif defined(__riscv)
+struct alignas(16) ArchThreadContext {
+    u64 ra;       // 0
+    u64 sp;       // 8
+    u64 s[12];    // 16..104 (s0..s11)
+    u64 fs[12];   // 112..200 (fs0..fs11)
+    u64 fcsr;     // 208
+    u64 pad;      // 216
+};
+static_assert(sizeof(ArchThreadContext) == 224u, "RISC-V ArchThreadContext must match boot.S");
+
+extern "C" {
+void bare_riscv64_context_switch(ArchThreadContext* prev, const ArchThreadContext* next) noexcept;
+void bare_riscv64_thread_start() noexcept;
+}
+#elif defined(__loongarch__)
+struct alignas(16) ArchThreadContext {
+    u64 ra;       // 0
+    u64 sp;       // 8
+    u64 fp;       // 16 ($r22)
+    u64 s[9];     // 24..88 ($s0..$s8 = $r23..$r31)
+    u64 fs[8];    // 96..152 ($fs0..$fs7 = $f24..$f31)
+    u64 fcsr;     // 160
+    u64 pad;      // 168
+};
+static_assert(sizeof(ArchThreadContext) == 176u, "LoongArch64 ArchThreadContext must match boot.S");
+
+extern "C" {
+void bare_loongarch64_context_switch(ArchThreadContext* prev, const ArchThreadContext* next) noexcept;
+void bare_loongarch64_thread_start() noexcept;
+}
 #endif
 
 namespace {
@@ -156,6 +187,10 @@ constinit FutexWaitBucket g_futex_buckets[kFutexWaitStripes]{};
     asm volatile("mov %0, sp" : "=r"(sp));
 #elif defined(__x86_64__)
     asm volatile("mov %%rsp, %0" : "=r"(sp));
+#elif defined(__riscv)
+    asm volatile("mv %0, sp" : "=r"(sp));
+#elif defined(__loongarch__)
+    asm volatile("move %0, $sp" : "=r"(sp));
 #endif
     return (as<u64>(sp) + as<u64>(kPageSize) - 1u) & ~(as<u64>(kPageSize) - 1u);
 }
@@ -169,6 +204,10 @@ void arch_switch_ctx(ArchThreadContext* prev, const ArchThreadContext* next) noe
     bare_aarch64_context_switch(prev, next);
 #elif defined(__x86_64__)
     bare_x86_64_context_switch(prev, next);
+#elif defined(__riscv)
+    bare_riscv64_context_switch(prev, next);
+#elif defined(__loongarch__)
+    bare_loongarch64_context_switch(prev, next);
 #else
     keel::unused(prev);
     keel::unused(next);
@@ -189,6 +228,16 @@ void arch_init_thread_context(KThread* t, u64 stack_top) noexcept {
     t->ctx.rsp = ret_slot;
     t->ctx.r12 = reinterpret_cast<u64>(t); // r12 = KThread*
     t->ctx.mxcsr = 0x1F80u;
+#elif defined(__riscv)
+    t->ctx.sp = stack_top & ~15ULL;
+    t->ctx.s[0] = reinterpret_cast<u64>(t); // s0 = KThread*
+    t->ctx.ra = reinterpret_cast<u64>(&bare_riscv64_thread_start);
+    t->ctx.fcsr = 0u;
+#elif defined(__loongarch__)
+    t->ctx.sp = stack_top & ~15ULL;
+    t->ctx.s[0] = reinterpret_cast<u64>(t); // $s0 = KThread*
+    t->ctx.ra = reinterpret_cast<u64>(&bare_loongarch64_thread_start);
+    t->ctx.fcsr = 0u;
 #endif
 }
 
@@ -732,6 +781,12 @@ SchedStats sched_stats() noexcept {
             local_irq_enable();
 #elif defined(__x86_64__)
             asm volatile("sti\nhlt\n" ::: "memory");
+#elif defined(__riscv)
+            asm volatile("fence iorw, iorw\nwfi\n" ::: "memory");
+            local_irq_enable();
+#elif defined(__loongarch__)
+            asm volatile("dbar 0\nidle 0\n" ::: "memory");
+            local_irq_enable();
 #else
             local_irq_enable();
             cpu_relax();
@@ -768,6 +823,12 @@ SchedStats sched_stats() noexcept {
             local_irq_enable();
 #elif defined(__x86_64__)
             asm volatile("sti\nhlt\n" ::: "memory");
+#elif defined(__riscv)
+            asm volatile("fence iorw, iorw\nwfi\n" ::: "memory");
+            local_irq_enable();
+#elif defined(__loongarch__)
+            asm volatile("dbar 0\nidle 0\n" ::: "memory");
+            local_irq_enable();
 #else
             local_irq_enable();
             cpu_relax();

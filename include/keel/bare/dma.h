@@ -15,6 +15,10 @@ inline void dma_wmb() noexcept {
     asm volatile("dsb ishst" ::: "memory");
 #elif defined(KEEL_FREESTANDING) && defined(__x86_64__)
     asm volatile("sfence" ::: "memory");
+#elif defined(KEEL_FREESTANDING) && defined(__riscv)
+    asm volatile("fence ow, ow" ::: "memory");
+#elif defined(KEEL_FREESTANDING) && defined(__loongarch__)
+    asm volatile("dbar 0" ::: "memory");
 #else
     Atomic<u32> f{0u};
     f.store(1u, MemoryOrder::Release);
@@ -26,6 +30,10 @@ inline void dma_rmb() noexcept {
     asm volatile("dsb ishld" ::: "memory");
 #elif defined(KEEL_FREESTANDING) && defined(__x86_64__)
     asm volatile("lfence" ::: "memory");
+#elif defined(KEEL_FREESTANDING) && defined(__riscv)
+    asm volatile("fence ir, ir" ::: "memory");
+#elif defined(KEEL_FREESTANDING) && defined(__loongarch__)
+    asm volatile("dbar 0" ::: "memory");
 #else
     Atomic<u32> f{0u};
     keel::discard(f.load(MemoryOrder::Acquire));
@@ -37,6 +45,10 @@ inline void dma_mb() noexcept {
     asm volatile("dsb sy" ::: "memory");
 #elif defined(KEEL_FREESTANDING) && defined(__x86_64__)
     asm volatile("mfence" ::: "memory");
+#elif defined(KEEL_FREESTANDING) && defined(__riscv)
+    asm volatile("fence iorw, iorw" ::: "memory");
+#elif defined(KEEL_FREESTANDING) && defined(__loongarch__)
+    asm volatile("dbar 0" ::: "memory");
 #else
     Atomic<u32> f{0u};
     keel::discard(f.exchange(1u, MemoryOrder::SeqCst));

@@ -51,6 +51,13 @@ namespace keel::bare {
 usize freestanding_heap_free_bytes() noexcept;
 #if defined(__aarch64__)
 const FdtSummary& aarch64_fdt_summary() noexcept;
+inline const FdtSummary& arch_fdt_summary() noexcept { return aarch64_fdt_summary(); }
+#elif defined(__riscv)
+const FdtSummary& riscv64_fdt_summary() noexcept;
+inline const FdtSummary& arch_fdt_summary() noexcept { return riscv64_fdt_summary(); }
+#elif defined(__loongarch__)
+const FdtSummary& loongarch64_fdt_summary() noexcept;
+inline const FdtSummary& arch_fdt_summary() noexcept { return loongarch64_fdt_summary(); }
 #elif defined(__x86_64__)
 const AcpiInfo& x86_64_acpi_info() noexcept;
 #endif
@@ -1241,8 +1248,8 @@ extern "C" keel::i32 bare_kernel_main(keel::bare::PageBitmapAllocator& phys_page
     bool pci_ok = false;
     void* ecam_virt = nullptr;
     usize ecam_bytes = 0u;
-#if defined(__aarch64__)
-    const FdtSummary& fdt = aarch64_fdt_summary();
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+    const FdtSummary& fdt = arch_fdt_summary();
     if (fdt.pcie_ecam_base != 0u && fdt.pcie_ecam_size != 0u) {
         const u8 bus_end = as<u8>((fdt.pcie_ecam_size > 0x01000000ULL) ? 15u : ((fdt.pcie_ecam_size >> 20) - 1u));
         ecam_bytes = as<usize>(as<u32>(bus_end) + 1u) * (1024u * 1024u);
@@ -1335,12 +1342,20 @@ extern "C" keel::i32 bare_kernel_main(keel::bare::PageBitmapAllocator& phys_page
         }
     }
     if (!raw_blk) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
         for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
             if (vblk_dev.init_mmio(phys_pages, fdt.virtio_mmio_bases[i]).is_ok()) {
                 raw_blk = &vblk_dev;
                 app.blk_name.assign("VirtIO-Blk");
                 break;
+            }
+        }
+        if (!raw_blk && pci_ok) {
+            const PcieDeviceInfo* vp = pci.find_by_vendor(0x1AF4u, 0x1042u);
+            if (!vp) vp = pci.find_by_vendor(0x1AF4u, 0x1001u);
+            if (vp && vblk_dev.init_pci(phys_pages, pci, *vp).is_ok()) {
+                raw_blk = &vblk_dev;
+                app.blk_name.assign("VirtIO-Blk");
             }
         }
 #elif defined(__x86_64__)
@@ -1437,12 +1452,20 @@ extern "C" keel::i32 bare_kernel_main(keel::bare::PageBitmapAllocator& phys_page
         }
     }
     if (!active_nic) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
         for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
             if (vnet_dev.init_mmio(phys_pages, fdt.virtio_mmio_bases[i]).is_ok()) {
                 active_nic = &vnet_dev;
                 app.nic_name.assign("virtio-net");
                 break;
+            }
+        }
+        if (!active_nic && pci_ok) {
+            const PcieDeviceInfo* vp = pci.find_by_vendor(0x1AF4u, 0x1041u);
+            if (!vp) vp = pci.find_by_vendor(0x1AF4u, 0x1000u);
+            if (vp && vnet_dev.init_pci(phys_pages, pci, *vp).is_ok()) {
+                active_nic = &vnet_dev;
+                app.nic_name.assign("virtio-net");
             }
         }
 #elif defined(__x86_64__)

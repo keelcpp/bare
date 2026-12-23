@@ -49,6 +49,16 @@ void init_cpu_slot(u32 cpu_id, u32 hw_id, bool mark_online) noexcept {
     if (cpu_id == 0u) {
         g_gs_ready.store(true, MemoryOrder::Release);
     }
+#elif defined(KEEL_FREESTANDING) && defined(__riscv)
+    if (cpu_id == 0u) {
+        CpuLocal* p = &slot;
+        asm volatile("mv gp, %0\ncsrw sscratch, zero" : : "r"(p) : "memory");
+    }
+#elif defined(KEEL_FREESTANDING) && defined(__loongarch__)
+    if (cpu_id == 0u) {
+        u64 p = reinterpret_cast<u64>(&slot);
+        asm volatile("csrwr %0, 0x31" : "+r"(p) : : "memory");
+    }
 #endif
 }
 
@@ -108,6 +118,14 @@ CpuLocal& current_cpu() noexcept {
     }
     CpuLocal* ptr = nullptr;
     asm volatile("movq %%gs:0, %0" : "=r"(ptr));
+    return ptr ? *ptr : g_cpus[0];
+#elif defined(KEEL_FREESTANDING) && defined(__riscv)
+    CpuLocal* ptr = nullptr;
+    asm volatile("mv %0, gp" : "=r"(ptr));
+    return ptr ? *ptr : g_cpus[0];
+#elif defined(KEEL_FREESTANDING) && defined(__loongarch__)
+    CpuLocal* ptr = nullptr;
+    asm volatile("csrrd %0, 0x31" : "=r"(ptr));
     return ptr ? *ptr : g_cpus[0];
 #else
     if (!g_cpus[0].self) {

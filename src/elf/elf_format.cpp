@@ -226,6 +226,50 @@ namespace {
             default:
                 return Error{ErrorCode::NotSupported, as<i32>(r_type)};
             }
+        } else if (img.machine == kElfMachineRiscv) {
+            switch (r_type) {
+            case kRRiscvNone:
+                write_val = false;
+                break;
+            case kRRiscvRelative:
+                val = as<u64>(as<i64>(load_bias) + r_addend);
+                break;
+            case kRRiscv64:
+            case kRRiscvJumpSlot: {
+                u64 sym_addr = 0u;
+                if (!resolve_sym_addr(img, load_bias, sym_idx, map_vaddr, resolve_external, sym_addr)) {
+                    return Error{ErrorCode::NotFound, as<i32>(sym_idx)};
+                }
+                val = (r_type == kRRiscv64)
+                          ? as<u64>(as<i64>(sym_addr) + r_addend)
+                          : (sym_addr != 0u ? as<u64>(as<i64>(sym_addr) + r_addend) : 0u);
+                break;
+            }
+            default:
+                return Error{ErrorCode::NotSupported, as<i32>(r_type)};
+            }
+        } else if (img.machine == kElfMachineLoongArch) {
+            switch (r_type) {
+            case kRLarchNone:
+                write_val = false;
+                break;
+            case kRLarchRelative:
+                val = as<u64>(as<i64>(load_bias) + r_addend);
+                break;
+            case kRLarch64:
+            case kRLarchJumpSlot: {
+                u64 sym_addr = 0u;
+                if (!resolve_sym_addr(img, load_bias, sym_idx, map_vaddr, resolve_external, sym_addr)) {
+                    return Error{ErrorCode::NotFound, as<i32>(sym_idx)};
+                }
+                val = (r_type == kRLarch64)
+                          ? as<u64>(as<i64>(sym_addr) + r_addend)
+                          : (sym_addr != 0u ? as<u64>(as<i64>(sym_addr) + r_addend) : 0u);
+                break;
+            }
+            default:
+                return Error{ErrorCode::NotSupported, as<i32>(r_type)};
+            }
         } else {
             return Error{ErrorCode::NotSupported, 0};
         }
@@ -268,7 +312,10 @@ Result<Elf64ParsedImage> parse_elf64_image(ByteRef elf_bytes, u16 expected_machi
     if (expected_machine != 0u && img.machine != expected_machine) {
         return Error{ErrorCode::NotSupported, 0};
     }
-    if (img.machine != kElfMachineX86_64 && img.machine != kElfMachineAArch64) {
+    if (img.machine != kElfMachineX86_64 &&
+        img.machine != kElfMachineAArch64 &&
+        img.machine != kElfMachineRiscv &&
+        img.machine != kElfMachineLoongArch) {
         return Error{ErrorCode::NotSupported, 0};
     }
     if (phoff > as<u64>(elf_bytes.size())) {

@@ -106,6 +106,12 @@ void sleep_us(u64 microseconds) noexcept {
 #elif defined(__x86_64__)
                 // Architectural STI shadow: interrupts become active strictly after HLT enters sleep.
                 asm volatile("sti\nhlt\n" ::: "memory");
+#elif defined(__riscv)
+                asm volatile("fence iorw, iorw\nwfi\n" ::: "memory");
+                local_irq_enable();
+#elif defined(__loongarch__)
+                asm volatile("dbar 0\nidle 0\n" ::: "memory");
+                local_irq_enable();
 #else
                 local_irq_enable();
                 cpu_relax();

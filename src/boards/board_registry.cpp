@@ -39,6 +39,12 @@ void ensure_builtins_locked() noexcept {
     if (g_profile_count < kMaxBoardProfiles) {
         g_profiles[g_profile_count++] = &board_profile_qemu_virt_aarch64();
     }
+    if (g_profile_count < kMaxBoardProfiles) {
+        g_profiles[g_profile_count++] = &board_profile_qemu_virt_riscv64();
+    }
+    if (g_profile_count < kMaxBoardProfiles) {
+        g_profiles[g_profile_count++] = &board_profile_qemu_virt_loongarch64();
+    }
 }
 
 } // namespace

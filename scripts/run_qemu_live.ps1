@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("x86_64", "aarch64")]
+    [ValidateSet("x86_64", "aarch64", "riscv64", "loongarch64")]
     [string]$Arch = "x86_64",
     [int]$HttpPort = 8080,
     [int]$FtpPort = 2121,
@@ -104,6 +104,70 @@ if ($Arch -eq "x86_64") {
         "-device", "usb-audio,bus=xhci0.0,port=3,audiodev=snd0,multi=$UsbAudioMulti,buffer=16384",
         "-netdev", "user,id=net0,hostfwd=tcp:0.0.0.0:${HttpPort}-:8080,hostfwd=tcp:0.0.0.0:${FtpPort}-:2121",
         "-device", "e1000,netdev=net0,mac=52:54:00:12:34:57"
+    )
+    Invoke-QemuWithHiResTimer $Qemu $Args
+} elseif ($Arch -eq "riscv64") {
+    $BuildDir = Join-Path $BareRoot "build-riscv64"
+    $KernelImg = Join-Path $BuildDir "keel_bare_live_rv64.img"
+    $Qemu = "C:\Program Files\qemu\qemu-system-riscv64.exe"
+    if (-not (Test-Path $KernelImg)) {
+        throw "Missing $KernelImg. Build bare/build-riscv64 first."
+    }
+
+    $NvmeImg = Join-Path $BuildDir "live_nvme.img"
+    Ensure-BlankDisk $NvmeImg 16
+
+    $Args = @(
+        "-M", "virt,aia=aplic-imsic",
+        "-cpu", "rv64",
+        "-smp", "$Smp",
+        "-m", "1G",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-device", "ramfb",
+        "-device", "virtio-rng-device"
+    ) + $DisplayArgs + $AudioArgs + @(
+        "-drive", "if=none,id=nvmedisk0,format=raw,file=$NvmeImg",
+        "-device", "nvme,serial=KEELLIVE0,drive=nvmedisk0",
+        "-device", "qemu-xhci,id=xhci0,p2=8,p3=8",
+        "-device", "usb-kbd,bus=xhci0.0,port=1",
+        "-device", "usb-tablet,bus=xhci0.0,port=2",
+        "-device", "usb-audio,bus=xhci0.0,port=3,audiodev=snd0,multi=$UsbAudioMulti,buffer=16384",
+        "-netdev", "user,id=net0,hostfwd=tcp:0.0.0.0:${HttpPort}-:8080,hostfwd=tcp:0.0.0.0:${FtpPort}-:2121",
+        "-device", "e1000,netdev=net0,mac=52:54:00:12:34:57",
+        "-kernel", $KernelImg
+    )
+    Invoke-QemuWithHiResTimer $Qemu $Args
+} elseif ($Arch -eq "loongarch64") {
+    $BuildDir = Join-Path $BareRoot "build-loongarch64"
+    $KernelElf = Join-Path $BuildDir "keel_bare_live.elf"
+    $Qemu = "C:\Program Files\qemu\qemu-system-loongarch64.exe"
+    if (-not (Test-Path $KernelElf)) {
+        throw "Missing $KernelElf. Build bare/build-loongarch64 first."
+    }
+
+    $NvmeImg = Join-Path $BuildDir "live_nvme.img"
+    Ensure-BlankDisk $NvmeImg 16
+
+    $Args = @(
+        "-M", "virt",
+        "-cpu", "la464",
+        "-smp", "$Smp",
+        "-m", "1G",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-device", "ramfb",
+        "-device", "virtio-rng-pci,disable-legacy=on"
+    ) + $DisplayArgs + $AudioArgs + @(
+        "-drive", "if=none,id=nvmedisk0,format=raw,file=$NvmeImg",
+        "-device", "nvme,serial=KEELLIVE0,drive=nvmedisk0",
+        "-device", "qemu-xhci,id=xhci0,p2=8,p3=8",
+        "-device", "usb-kbd,bus=xhci0.0,port=1",
+        "-device", "usb-tablet,bus=xhci0.0,port=2",
+        "-device", "usb-audio,bus=xhci0.0,port=3,audiodev=snd0,multi=$UsbAudioMulti,buffer=16384",
+        "-netdev", "user,id=net0,hostfwd=tcp:0.0.0.0:${HttpPort}-:8080,hostfwd=tcp:0.0.0.0:${FtpPort}-:2121",
+        "-device", "e1000,netdev=net0,mac=52:54:00:12:34:57",
+        "-kernel", $KernelElf
     )
     Invoke-QemuWithHiResTimer $Qemu $Args
 } else {

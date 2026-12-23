@@ -478,18 +478,22 @@ Error Vfs::read_dir(StringRef path, FunctionRef<bool(const FsDirItem&)> cb) noex
     if (fs) {
         const Error e = fs->read_dir(rel.as_ref(), [&](const FsDirItem& item) -> bool {
             // Skip real entry if shadowed by a synthetic child mount name.
+            bool shadowed = false;
             for (usize k = 0u; k < synth_names.size(); ++k) {
                 if (synth_names[k].as_ref() == item.name) {
-                    return true;
+                    shadowed = true;
+                    break;
                 }
             }
-            OwnedDirEntry oe{};
-            oe.name = String::from(item.name);
-            oe.is_dir = item.is_dir;
-            oe.is_file = item.is_file;
-            oe.size = item.size;
-            oe.mtime_ns = item.mtime_ns;
-            entries.push_back(keel::move(oe));
+            if (!shadowed) {
+                OwnedDirEntry oe{};
+                oe.name = String::from(item.name);
+                oe.is_dir = item.is_dir;
+                oe.is_file = item.is_file;
+                oe.size = item.size;
+                oe.mtime_ns = item.mtime_ns;
+                entries.push_back(keel::move(oe));
+            }
             return true;
         });
         unpin_mount(midx);
@@ -678,9 +682,7 @@ Error Vfs::close(i64 handle) noexcept {
         OpenSlot& slot = m_open[slot_idx];
         if (!slot.active || slot.closing) return Error{ErrorCode::InvalidArgument, 0};
         slot.closing = true;
-        while (slot.active_ops > 0u) {
-            m_lock_cv.wait(m_mu);
-        }
+        m_lock_cv.wait(m_mu, [&]() noexcept { return m_open[slot_idx].active_ops == 0u; });
         if (slot.has_lock) {
             release_lock_locked(handle);
         }

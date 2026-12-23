@@ -12,6 +12,7 @@
 #include "keel/bare/random.h"
 #include "keel/bare/sched.h"
 #include "keel/bare/smp.h"
+#include "keel/bare/spinlock.h"
 #include "keel/bare/syscall_abi.h"
 #include "keel/bare/tls.h"
 #include "keel/format.h"
@@ -150,6 +151,44 @@ struct VirtqUsed {
     VirtqUsedElem ring[8];
 };
 
+[[nodiscard]] u64 splitmix64(u64& x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    u64 z = x;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+constinit IrqSpinLock g_rng_lock{};
+constinit u64 g_vrng_phys = 0u;
+constinit u64 g_rng_state[4]{};
+constinit bool g_rng_seeded = false;
+
+// Called with g_rng_lock held when neither RNDR nor virtio-rng MMIO is available.
+Error fallback_pool_random(MutByteRef out) noexcept {
+    if (!g_rng_seeded) {
+        g_rng_seeded = true;
+        if (g_fdt_summary.has_rng_seed) {
+            mem_copy(g_rng_state, g_fdt_summary.rng_seed.data(), sizeof(g_rng_state));
+        }
+        u64 t = monotonic_ticks() ^ 0xA5A55A5A3C3CC3C3ULL;
+        for (usize i = 0u; i < 4u; ++i) {
+            g_rng_state[i] ^= splitmix64(t);
+        }
+    }
+    usize pos = 0u;
+    while (pos < out.size()) {
+        u64 mix = g_rng_state[pos & 3u] ^ monotonic_ticks();
+        g_rng_state[pos & 3u] = splitmix64(mix);
+        const u64 val = g_rng_state[pos & 3u] ^ splitmix64(g_rng_state[(pos + 1u) & 3u]);
+        const usize take = ((out.size() - pos) < 8u) ? (out.size() - pos) : 8u;
+        mem_copy(out.data() + pos, &val, take);
+        pos += take;
+    }
+    return Error::ok();
+}
+
+// Called with g_rng_lock held.
 Error virtio_rng_read(MutByteRef out) noexcept {
     constexpr u32 kVirtioMagic = 0x74726976u;
     constexpr u32 kVirtioRngDeviceId = 4u;
@@ -169,11 +208,14 @@ Error virtio_rng_read(MutByteRef out) noexcept {
         return Error{ErrorCode::NotSupported, 0};
     }
 
-    // Allocate 3 contiguous 4 KiB pages: [desc+avail], [used (4K aligned)], [entropy buffer].
-    const u64 q_phys = g_boot_pages.alloc_pages(3u, 1u);
-    if (q_phys == 0u) {
-        return Error{ErrorCode::OutOfRange, 0};
+    // Lazily allocate 3 contiguous 4 KiB pages once: [desc+avail], [used (4K aligned)], [entropy buffer].
+    if (g_vrng_phys == 0u) {
+        g_vrng_phys = g_boot_pages.alloc_pages(3u, 1u);
+        if (g_vrng_phys == 0u) {
+            return Error{ErrorCode::OutOfRange, 0};
+        }
     }
+    const u64 q_phys = g_vrng_phys;
     u8* q_virt = static_cast<u8*>(phys_to_virt(q_phys));
     mem_zero(q_virt, 3u * kPageSize);
 
@@ -198,7 +240,6 @@ Error virtio_rng_read(MutByteRef out) noexcept {
         const u32 st_after = *mmio32(dev_base + 0x070u);
         if ((st_after & 8u) == 0u) {
             *mmio32(dev_base + 0x070u) = 0u;
-            keel::discard(g_boot_pages.free_pages(q_phys, 3u));
             return Error{ErrorCode::NotSupported, 0};
         }
     }
@@ -207,7 +248,6 @@ Error virtio_rng_read(MutByteRef out) noexcept {
     const u32 max_q = *mmio32(dev_base + 0x034u);
     if (max_q < kQueueSize) {
         *mmio32(dev_base + 0x070u) = 0u;
-        keel::discard(g_boot_pages.free_pages(q_phys, 3u));
         return Error{ErrorCode::IoError, 0};
     }
     *mmio32(dev_base + 0x038u) = kQueueSize; // QueueNum
@@ -252,7 +292,6 @@ Error virtio_rng_read(MutByteRef out) noexcept {
             cpu_relax();
             if (++spins > 10000000u) {
                 *mmio32(dev_base + 0x070u) = 0u;
-                keel::discard(g_boot_pages.free_pages(q_phys, 3u));
                 return Error{ErrorCode::TimedOut, 0};
             }
         }
@@ -264,7 +303,6 @@ Error virtio_rng_read(MutByteRef out) noexcept {
     }
 
     *mmio32(dev_base + 0x070u) = 0u; // Reset cleanly
-    keel::discard(g_boot_pages.free_pages(q_phys, 3u));
     return Error::ok();
 }
 
@@ -316,7 +354,12 @@ Error hw_random_bytes(MutByteRef out) noexcept {
         }
         return Error::ok();
     }
-    return virtio_rng_read(out);
+    IrqSpinLockGuard guard(g_rng_lock);
+    const Error e = virtio_rng_read(out);
+    if (e.code == ErrorCode::NotSupported) {
+        return fallback_pool_random(out);
+    }
+    return e;
 }
 
 [[noreturn]] void halt_forever() noexcept {

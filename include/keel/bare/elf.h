@@ -14,8 +14,10 @@ inline constexpr u8  kElfClass64        = 2u;
 inline constexpr u8  kElfData2Lsb       = 1u;
 inline constexpr u16 kElfTypeExec       = 2u;
 inline constexpr u16 kElfTypeDyn        = 3u;
-inline constexpr u16 kElfMachineX86_64  = 62u;
-inline constexpr u16 kElfMachineAArch64 = 183u;
+inline constexpr u16 kElfMachineX86_64    = 62u;
+inline constexpr u16 kElfMachineAArch64   = 183u;
+inline constexpr u16 kElfMachineRiscv     = 243u;
+inline constexpr u16 kElfMachineLoongArch = 258u;
 
 inline constexpr u32 kPtNull     = 0u;
 inline constexpr u32 kPtLoad     = 1u;
@@ -65,6 +67,18 @@ inline constexpr u32 kRAArch64Abs64    = 257u;
 inline constexpr u32 kRAArch64GlobDat  = 1025u;
 inline constexpr u32 kRAArch64JumpSlot = 1026u;
 inline constexpr u32 kRAArch64Relative = 1027u;
+
+// RISC-V relocation types
+inline constexpr u32 kRRiscvNone     = 0u;
+inline constexpr u32 kRRiscv64       = 2u;
+inline constexpr u32 kRRiscvRelative = 3u;
+inline constexpr u32 kRRiscvJumpSlot = 5u;
+
+// LoongArch relocation types
+inline constexpr u32 kRLarchNone     = 0u;
+inline constexpr u32 kRLarch64       = 2u;
+inline constexpr u32 kRLarchRelative = 3u;
+inline constexpr u32 kRLarchJumpSlot = 5u;
 
 inline constexpr usize kElfMaxLoadSegments = 16u;
 
@@ -169,6 +183,10 @@ struct Elf64ParsedImage {
 [[nodiscard]] constexpr u16 current_elf_machine() noexcept {
 #if defined(__aarch64__) || defined(_M_ARM64)
     return kElfMachineAArch64;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    return kElfMachineRiscv;
+#elif defined(__loongarch64)
+    return kElfMachineLoongArch;
 #else
     return kElfMachineX86_64;
 #endif

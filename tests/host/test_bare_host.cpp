@@ -313,7 +313,218 @@ void test_synthetic_fdt(keel::bare::tests::TestStats& st) {
         st.check(f.cpu_release_addrs[0] == 0xD8ULL && f.cpu_release_addrs[1] == 0xE0ULL,
                  "fdt.rpi4_release_addrs");
     }
-    keel::println("[PASS] FDT parser (synthetic DTB + RPi4 multi-bank reg + bounds/magic validation)");
+    // Synthetic RISC-V virt + AIA (IMSIC + PLIC + ns16550a + sifive,test0 + timebase-frequency) DTB.
+    const keel::u32 s_tb = add_str("timebase-frequency");
+    const keel::u32 s_phandle = add_str("phandle");
+    const keel::u32 s_num_ids = add_str("riscv,num-ids");
+    const keel::u32 s_isa = add_str("riscv,isa");
+    const keel::u32 s_irq_ext = add_str("interrupts-extended");
+
+    keel::Array<keel::u8> rv_structs;
+    auto rv_prop_u32 = [&](keel::u32 name_off, keel::u32 val) {
+        push_be32(rv_structs, 3u);
+        push_be32(rv_structs, 4u);
+        push_be32(rv_structs, name_off);
+        push_be32(rv_structs, val);
+    };
+    auto rv_prop_str = [&](keel::u32 name_off, keel::StringRef val) {
+        push_be32(rv_structs, 3u);
+        push_be32(rv_structs, keel::as<keel::u32>(val.size() + 1u));
+        push_be32(rv_structs, name_off);
+        push_cstr_padded4(rv_structs, val);
+    };
+    auto rv_prop_reg22 = [&](keel::u64 base, keel::u64 size) {
+        push_be32(rv_structs, 3u);
+        push_be32(rv_structs, 16u);
+        push_be32(rv_structs, s_reg);
+        push_be32(rv_structs, keel::as<keel::u32>(base >> 32));
+        push_be32(rv_structs, keel::as<keel::u32>(base & 0xFFFFFFFFULL));
+        push_be32(rv_structs, keel::as<keel::u32>(size >> 32));
+        push_be32(rv_structs, keel::as<keel::u32>(size & 0xFFFFFFFFULL));
+    };
+
+    push_be32(rv_structs, 1u); push_cstr_padded4(rv_structs, "");
+    rv_prop_u32(s_ac, 2u); rv_prop_u32(s_sc, 2u);
+    rv_prop_str(s_compat, "riscv-virtio");
+
+    push_be32(rv_structs, 1u); push_cstr_padded4(rv_structs, "cpus");
+    rv_prop_u32(s_ac, 1u); rv_prop_u32(s_sc, 0u);
+    rv_prop_u32(s_tb, 10000000u);
+    for (keel::u32 c = 0u; c < 2u; ++c) {
+        push_be32(rv_structs, 1u); push_cstr_padded4(rv_structs, "cpu");
+        rv_prop_str(s_dt, "cpu");
+        rv_prop_u32(s_reg, c);
+        rv_prop_str(s_isa, "rv64imafdc_zicntr_svpbmt_sstc");
+        push_be32(rv_structs, 1u); push_cstr_padded4(rv_structs, "interrupt-controller");
+        rv_prop_str(s_compat, "riscv,cpu-intc");
+        rv_prop_u32(s_phandle, 10u + c);
+        push_be32(rv_structs, 2u);
+        push_be32(rv_structs, 2u);
+    }
+    push_be32(rv_structs, 2u);
+
+    push_be32(rv_structs, 1u); push_cstr_padded4(rv_structs, "serial@10000000");
+    rv_prop_str(s_compat, "ns16550a");
+    rv_prop_reg22(0x10000000ULL, 0x100ULL);
+    push_be32(rv_structs, 2u);
+
+    push_be32(rv_structs, 1u); push_cstr_padded4(rv_structs, "syscon@100000");
+    rv_prop_str(s_compat, "sifive,test0");
+    rv_prop_reg22(0x100000ULL, 0x1000ULL);
+    push_be32(rv_structs, 2u);
+
+    push_be32(rv_structs, 1u); push_cstr_padded4(rv_structs, "plic@c000000");
+    rv_prop_str(s_compat, "sifive,plic-1.0.0");
+    rv_prop_reg22(0x0C000000ULL, 0x4000000ULL);
+    push_be32(rv_structs, 2u);
+
+    // M-mode IMSIC (irq_id = 11) must be ignored in favor of S-mode IMSIC (irq_id = 9).
+    push_be32(rv_structs, 1u); push_cstr_padded4(rv_structs, "imsics@24000000");
+    rv_prop_str(s_compat, "riscv,imsics");
+    rv_prop_reg22(0x24000000ULL, 0x2000ULL);
+    rv_prop_u32(s_num_ids, 255u);
+    push_be32(rv_structs, 3u); push_be32(rv_structs, 16u); push_be32(rv_structs, s_irq_ext);
+    push_be32(rv_structs, 11u); push_be32(rv_structs, 11u);
+    push_be32(rv_structs, 10u); push_be32(rv_structs, 11u);
+    push_be32(rv_structs, 2u);
+
+    push_be32(rv_structs, 1u); push_cstr_padded4(rv_structs, "imsics@28000000");
+    rv_prop_str(s_compat, "riscv,imsics");
+    rv_prop_reg22(0x28000000ULL, 0x2000ULL);
+    rv_prop_u32(s_num_ids, 255u);
+    push_be32(rv_structs, 3u); push_be32(rv_structs, 16u); push_be32(rv_structs, s_irq_ext);
+    push_be32(rv_structs, 11u); push_be32(rv_structs, 9u);
+    push_be32(rv_structs, 10u); push_be32(rv_structs, 9u);
+    push_be32(rv_structs, 2u);
+
+    push_be32(rv_structs, 2u);
+    push_be32(rv_structs, 9u);
+
+    keel::Array<keel::u8> rv_dtb;
+    const keel::u32 rv_off_struct = 40u;
+    const keel::u32 rv_off_strings = rv_off_struct + keel::as<keel::u32>(rv_structs.size());
+    const keel::u32 rv_total = rv_off_strings + keel::as<keel::u32>(strings.size());
+    push_be32(rv_dtb, 0xD00DFEEDu);
+    push_be32(rv_dtb, rv_total);
+    push_be32(rv_dtb, rv_off_struct);
+    push_be32(rv_dtb, rv_off_strings);
+    push_be32(rv_dtb, 0u);
+    push_be32(rv_dtb, 17u);
+    push_be32(rv_dtb, 16u);
+    push_be32(rv_dtb, 0u);
+    push_be32(rv_dtb, keel::as<keel::u32>(strings.size()));
+    push_be32(rv_dtb, keel::as<keel::u32>(rv_structs.size()));
+    rv_dtb.append(keel::ByteRef(rv_structs.data(), rv_structs.size()));
+    rv_dtb.append(keel::ByteRef(strings.data(), strings.size()));
+
+    const auto rv_res = keel::bare::parse_fdt_summary(keel::ByteRef(rv_dtb.data(), rv_dtb.size()));
+    st.check(rv_res.is_ok(), "fdt.rv_parse_ok");
+    if (rv_res.is_ok()) {
+        const auto& f = rv_res.value();
+        st.check(f.timebase_freq_hz == 10000000ULL, "fdt.rv_timebase");
+        st.check(f.ns16550a_base == 0x10000000ULL, "fdt.rv_uart");
+        st.check(f.sifive_test_base == 0x100000ULL, "fdt.rv_sifive_test");
+        st.check(f.plic_base == 0x0C000000ULL, "fdt.rv_plic");
+        st.check(f.imsic_s_base == 0x28000000ULL && f.imsic_s_num_ids == 255u, "fdt.rv_imsic_s");
+        st.check(f.cpu_intc_phandles[0] == 10u && f.cpu_intc_phandles[1] == 11u, "fdt.rv_cpu_phandles");
+        st.check(f.imsic_s_hart_count == 2u && f.imsic_s_intc_phandles[0] == 11u &&
+                     f.imsic_s_intc_phandles[1] == 10u,
+                 "fdt.rv_imsic_hart_map");
+        st.check(f.riscv_has_svpbmt, "fdt.rv_svpbmt");
+    }
+
+    // Synthetic LoongArch64 virt (pch-pic + pch-msi + ged syscon + /chosen rng-seed) DTB.
+    const keel::u32 s_msi_base = add_str("loongson,msi-base-vec");
+    const keel::u32 s_msi_num = add_str("loongson,msi-num-vecs");
+    const keel::u32 s_rng = add_str("rng-seed");
+
+    keel::Array<keel::u8> la_structs;
+    auto la_prop_u32 = [&](keel::u32 name_off, keel::u32 val) {
+        push_be32(la_structs, 3u);
+        push_be32(la_structs, 4u);
+        push_be32(la_structs, name_off);
+        push_be32(la_structs, val);
+    };
+    auto la_prop_str = [&](keel::u32 name_off, keel::StringRef val) {
+        push_be32(la_structs, 3u);
+        push_be32(la_structs, keel::as<keel::u32>(val.size() + 1u));
+        push_be32(la_structs, name_off);
+        push_cstr_padded4(la_structs, val);
+    };
+    auto la_prop_reg22 = [&](keel::u64 base, keel::u64 size) {
+        push_be32(la_structs, 3u);
+        push_be32(la_structs, 16u);
+        push_be32(la_structs, s_reg);
+        push_be32(la_structs, keel::as<keel::u32>(base >> 32));
+        push_be32(la_structs, keel::as<keel::u32>(base & 0xFFFFFFFFULL));
+        push_be32(la_structs, keel::as<keel::u32>(size >> 32));
+        push_be32(la_structs, keel::as<keel::u32>(size & 0xFFFFFFFFULL));
+    };
+
+    push_be32(la_structs, 1u); push_cstr_padded4(la_structs, "");
+    la_prop_u32(s_ac, 2u); la_prop_u32(s_sc, 2u);
+    la_prop_str(s_compat, "linux,dummy-loongson3");
+
+    push_be32(la_structs, 1u); push_cstr_padded4(la_structs, "ged@100e001c");
+    la_prop_str(s_compat, "syscon");
+    la_prop_reg22(0x100E001CULL, 0x3ULL);
+    push_be32(la_structs, 2u);
+
+    push_be32(la_structs, 1u); push_cstr_padded4(la_structs, "serial@1fe001e0");
+    la_prop_str(s_compat, "ns16550a");
+    la_prop_reg22(0x1FE001E0ULL, 0x100ULL);
+    push_be32(la_structs, 2u);
+
+    push_be32(la_structs, 1u); push_cstr_padded4(la_structs, "platic@10000000");
+    la_prop_str(s_compat, "loongson,pch-pic-1.0");
+    la_prop_reg22(0x10000000ULL, 0x400ULL);
+    push_be32(la_structs, 2u);
+
+    push_be32(la_structs, 1u); push_cstr_padded4(la_structs, "msi@2ff00000");
+    la_prop_str(s_compat, "loongson,pch-msi-1.0");
+    la_prop_reg22(0x2FF00000ULL, 0x8ULL);
+    la_prop_u32(s_msi_base, 0x20u);
+    la_prop_u32(s_msi_num, 0xE0u);
+    push_be32(la_structs, 2u);
+
+    push_be32(la_structs, 1u); push_cstr_padded4(la_structs, "chosen");
+    push_be32(la_structs, 3u); push_be32(la_structs, 32u); push_be32(la_structs, s_rng);
+    for (keel::u32 i = 0u; i < 8u; ++i) push_be32(la_structs, 0x11223344u + i);
+    push_be32(la_structs, 2u);
+
+    push_be32(la_structs, 2u);
+    push_be32(la_structs, 9u);
+
+    keel::Array<keel::u8> la_dtb;
+    const keel::u32 la_off_struct = 40u;
+    const keel::u32 la_off_strings = la_off_struct + keel::as<keel::u32>(la_structs.size());
+    const keel::u32 la_total = la_off_strings + keel::as<keel::u32>(strings.size());
+    push_be32(la_dtb, 0xD00DFEEDu);
+    push_be32(la_dtb, la_total);
+    push_be32(la_dtb, la_off_struct);
+    push_be32(la_dtb, la_off_strings);
+    push_be32(la_dtb, 0u);
+    push_be32(la_dtb, 17u);
+    push_be32(la_dtb, 16u);
+    push_be32(la_dtb, 0u);
+    push_be32(la_dtb, keel::as<keel::u32>(strings.size()));
+    push_be32(la_dtb, keel::as<keel::u32>(la_structs.size()));
+    la_dtb.append(keel::ByteRef(la_structs.data(), la_structs.size()));
+    la_dtb.append(keel::ByteRef(strings.data(), strings.size()));
+
+    const auto la_res = keel::bare::parse_fdt_summary(keel::ByteRef(la_dtb.data(), la_dtb.size()));
+    st.check(la_res.is_ok(), "fdt.la_parse_ok");
+    if (la_res.is_ok()) {
+        const auto& f = la_res.value();
+        st.check(f.ged_poweroff_base == 0x100E001CULL, "fdt.la_ged");
+        st.check(f.ns16550a_base == 0x1FE001E0ULL, "fdt.la_uart");
+        st.check(f.pch_pic_base == 0x10000000ULL, "fdt.la_pch_pic");
+        st.check(f.pch_msi_base == 0x2FF00000ULL && f.pch_msi_base_vec == 0x20u &&
+                     f.pch_msi_num_vecs == 0xE0u, "fdt.la_pch_msi");
+        st.check(f.has_rng_seed && f.rng_seed[0] == 0x11u, "fdt.la_rng_seed");
+    }
+
+    keel::println("[PASS] FDT parser (synthetic DTB + RPi4 multi-bank reg + RISC-V AIA/PLIC + LoongArch64 + bounds/magic validation)");
 }
 
 void test_synthetic_acpi(keel::bare::tests::TestStats& st) {
@@ -513,9 +724,21 @@ keel::Array<keel::u8> build_synthetic_elf64(keel::u16 machine,
 
     // Relocation entries at +0x400 (3 x 24 bytes: RELATIVE, strong ABS64/64, weak GLOB_DAT/JUMP_SLOT)
     const u64 rel_va = data_va + 0x400ULL;
-    const u32 r_rel = (machine == kElfMachineAArch64) ? kRAArch64Relative : kRX86_64Relative;
-    const u32 r_abs = (machine == kElfMachineAArch64) ? kRAArch64Abs64 : kRX86_64_64;
-    const u32 r_slot = (machine == kElfMachineAArch64) ? kRAArch64JumpSlot : kRX86_64GlobDat;
+    const u32 r_rel = (machine == kElfMachineAArch64)
+                          ? kRAArch64Relative
+                          : ((machine == kElfMachineRiscv)
+                                 ? kRRiscvRelative
+                                 : (machine == kElfMachineLoongArch ? kRLarchRelative : kRX86_64Relative));
+    const u32 r_abs = (machine == kElfMachineAArch64)
+                          ? kRAArch64Abs64
+                          : ((machine == kElfMachineRiscv)
+                                 ? kRRiscv64
+                                 : (machine == kElfMachineLoongArch ? kRLarch64 : kRX86_64_64));
+    const u32 r_slot = (machine == kElfMachineAArch64)
+                           ? kRAArch64JumpSlot
+                           : ((machine == kElfMachineRiscv)
+                                  ? kRRiscvJumpSlot
+                                  : (machine == kElfMachineLoongArch ? kRLarchJumpSlot : kRX86_64GlobDat));
     auto write_rela = [&](usize idx, u64 r_off, u32 sym_idx, u32 type, i64 addend) {
         u8* r = img.data() + meta + 0x400u + idx * 24u;
         write_le64_at(r + 0u, r_off);
@@ -583,9 +806,9 @@ void test_m5_host_subsystems(keel::bare::tests::TestStats& st) {
     using namespace keel;
     using namespace keel::bare;
 
-    // 1. ELF64 parser/validator + relocations + export lookup (x86_64 & AArch64).
-    const u16 machines[2] = {kElfMachineX86_64, kElfMachineAArch64};
-    for (usize mi = 0u; mi < 2u; ++mi) {
+    // 1. ELF64 parser/validator + relocations + export lookup (x86_64, AArch64, RISC-V, LoongArch64).
+    const u16 machines[4] = {kElfMachineX86_64, kElfMachineAArch64, kElfMachineRiscv, kElfMachineLoongArch};
+    for (usize mi = 0u; mi < 4u; ++mi) {
         const u16 mach = machines[mi];
         Array<u8> elf = build_synthetic_elf64(mach, false, false, false, mi == 1u);
         auto parsed_r = parse_elf64_image(elf.as_ref(), mach);

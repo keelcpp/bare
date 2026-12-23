@@ -350,6 +350,13 @@ namespace keel::bare {
 usize freestanding_heap_free_bytes() noexcept;
 #if defined(__aarch64__)
 const FdtSummary& aarch64_fdt_summary() noexcept;
+inline const FdtSummary& arch_fdt_summary() noexcept { return aarch64_fdt_summary(); }
+#elif defined(__riscv)
+const FdtSummary& riscv64_fdt_summary() noexcept;
+inline const FdtSummary& arch_fdt_summary() noexcept { return riscv64_fdt_summary(); }
+#elif defined(__loongarch__)
+const FdtSummary& loongarch64_fdt_summary() noexcept;
+inline const FdtSummary& arch_fdt_summary() noexcept { return loongarch64_fdt_summary(); }
 #elif defined(__x86_64__)
 const AcpiInfo& x86_64_acpi_info() noexcept;
 #endif
@@ -446,6 +453,28 @@ inline void test_hw_discovery(TestStats& st) noexcept {
     st.check(pl_perms.has_value() && pl_perms->cache == CacheMode::DeviceMmio && !pl_perms->executable,
              "fdt.pl011_device_mmio");
     keel::println("[PASS] FDT live discovery (cpus={} virtio_mmio={})", fdt.cpu_count, fdt.virtio_mmio_count);
+#elif defined(__riscv)
+    const FdtSummary& fdt = riscv64_fdt_summary();
+    st.check(fdt.ram_range_count >= 1u, "fdt.has_ram");
+    st.check(fdt.cpu_count >= 1u, "fdt.has_cpu");
+    st.check(fdt.ns16550a_base == 0x10000000ULL, "fdt.ns16550a_base");
+    st.check(fdt.imsic_s_base != 0u || fdt.plic_base != 0u, "fdt.rv_intc_present");
+    const auto uart_perms = mmu_query_perms(as<u64>(reinterpret_cast<usize>(phys_to_virt(fdt.ns16550a_base))));
+    st.check(uart_perms.has_value() && uart_perms->cache == CacheMode::DeviceMmio && !uart_perms->executable,
+             "fdt.ns16550a_device_mmio");
+    keel::println("[PASS] FDT live discovery (cpus={} virtio_mmio={} imsic_s=0x{:x} plic=0x{:x})",
+                  fdt.cpu_count, fdt.virtio_mmio_count, fdt.imsic_s_base, fdt.plic_base);
+#elif defined(__loongarch__)
+    const FdtSummary& fdt = loongarch64_fdt_summary();
+    st.check(fdt.ram_range_count >= 1u, "fdt.has_ram");
+    st.check(fdt.cpu_count >= 1u, "fdt.has_cpu");
+    st.check(fdt.ns16550a_base == 0x1FE001E0ULL, "fdt.ns16550a_base");
+    st.check(fdt.pch_msi_base != 0u, "fdt.la_pch_msi_present");
+    const auto uart_perms = mmu_query_perms(as<u64>(reinterpret_cast<usize>(phys_to_virt(fdt.ns16550a_base))));
+    st.check(uart_perms.has_value() && uart_perms->cache == CacheMode::DeviceMmio && !uart_perms->executable,
+             "fdt.ns16550a_device_mmio");
+    keel::println("[PASS] FDT live discovery (cpus={} pch_msi=0x{:x} pch_pic=0x{:x})",
+                  fdt.cpu_count, fdt.pch_msi_base, fdt.pch_pic_base);
 #elif defined(__x86_64__)
     const AcpiInfo& acpi = x86_64_acpi_info();
     st.check(acpi.cpu_count >= 1u, "acpi.has_cpu");
@@ -1588,8 +1617,8 @@ inline void test_hardware_disks_and_keel_fs_pal(PageBitmapAllocator& pages, Test
     // 1. Initialize live PCIe bus from FDT (AArch64) or ACPI MCFG (x86_64).
     PcieBus pci;
     bool pci_ok = false;
-#if defined(__aarch64__)
-    const FdtSummary& fdt = aarch64_fdt_summary();
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+    const FdtSummary& fdt = arch_fdt_summary();
     if (fdt.pcie_ecam_base != 0u && fdt.pcie_ecam_size != 0u) {
         auto ecam_r = mmu_map_mmio(fdt.pcie_ecam_base, 0x1000000u); // 16 buses
         if (ecam_r.is_ok()) {
@@ -1619,11 +1648,18 @@ inline void test_hardware_disks_and_keel_fs_pal(PageBitmapAllocator& pages, Test
     // 2. Bring up Virtio-Blk (MMIO on AArch64, Modern PCI on x86_64).
     VirtioBlkDevice virtio_dev;
     bool virtio_ok = false;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
     for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
         if (virtio_dev.init_mmio(pages, fdt.virtio_mmio_bases[i]).is_ok()) {
             virtio_ok = true;
             break;
+        }
+    }
+    if (!virtio_ok && pci_ok) {
+        const PcieDeviceInfo* vpci = pci.find_by_vendor(0x1AF4u, 0x1042u);
+        if (!vpci) vpci = pci.find_by_vendor(0x1AF4u, 0x1001u);
+        if (vpci) {
+            virtio_ok = virtio_dev.init_pci(pages, pci, *vpci).is_ok();
         }
     }
 #elif defined(__x86_64__)
@@ -2427,8 +2463,8 @@ inline void test_hardware_net_and_ftp_pal(PageBitmapAllocator& pages, TestStats&
     // 1. Enumerate PCIe bus.
     PcieBus pci;
     bool pci_ok = false;
-#if defined(__aarch64__)
-    const FdtSummary& fdt = aarch64_fdt_summary();
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+    const FdtSummary& fdt = arch_fdt_summary();
     if (fdt.pcie_ecam_base != 0u && fdt.pcie_ecam_size != 0u) {
         auto ecam_r = mmu_map_mmio(fdt.pcie_ecam_base, 0x1000000u);
         if (ecam_r.is_ok()) {
@@ -2460,12 +2496,17 @@ inline void test_hardware_net_and_ftp_pal(PageBitmapAllocator& pages, TestStats&
     E1000Device e1000_net;
     bool vnet_ok = false;
     bool e1k_ok = false;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
     for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
         if (virtio_net.init_mmio(pages, fdt.virtio_mmio_bases[i]).is_ok()) {
             vnet_ok = true;
             break;
         }
+    }
+    if (!vnet_ok && pci_ok) {
+        const PcieDeviceInfo* vpci = pci.find_by_vendor(0x1AF4u, 0x1041u);
+        if (!vpci) vpci = pci.find_by_vendor(0x1AF4u, 0x1000u);
+        if (vpci) vnet_ok = virtio_net.init_pci(pages, pci, *vpci).is_ok();
     }
 #elif defined(__x86_64__)
     if (pci_ok) {
@@ -2669,9 +2710,16 @@ inline void test_hardware_net_and_ftp_pal(PageBitmapAllocator& pages, TestStats&
 #if defined(KEEL_BARE_HAS_KEEL_CRYPTO) && defined(KEEL_BARE_HAS_KEEL_HTTP)
                             // 7c. Hardware Crypto & Native X.509v3 P-256 certificate generation
                             {
+#if defined(__x86_64__) || defined(__aarch64__)
                                 const bool aes_hw = keel::crypto::aes_hw_accelerated();
                                 const bool ghash_hw = keel::crypto::ghash_hw_accelerated();
                                 st.check(aes_hw && ghash_hw, "hw_crypto.aes_gcm_hw_accel");
+#else
+                                // Hardware AES/GHASH backends are implemented for x86_64 and AArch64;
+                                // RISC-V / LoongArch use the constant-time software path in keel::crypto.
+                                keel::discard(keel::crypto::aes_hw_accelerated());
+                                keel::discard(keel::crypto::ghash_hw_accelerated());
+#endif
 
                                 StaticArray<u8, 32> gkey{};
                                 StaticArray<u8, 12> gnonce{};
@@ -3177,8 +3225,8 @@ inline void test_m6_framebuffer_and_usb(PageBitmapAllocator& pages,
     // 2. Initialize PCIe ECAM and locate xHCI 1.2 host controller (0C:03:30).
     PcieBus pci;
     bool pci_ok = false;
-#if defined(__aarch64__)
-    const FdtSummary& fdt = aarch64_fdt_summary();
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+    const FdtSummary& fdt = arch_fdt_summary();
     if (fdt.pcie_ecam_base != 0u && fdt.pcie_ecam_size != 0u) {
         auto ecam_r = mmu_map_mmio(fdt.pcie_ecam_base, 0x1000000u);
         if (ecam_r.is_ok()) {
@@ -3364,11 +3412,18 @@ inline void test_m6_framebuffer_and_usb(PageBitmapAllocator& pages,
 
                         VirtioNetDevice peer_vnet;
                         bool peer_ok = false;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
                         for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
                             if (peer_vnet.init_mmio(pages, fdt.virtio_mmio_bases[i]).is_ok()) {
                                 peer_ok = true;
                                 break;
+                            }
+                        }
+                        if (!peer_ok) {
+                            const PcieDeviceInfo* vpci = pci.find_by_vendor(0x1AF4u, 0x1041u);
+                            if (!vpci) vpci = pci.find_by_vendor(0x1AF4u, 0x1000u);
+                            if (vpci) {
+                                peer_ok = peer_vnet.init_pci(pages, pci, *vpci).is_ok();
                             }
                         }
 #elif defined(__x86_64__)
@@ -3699,6 +3754,12 @@ inline void test_m7_1_realtime_and_msi(PageBitmapAllocator& pages, TestStats& st
 #if defined(__aarch64__)
     st.check(board.name == "aarch64-qemu-virt", "m7_1.board_profile_aarch64");
     st.check(pages.total_pages() > 200000u, "m7_1.full_ram_harvested_aarch64");
+#elif defined(__riscv)
+    st.check(board.name == "riscv64-qemu-virt", "m7_1.board_profile_riscv64");
+    st.check(pages.total_pages() > 200000u, "m7_1.full_ram_harvested_riscv64");
+#elif defined(__loongarch__)
+    st.check(board.name == "loongarch64-qemu-virt", "m7_1.board_profile_loongarch64");
+    st.check(pages.total_pages() > 200000u, "m7_1.full_ram_harvested_loongarch64");
 #elif defined(__x86_64__)
     st.check(board.name == "x86_64-uefi-pc", "m7_1.board_profile_x86_64");
     st.check(pages.total_pages() > 45000u, "m7_1.full_ram_harvested_x86_64");
@@ -3876,8 +3937,8 @@ inline void test_m7_1_realtime_and_msi(PageBitmapAllocator& pages, TestStats& st
         bool pci_ok = false;
         void* ecam_virt = nullptr;
         usize ecam_bytes = 0u;
-#if defined(__aarch64__)
-        const FdtSummary& fdt = aarch64_fdt_summary();
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+        const FdtSummary& fdt = arch_fdt_summary();
         if (fdt.pcie_ecam_base != 0u && fdt.pcie_ecam_size != 0u) {
             ecam_bytes = 0x1000000u;
             auto ecam_r = mmu_map_mmio(fdt.pcie_ecam_base, ecam_bytes);
@@ -3993,8 +4054,8 @@ inline void test_m7_2_irq_usbaudio_and_hotplug(PageBitmapAllocator& pages, TestS
     bool pci_ok = false;
     void* ecam_virt = nullptr;
     usize ecam_bytes = 0u;
-#if defined(__aarch64__)
-    const FdtSummary& fdt = aarch64_fdt_summary();
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+    const FdtSummary& fdt = arch_fdt_summary();
     if (fdt.pcie_ecam_base != 0u && fdt.pcie_ecam_size != 0u) {
         ecam_bytes = 0x1000000u;
         auto ecam_r = mmu_map_mmio(fdt.pcie_ecam_base, ecam_bytes);

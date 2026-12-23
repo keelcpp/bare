@@ -59,11 +59,12 @@ void write_row_wc(u8* dst, const u32* src, usize pixel_count) noexcept {
     usize off = 0u;
     if ((reinterpret_cast<usize>(dst) & 7u) == 0u &&
         (reinterpret_cast<usize>(src) & 7u) == 0u) {
-        const auto* src64 = reinterpret_cast<const u64*>(src);
         auto* dst64 = reinterpret_cast<volatile u64*>(dst);
         const usize qwords = total_bytes / 8u;
         for (usize i = 0u; i < qwords; ++i) {
-            dst64[i] = src64[i];
+            u64 word = 0u;
+            mem_copy(&word, src + i * 2u, sizeof(u64));
+            dst64[i] = word;
         }
         off = qwords * 8u;
     }
