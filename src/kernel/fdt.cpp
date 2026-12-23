@@ -70,6 +70,8 @@ struct NodeState {
     u32 addr_cells = 2u;
     u32 size_cells = 1u;
     bool in_cpus_branch = false;
+    bool is_reserved_mem_root = false;
+    bool in_reserved_mem_branch = false;
     bool is_memory = false;
     bool is_cpu = false;
     bool is_pl011 = false;
@@ -77,6 +79,7 @@ struct NodeState {
     bool is_pcie_ecam = false;
     bool is_virtio_mmio = false;
     bool is_gic_v2 = false;
+    bool is_gic_v2m = false;
     bool is_psci = false;
     PsciMethod psci_method = PsciMethod::None;
     CpuEnableMethod cpu_enable_method = CpuEnableMethod::Unknown;
@@ -115,6 +118,7 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
     const usize total_size = as<usize>(read_be32(base + 4u));
     const usize off_struct = as<usize>(read_be32(base + 8u));
     const usize off_strings = as<usize>(read_be32(base + 12u));
+    const usize off_mem_rsvmap = as<usize>(read_be32(base + 16u));
     const u32 version = read_be32(base + 20u);
     const usize size_strings = as<usize>(read_be32(base + 32u));
     const usize size_struct = as<usize>(read_be32(base + 36u));
@@ -136,6 +140,23 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
     bool overflow_depth = false;
 
     FdtSummary out{};
+
+    // Parse header memory reservation block (`off_mem_rsvmap`): pairs of big-endian {u64 addr, u64 size}.
+    if (off_mem_rsvmap >= kFdtHeaderBytes && off_mem_rsvmap < total_size) {
+        usize rsv_off = off_mem_rsvmap;
+        while (rsv_off + 16u <= total_size) {
+            const u64 rsv_addr = read_be_cells(base + rsv_off, 2u);
+            const u64 rsv_size = read_be_cells(base + rsv_off + 8u, 2u);
+            if (rsv_addr == 0u && rsv_size == 0u) {
+                break;
+            }
+            if (rsv_size > 0u && out.reserved_range_count < FdtSummary::kMaxReservedRanges) {
+                out.reserved_ranges[out.reserved_range_count++] = MemRange{rsv_addr, rsv_size};
+            }
+            rsv_off += 16u;
+        }
+    }
+
     usize pos = 0u;
     bool saw_end = false;
 
@@ -173,9 +194,13 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
             if (depth > 0u) {
                 // Inherit parent address/size cells as default only when querying reg below.
                 st.in_cpus_branch = stack[depth - 1u].in_cpus_branch;
+                st.in_reserved_mem_branch = stack[depth - 1u].is_reserved_mem_root;
             }
             if (name == "cpus") {
                 st.in_cpus_branch = true;
+            }
+            if (depth == 1u && name == "reserved-memory") {
+                st.is_reserved_mem_root = true;
             }
             if (name.starts_with("memory@") || name == "memory") {
                 st.is_memory = true;
@@ -265,6 +290,23 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
                 out.virtio_mmio_count < FdtSummary::kMaxVirtioMmio) {
                 out.virtio_mmio_bases[out.virtio_mmio_count++] = node.reg_base;
             }
+            if (node.in_reserved_mem_branch && !node.raw_reg.empty()) {
+                const u32 p_addr_cells = (depth >= 1u) ? stack[depth - 1u].addr_cells : 2u;
+                const u32 p_size_cells = (depth >= 1u) ? stack[depth - 1u].size_cells : 1u;
+                const usize entry_bytes = as<usize>(p_addr_cells + p_size_cells) * 4u;
+                if (entry_bytes > 0u) {
+                    for (usize off = 0u; off + entry_bytes <= node.raw_reg.size(); off += entry_bytes) {
+                        const u64 base_addr = read_be_cells(node.raw_reg.data() + off, p_addr_cells);
+                        const u64 region_size =
+                            (p_size_cells > 0u)
+                                ? read_be_cells(node.raw_reg.data() + off + as<usize>(p_addr_cells) * 4u, p_size_cells)
+                                : 0u;
+                        if (region_size > 0u && out.reserved_range_count < FdtSummary::kMaxReservedRanges) {
+                            out.reserved_ranges[out.reserved_range_count++] = MemRange{base_addr, region_size};
+                        }
+                    }
+                }
+            }
             if (node.is_gic_v2 && out.gicd_base == 0u) {
                 const u32 p_addr_cells = (depth >= 1u) ? stack[depth - 1u].addr_cells : 2u;
                 const u32 p_size_cells = (depth >= 1u) ? stack[depth - 1u].size_cells : 1u;
@@ -273,6 +315,10 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
                     out.gicd_base = read_be_cells(node.raw_reg.data(), p_addr_cells);
                     out.gicc_base = read_be_cells(node.raw_reg.data() + entry_bytes, p_addr_cells);
                 }
+            }
+            if (node.is_gic_v2m && node.has_reg && out.gicv2m_base == 0u) {
+                out.gicv2m_base = node.reg_base;
+                out.gicv2m_size = node.reg_size;
             }
             continue;
         }
@@ -306,6 +352,17 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
                 if (prop_string_eq(prop_val, "memory")) cur.is_memory = true;
                 if (prop_string_eq(prop_val, "cpu")) cur.is_cpu = true;
             } else if (prop_name == "compatible") {
+                if (depth == 1u && out.root_compatible.empty() && prop_len > 0u) {
+                    usize first_len = 0u;
+                    while (first_len < prop_len && prop_val[first_len] != 0u) {
+                        ++first_len;
+                    }
+                    if (first_len > 0u) {
+                        out.root_compatible.assign(
+                            StringRef(reinterpret_cast<const char*>(prop_val.data()), first_len)
+                        );
+                    }
+                }
                 if (compat_list_contains(prop_val, "arm,pl011")) cur.is_pl011 = true;
                 if (compat_list_contains(prop_val, "qemu,fw-cfg-mmio")) cur.is_fw_cfg = true;
                 if (compat_list_contains(prop_val, "pci-host-ecam-generic")) cur.is_pcie_ecam = true;
@@ -314,6 +371,9 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
                     compat_list_contains(prop_val, "arm,gic-400") ||
                     compat_list_contains(prop_val, "arm,gic-v2")) {
                     cur.is_gic_v2 = true;
+                }
+                if (compat_list_contains(prop_val, "arm,gic-v2m-frame")) {
+                    cur.is_gic_v2m = true;
                 }
                 if (compat_list_contains(prop_val, "arm,psci-1.0") ||
                     compat_list_contains(prop_val, "arm,psci-0.2") ||

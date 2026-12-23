@@ -71,6 +71,7 @@ struct alignas(64) KThread {
     u64 tid = 0u;
     FixedString<32> name{};
     ThreadState state = ThreadState::Ready;
+    SchedPriority priority = SchedPriority::Normal;
     bool is_idle = false;
     bool owns_guarded_stack = false;
     bool detached = false;
@@ -78,6 +79,7 @@ struct alignas(64) KThread {
     bool on_wait_queue = false;
     bool on_sleep_queue = false;
     u32 quantum_ticks_left = kDefaultQuantumTicks;
+    u64 affinity_mask = Limits<u64>::kMax;
     u64 stack_top = 0u;
     GuardedAllocation stack{};
     TlsBlock tls{};
@@ -121,8 +123,11 @@ constinit Atomic<u64> g_context_switches{0u};
 constinit Atomic<u32> g_active_threads{0u};
 constinit Atomic<u32> g_ready_count{0u};
 
-constinit KThread* g_ready_head = nullptr;
-constinit KThread* g_ready_tail = nullptr;
+struct ReadyQueue {
+    KThread* head = nullptr;
+    KThread* tail = nullptr;
+};
+constinit ReadyQueue g_ready_queues[3]{}; // [0]=Idle, [1]=Normal, [2]=RealTime
 
 constinit KThread* g_sleep_head = nullptr;
 constinit Atomic<bool> g_has_sleepers{false};
@@ -187,28 +192,53 @@ void arch_init_thread_context(KThread* t, u64 stack_top) noexcept {
 #endif
 }
 
+[[nodiscard]] usize prio_index(SchedPriority p) noexcept {
+    const usize v = as<usize>(to_underlying(p));
+    return (v <= 2u) ? v : 1u;
+}
+
+[[nodiscard]] u64 normalize_affinity(u64 mask) noexcept {
+    return (mask == 0u) ? Limits<u64>::kMax : mask;
+}
+
 void enqueue_ready_locked(KThread* t) noexcept {
     t->state = ThreadState::Ready;
     t->rq_next = nullptr;
-    if (g_ready_tail) {
-        g_ready_tail->rq_next = t;
+    ReadyQueue& q = g_ready_queues[prio_index(t->priority)];
+    if (q.tail) {
+        q.tail->rq_next = t;
     } else {
-        g_ready_head = t;
+        q.head = t;
     }
-    g_ready_tail = t;
+    q.tail = t;
     g_ready_count.fetch_add(1u, MemoryOrder::Release);
 }
 
-[[nodiscard]] KThread* dequeue_ready_locked() noexcept {
-    KThread* t = g_ready_head;
-    if (!t) return nullptr;
-    g_ready_head = t->rq_next;
-    if (!g_ready_head) {
-        g_ready_tail = nullptr;
+[[nodiscard]] KThread* dequeue_ready_for_cpu_locked(u32 cpu_id) noexcept {
+    const u64 cpu_bit = (cpu_id < 64u) ? (u64{1} << cpu_id) : 0u;
+    for (i32 p = 2; p >= 0; --p) {
+        ReadyQueue& q = g_ready_queues[as<usize>(p)];
+        KThread* prev = nullptr;
+        KThread* cur = q.head;
+        while (cur) {
+            if ((cur->affinity_mask & cpu_bit) != 0u) {
+                if (prev) {
+                    prev->rq_next = cur->rq_next;
+                } else {
+                    q.head = cur->rq_next;
+                }
+                if (q.tail == cur) {
+                    q.tail = prev;
+                }
+                cur->rq_next = nullptr;
+                g_ready_count.fetch_sub(1u, MemoryOrder::Release);
+                return cur;
+            }
+            prev = cur;
+            cur = cur->rq_next;
+        }
     }
-    t->rq_next = nullptr;
-    g_ready_count.fetch_sub(1u, MemoryOrder::Release);
-    return t;
+    return nullptr;
 }
 
 void remove_from_wq_locked(KThread* t) noexcept {
@@ -304,6 +334,53 @@ void insert_sleep_locked(KThread* t, u64 deadline_ns) noexcept {
     g_has_sleepers.store(true, MemoryOrder::Release);
 }
 
+[[nodiscard]] u64 pick_cpu_for_thread_locked(const KThread* t) noexcept {
+    const u32 self_id = current_cpu_id();
+    const u32 n = online_cpu_count();
+    const u64 aff = normalize_affinity(t ? t->affinity_mask : Limits<u64>::kMax);
+    const SchedPriority t_prio = t ? t->priority : SchedPriority::Normal;
+
+    // 1. Prefer an idle online CPU matching affinity (local first for lowest latency).
+    if (self_id < kMaxCpus && (aff & (u64{1} << self_id)) != 0u) {
+        CpuLocal& self_c = cpu_by_id(self_id);
+        if (self_c.online.load(MemoryOrder::Acquire) && self_c.current_thread == self_c.idle_thread) {
+            self_c.resched_pending = true;
+            return 0u;
+        }
+    }
+    for (u32 i = 0u; i < n && i < kMaxCpus; ++i) {
+        if (i == self_id || (aff & (u64{1} << i)) == 0u) continue;
+        CpuLocal& c = cpu_by_id(i);
+        if (c.online.load(MemoryOrder::Acquire) && c.current_thread == c.idle_thread && !c.resched_pending) {
+            c.resched_pending = true;
+            return u64{1} << i;
+        }
+    }
+
+    // 2. If waking/spawning a RealTime thread, preempt a lower-priority CPU matching affinity immediately.
+    if (t_prio == SchedPriority::RealTime) {
+        if (self_id < kMaxCpus && (aff & (u64{1} << self_id)) != 0u) {
+            CpuLocal& self_c = cpu_by_id(self_id);
+            auto* cur = static_cast<KThread*>(self_c.current_thread);
+            if (cur && cur->priority < SchedPriority::RealTime) {
+                self_c.resched_pending = true;
+                return 0u;
+            }
+        }
+        for (u32 i = 0u; i < n && i < kMaxCpus; ++i) {
+            if (i == self_id || (aff & (u64{1} << i)) == 0u) continue;
+            CpuLocal& c = cpu_by_id(i);
+            if (!c.online.load(MemoryOrder::Acquire) || c.resched_pending) continue;
+            auto* cur = static_cast<KThread*>(c.current_thread);
+            if (cur && cur->priority < SchedPriority::RealTime) {
+                c.resched_pending = true;
+                return u64{1} << i;
+            }
+        }
+    }
+    return 0u;
+}
+
 [[nodiscard]] u64 pick_idle_cpu_mask_locked(u32 max_wake) noexcept {
     if (max_wake == 0u) return 0u;
     const u32 self_id = current_cpu_id();
@@ -337,7 +414,7 @@ void nudge_cpus(u64 cpu_mask) noexcept {
     t->wake_timed_out = timed_out;
     if (t->state == ThreadState::Blocked) {
         enqueue_ready_locked(t);
-        return pick_idle_cpu_mask_locked(1u);
+        return pick_cpu_for_thread_locked(t);
     }
     return 0u;
 }
@@ -350,13 +427,14 @@ void nudge_cpus(u64 cpu_mask) noexcept {
     t->wake_timed_out = false;
     if (t->state == ThreadState::Blocked) {
         enqueue_ready_locked(t);
-        return pick_idle_cpu_mask_locked(1u);
+        return pick_cpu_for_thread_locked(t);
     }
     keel::unused(tail);
     return 0u;
 }
 
 [[nodiscard]] u64 wake_all_wq_locked(KThread*& head) noexcept {
+    u64 mask = 0u;
     u32 woke = 0u;
     while (head) {
         KThread* t = head;
@@ -365,10 +443,14 @@ void nudge_cpus(u64 cpu_mask) noexcept {
         t->wake_timed_out = false;
         if (t->state == ThreadState::Blocked) {
             enqueue_ready_locked(t);
+            mask |= pick_cpu_for_thread_locked(t);
             ++woke;
         }
     }
-    return pick_idle_cpu_mask_locked(woke);
+    if (woke > 0u && mask == 0u) {
+        mask |= pick_idle_cpu_mask_locked(woke);
+    }
+    return mask;
 }
 
 [[nodiscard]] u64 finish_switch_in_locked() noexcept {
@@ -396,13 +478,19 @@ void nudge_cpus(u64 cpu_mask) noexcept {
 
 [[nodiscard]] u64 schedule_switch_locked(KThread* prev) noexcept {
     CpuLocal& cpu = current_cpu();
+    const u64 self_bit = (cpu.cpu_id < 64u) ? (u64{1} << cpu.cpu_id) : 0u;
+    bool prev_migrating = false;
     if (prev->state == ThreadState::Running && !prev->is_idle) {
+        prev_migrating = ((prev->affinity_mask & self_bit) == 0u);
         enqueue_ready_locked(prev);
     }
 
-    KThread* next = dequeue_ready_locked();
+    KThread* next = dequeue_ready_for_cpu_locked(cpu.cpu_id);
     if (!next) {
         next = static_cast<KThread*>(cpu.idle_thread);
+    }
+    if (prev_migrating && prev != next) {
+        cpu.pending_nudge_mask |= pick_cpu_for_thread_locked(prev);
     }
     if (!next || next == prev) {
         prev->state = ThreadState::Running;
@@ -592,6 +680,8 @@ Error sched_init(PageBitmapAllocator& pages) noexcept {
     }
     KThread* bsp_idle = bsp_idle_res.value();
     bsp_idle->state = ThreadState::Running;
+    bsp_idle->priority = SchedPriority::Idle;
+    bsp_idle->affinity_mask = u64{1} << 0u;
     cpu_by_id(0u).idle_thread = bsp_idle;
     cpu_by_id(0u).current_thread = main_t;
 
@@ -607,6 +697,8 @@ Error sched_init(PageBitmapAllocator& pages) noexcept {
         }
         KThread* ap_idle = ap_idle_res.value();
         ap_idle->state = ThreadState::Running;
+        ap_idle->priority = SchedPriority::Idle;
+        ap_idle->affinity_mask = u64{1} << i;
         cpu_by_id(i).idle_thread = ap_idle;
     }
 
@@ -818,19 +910,21 @@ StringRef current_thread_name() noexcept {
     return cur ? cur->name.as_ref() : StringRef("boot");
 }
 
-Result<u64> sched_spawn_thread(ThreadStartFn fn, void* arg, StringRef name, usize stack_pages) noexcept {
+Result<u64> sched_spawn_thread_ex(ThreadStartFn fn, void* arg, const SchedThreadOptions& opts) noexcept {
     if (!fn || !g_sched_active.load(MemoryOrder::Acquire)) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
     sched_reap_detached();
 
-    auto t_res = alloc_kthread(name, false, true, stack_pages, true);
+    auto t_res = alloc_kthread(opts.name, false, true, opts.stack_pages, true);
     if (t_res.is_err()) {
         return t_res.error();
     }
     KThread* t = t_res.value();
     t->entry_fn = fn;
     t->entry_arg = arg;
+    t->priority = opts.priority;
+    t->affinity_mask = normalize_affinity(opts.cpu_affinity_mask);
 
     u64 nudge = 0u;
     {
@@ -838,12 +932,84 @@ Result<u64> sched_spawn_thread(ThreadStartFn fn, void* arg, StringRef name, usiz
         g_sched_lock.lock();
         g_active_threads.fetch_add(1u, MemoryOrder::Release);
         enqueue_ready_locked(t);
-        nudge = pick_idle_cpu_mask_locked(1u);
+        nudge = pick_cpu_for_thread_locked(t);
         g_sched_lock.unlock();
         local_irq_restore(saved);
     }
     nudge_cpus(nudge);
     return reinterpret_cast<u64>(t);
+}
+
+Result<u64> sched_spawn_thread(ThreadStartFn fn, void* arg, StringRef name, usize stack_pages) noexcept {
+    SchedThreadOptions opts{};
+    opts.name = name;
+    opts.stack_pages = stack_pages;
+    return sched_spawn_thread_ex(fn, arg, opts);
+}
+
+void sched_set_current_priority(SchedPriority prio) noexcept {
+    bool need_yield = false;
+    {
+        const IrqState saved = local_irq_save();
+        g_sched_lock.lock();
+        KThread* cur = current_kthread();
+        if (cur && !cur->is_idle) {
+            const usize old_p = prio_index(cur->priority);
+            const usize new_p = prio_index(prio);
+            cur->priority = prio;
+            if (new_p < old_p) {
+                const u32 cid = current_cpu_id();
+                const u64 self_bit = (cid < 64u) ? (u64{1} << cid) : 0u;
+                for (usize p = 2u; p > new_p; --p) {
+                    const KThread* qcur = g_ready_queues[p].head;
+                    while (qcur) {
+                        if ((qcur->affinity_mask & self_bit) != 0u) {
+                            current_cpu().resched_pending = true;
+                            need_yield = true;
+                            break;
+                        }
+                        qcur = qcur->rq_next;
+                    }
+                    if (need_yield) break;
+                }
+            }
+        }
+        g_sched_lock.unlock();
+        local_irq_restore(saved);
+    }
+    if (need_yield && !in_irq_context()) {
+        sched_yield();
+    }
+}
+
+SchedPriority sched_current_priority() noexcept {
+    KThread* cur = current_kthread();
+    return cur ? cur->priority : SchedPriority::Normal;
+}
+
+void sched_set_current_affinity(u64 cpu_affinity_mask) noexcept {
+    const u64 norm = normalize_affinity(cpu_affinity_mask);
+    bool need_migrate = false;
+    {
+        const IrqState saved = local_irq_save();
+        g_sched_lock.lock();
+        KThread* cur = current_kthread();
+        if (cur && !cur->is_idle) {
+            cur->affinity_mask = norm;
+            const u64 self_bit = (current_cpu_id() < 64u) ? (u64{1} << current_cpu_id()) : 0u;
+            need_migrate = ((norm & self_bit) == 0u);
+        }
+        g_sched_lock.unlock();
+        local_irq_restore(saved);
+    }
+    if (need_migrate && !in_irq_context()) {
+        sched_yield();
+    }
+}
+
+u64 sched_current_affinity() noexcept {
+    KThread* cur = current_kthread();
+    return cur ? cur->affinity_mask : Limits<u64>::kMax;
 }
 
 Error sched_join_thread(u64 handle) noexcept {
@@ -1048,7 +1214,7 @@ namespace {
         head->wake_timed_out = false;
         if (head->state == ThreadState::Blocked) {
             enqueue_ready_locked(head);
-            return pick_idle_cpu_mask_locked(1u);
+            return pick_cpu_for_thread_locked(head);
         }
         return 0u;
     }
@@ -1371,6 +1537,13 @@ StringRef current_thread_name() noexcept { return "host"; }
 Result<u64> sched_spawn_thread(ThreadStartFn, void*, StringRef, usize) noexcept {
     return Error{ErrorCode::NotSupported, 0};
 }
+Result<u64> sched_spawn_thread_ex(ThreadStartFn, void*, const SchedThreadOptions&) noexcept {
+    return Error{ErrorCode::NotSupported, 0};
+}
+void sched_set_current_priority(SchedPriority) noexcept {}
+SchedPriority sched_current_priority() noexcept { return SchedPriority::Normal; }
+void sched_set_current_affinity(u64) noexcept {}
+u64 sched_current_affinity() noexcept { return Limits<u64>::kMax; }
 Error sched_join_thread(u64) noexcept { return Error{ErrorCode::NotSupported, 0}; }
 Error sched_detach_thread(u64) noexcept { return Error{ErrorCode::NotSupported, 0}; }
 void WaitQueue::wait() noexcept {}

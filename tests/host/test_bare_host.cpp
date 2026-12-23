@@ -1,5 +1,6 @@
 #include "keel/memory_diag.h"
 #include "keel/bare/acpi.h"
+#include "keel/bare/board.h"
 #include "keel/bare/elf.h"
 #include "keel/bare/fb_console.h"
 #include "keel/bare/fb_console_font.h"
@@ -1374,6 +1375,284 @@ void test_m6_2_usb_audio_host(keel::bare::tests::TestStats& st) {
     keel::println("[PASS] M6.2 Host subsystems (xHCI TBC/TLBPC, MOTU M4 card profile, generic UAC1/UAC2, packetizer, S24In32Le PCM)");
 }
 
+struct SyntheticPciSpace {
+    keel::u8 cfg[256]{};
+};
+
+keel::u32 synth_pci_read32(void* ctx, keel::bare::PcieBdf bdf, keel::u16 reg) noexcept {
+    auto* sp = static_cast<const SyntheticPciSpace*>(ctx);
+    if (!sp || bdf.bus != 0u || bdf.device != 1u || bdf.function != 0u || reg + 4u > 256u) {
+        return 0xFFFFFFFFu;
+    }
+    return keel::as<keel::u32>(sp->cfg[reg]) |
+           (keel::as<keel::u32>(sp->cfg[reg + 1u]) << 8) |
+           (keel::as<keel::u32>(sp->cfg[reg + 2u]) << 16) |
+           (keel::as<keel::u32>(sp->cfg[reg + 3u]) << 24);
+}
+
+void synth_pci_write32(void* ctx, keel::bare::PcieBdf bdf, keel::u16 reg, keel::u32 val) noexcept {
+    auto* sp = static_cast<SyntheticPciSpace*>(ctx);
+    if (!sp || bdf.bus != 0u || bdf.device != 1u || bdf.function != 0u || reg + 4u > 256u) {
+        return;
+    }
+    sp->cfg[reg] = keel::as<keel::u8>(val & 0xFFu);
+    sp->cfg[reg + 1u] = keel::as<keel::u8>((val >> 8) & 0xFFu);
+    sp->cfg[reg + 2u] = keel::as<keel::u8>((val >> 16) & 0xFFu);
+    sp->cfg[reg + 3u] = keel::as<keel::u8>((val >> 24) & 0xFFu);
+}
+
+void dummy_msi_isr(keel::u32 /*irq_num*/, void* /*ctx*/) noexcept {}
+
+void test_m7_1_host_subsystems(keel::bare::tests::TestStats& st) {
+    using namespace keel;
+    using namespace keel::bare;
+
+    // 1. Multi-span PageBitmapAllocator + gap isolation + max_phys_addr DMA32 ceiling.
+    {
+        const PhysRange spans[3] = {
+            PhysRange{0x10000000ULL, 8ULL * 4096ULL},    // 8 pages < 4 GiB
+            PhysRange{0x80000000ULL, 4ULL * 4096ULL},    // 4 pages < 4 GiB (after hole)
+            PhysRange{0x100000000ULL, 16ULL * 4096ULL},  // 16 pages >= 4 GiB
+        };
+        StaticArray<u64, 4> bm{};
+        PageBitmapAllocator pa;
+        st.check(pa.init_spans(ArrayRef<PhysRange>(spans, 3u), bm.as_mut_ref()).is_ok(),
+                 "m7_1.multispan_init");
+        st.check(pa.span_count() == 3u && pa.total_pages() == 28u && pa.free_pages() == 28u,
+                 "m7_1.multispan_totals");
+
+        // Contiguous 10-page allocation MUST skip the 8-page and 4-page spans (never crossing a hole)
+        // and land in the 16-page span at >= 4 GiB.
+        const u64 big_hi = pa.alloc_pages(10u, 1u);
+        st.check(big_hi == 0x100000000ULL, "m7_1.multispan_no_hole_cross");
+        st.check(pa.free_pages(big_hi, 10u).is_ok(), "m7_1.multispan_free_big");
+
+        // DMA32 ceiling (< 4 GiB): allocate all 12 low pages; 13th MUST fail even with 16 high pages free.
+        u64 low_addrs[12]{};
+        bool all_low_ok = true;
+        for (usize i = 0u; i < 12u; ++i) {
+            low_addrs[i] = pa.alloc_page(0xFFFFFFFFULL);
+            if (low_addrs[i] == 0u || (low_addrs[i] + 4095ULL) > 0xFFFFFFFFULL) {
+                all_low_ok = false;
+            }
+        }
+        st.check(all_low_ok, "m7_1.dma32_alloc_below_4g");
+        st.check(pa.alloc_page(0xFFFFFFFFULL) == 0u, "m7_1.dma32_ceiling_enforced");
+
+        // High 64-bit allocation must still succeed while DMA32 spans are exhausted.
+        const u64 hi_page = pa.alloc_page();
+        st.check(hi_page >= 0x100000000ULL, "m7_1.high64_alloc_after_dma32_full");
+        st.check(pa.free_pages(hi_page, 1u).is_ok(), "m7_1.high64_free");
+        for (usize i = 0u; i < 12u; ++i) {
+            st.check(pa.free_pages(low_addrs[i], 1u).is_ok(), "m7_1.dma32_free");
+        }
+        st.check(pa.free_pages() == pa.total_pages(), "m7_1.multispan_full_reclaim");
+    }
+
+    // 2. FDT header memreserve, /reserved-memory child node, root compatible, and arm,gic-v2m-frame.
+    {
+        Array<u8> strings;
+        auto add_str = [&](StringRef s) -> u32 {
+            const u32 off = as<u32>(strings.size());
+            for (usize i = 0u; i < s.size(); ++i) strings.push_back(as<u8>(s[i]));
+            strings.push_back(u8{0});
+            return off;
+        };
+        const u32 s_ac = add_str("#address-cells");
+        const u32 s_sc = add_str("#size-cells");
+        const u32 s_compat = add_str("compatible");
+        const u32 s_reg = add_str("reg");
+
+        Array<u8> structs;
+        auto prop_u32 = [&](u32 name_off, u32 val) {
+            push_be32(structs, 3u);
+            push_be32(structs, 4u);
+            push_be32(structs, name_off);
+            push_be32(structs, val);
+        };
+        auto prop_str = [&](u32 name_off, StringRef val) {
+            push_be32(structs, 3u);
+            push_be32(structs, as<u32>(val.size() + 1u));
+            push_be32(structs, name_off);
+            push_cstr_padded4(structs, val);
+        };
+        auto prop_reg2_1 = [&](u64 base, u64 size) {
+            push_be32(structs, 3u);
+            push_be32(structs, 16u);
+            push_be32(structs, s_reg);
+            push_be32(structs, as<u32>(base >> 32));
+            push_be32(structs, as<u32>(base & 0xFFFFFFFFULL));
+            push_be32(structs, as<u32>(size >> 32));
+            push_be32(structs, as<u32>(size & 0xFFFFFFFFULL));
+        };
+
+        push_be32(structs, 1u);
+        push_cstr_padded4(structs, "");
+        prop_u32(s_ac, 2u);
+        prop_u32(s_sc, 2u);
+        prop_str(s_compat, "linux,dummy-virt");
+
+        push_be32(structs, 1u);
+        push_cstr_padded4(structs, "reserved-memory");
+        prop_u32(s_ac, 2u);
+        prop_u32(s_sc, 2u);
+        push_be32(structs, 1u);
+        push_cstr_padded4(structs, "fw-region@41000000");
+        prop_reg2_1(0x41000000ULL, 0x00200000ULL);
+        push_be32(structs, 2u);
+        push_be32(structs, 2u);
+
+        push_be32(structs, 1u);
+        push_cstr_padded4(structs, "intc@8000000");
+        prop_u32(s_ac, 2u);
+        prop_u32(s_sc, 2u);
+        push_be32(structs, 1u);
+        push_cstr_padded4(structs, "v2m@8020000");
+        prop_str(s_compat, "arm,gic-v2m-frame");
+        prop_reg2_1(0x08020000ULL, 0x1000ULL);
+        push_be32(structs, 2u);
+        push_be32(structs, 2u);
+
+        push_be32(structs, 2u);
+        push_be32(structs, 9u);
+
+        // Header (40B) + 8B pad + mem_rsvmap (2 entries * 16B = 32B) + struct + strings.
+        const u32 off_rsv = 48u;
+        const u32 rsv_bytes = 32u;
+        const u32 off_struct = off_rsv + rsv_bytes;
+        const u32 off_strings = off_struct + as<u32>(structs.size());
+        const u32 total = off_strings + as<u32>(strings.size());
+
+        Array<u8> blob;
+        push_be32(blob, 0xD00DFEEDu);
+        push_be32(blob, total);
+        push_be32(blob, off_struct);
+        push_be32(blob, off_strings);
+        push_be32(blob, off_rsv);
+        push_be32(blob, 17u);
+        push_be32(blob, 16u);
+        push_be32(blob, 0u);
+        push_be32(blob, as<u32>(strings.size()));
+        push_be32(blob, as<u32>(structs.size()));
+        push_be32(blob, 0u); // align pad to 48
+        push_be32(blob, 0u);
+        // mem_rsvmap entry 0: 0x40000000, size 0x10000
+        push_be32(blob, 0u);
+        push_be32(blob, 0x40000000u);
+        push_be32(blob, 0u);
+        push_be32(blob, 0x00010000u);
+        // terminator entry
+        push_be32(blob, 0u);
+        push_be32(blob, 0u);
+        push_be32(blob, 0u);
+        push_be32(blob, 0u);
+        for (usize i = 0u; i < structs.size(); ++i) blob.push_back(structs[i]);
+        for (usize i = 0u; i < strings.size(); ++i) blob.push_back(strings[i]);
+
+        auto res = parse_fdt_summary(blob.as_ref());
+        st.check(res.is_ok(), "m7_1.fdt_parse_ok");
+        if (res.is_ok()) {
+            const FdtSummary& f = res.value();
+            st.check(f.root_compatible.as_ref() == "linux,dummy-virt", "m7_1.fdt_root_compat");
+            st.check(f.reserved_range_count == 2u, "m7_1.fdt_rsv_count");
+            st.check(f.reserved_ranges[0].base == 0x40000000ULL &&
+                         f.reserved_ranges[0].size == 0x10000ULL,
+                     "m7_1.fdt_memreserve_entry");
+            st.check(f.reserved_ranges[1].base == 0x41000000ULL &&
+                         f.reserved_ranges[1].size == 0x00200000ULL,
+                     "m7_1.fdt_reserved_memory_node");
+            st.check(f.gicv2m_base == 0x08020000ULL && f.gicv2m_size == 0x1000ULL,
+                     "m7_1.fdt_gicv2m_frame");
+            st.check(select_board_for_fdt(f).name == "aarch64-qemu-virt",
+                     "m7_1.board_match_fdt_virt");
+        }
+    }
+
+    // 3. BoardProfile ACPI match + synthetic PCIe 64-bit MSI (0x05) capability programming.
+    {
+        AcpiInfo acpi{};
+        acpi.lapic_phys = 0xFEE00000ULL;
+        acpi.cpu_count = 4u;
+        const BoardProfile& bp = select_board_for_acpi(acpi);
+        st.check(bp.name == "x86_64-uefi-pc", "m7_1.board_match_acpi_x86");
+
+        SyntheticPciSpace sp{};
+        sp.cfg[0x00] = 0x86u; sp.cfg[0x01] = 0x80u;
+        sp.cfg[0x06] = 0x10u; // Status: Capabilities List bit 4
+        sp.cfg[0x34] = 0x50u; // Cap pointer -> MSI at 0x50
+        // MSI Cap at 0x50: ID=0x05, Next=0x00, MsgCtrl = 64-bit (bit 7) | PVM (bit 8) = 0x0180
+        sp.cfg[0x50] = kPciCapIdMsi;
+        sp.cfg[0x51] = 0x00u;
+        sp.cfg[0x52] = 0x80u;
+        sp.cfg[0x53] = 0x01u;
+        // Pre-set mask bit 0 to verify driver clears it.
+        sp.cfg[0x60] = 0x01u;
+
+        PcieBus pci;
+        st.check(pci.init(PcieConfigOps{&sp, &synth_pci_read32, &synth_pci_write32}, 0u, 0u).is_ok(),
+                 "m7_1.synth_pci_init");
+        PcieDeviceInfo dev{};
+        dev.bdf = PcieBdf{0u, 1u, 0u};
+        st.check(pci.find_capability(dev.bdf, kPciCapIdMsi) == 0x50u, "m7_1.pci_find_msi_cap");
+
+        PcieMsiHandle handle{};
+        st.check(pci.enable_msi_or_msix(dev, &dummy_msi_isr, nullptr, 2u, handle).is_ok(),
+                 "m7_1.pci_enable_msi_64");
+        st.check(handle.active && handle.cap_id == kPciCapIdMsi && handle.irq_num >= 48u && handle.irq_num <= 223u,
+                 "m7_1.pci_msi_handle_valid");
+        st.check(pci.read_cfg32(dev.bdf, 0x54u) == (0xFEE00000u | (2u << 12)), "m7_1.pci_msi_addr_lo");
+        st.check(pci.read_cfg32(dev.bdf, 0x58u) == 0u, "m7_1.pci_msi_addr_hi");
+        st.check(pci.read_cfg16(dev.bdf, 0x5Cu) == as<u16>(handle.irq_num), "m7_1.pci_msi_data");
+        st.check((pci.read_cfg32(dev.bdf, 0x60u) & 1u) == 0u, "m7_1.pci_msi_unmasked");
+        st.check((pci.read_cfg16(dev.bdf, 0x52u) & 1u) == 1u, "m7_1.pci_msi_enabled_bit");
+        st.check((pci.read_cfg16(dev.bdf, 0x04u) & 0x0400u) != 0u, "m7_1.pci_intx_disabled");
+
+        pci.disable_msi_or_msix(handle);
+        st.check(!handle.active && (pci.read_cfg16(dev.bdf, 0x52u) & 1u) == 0u, "m7_1.pci_msi_disabled");
+    }
+
+    // 4. Pre-merge coalescing of 64 fragmented adjacent 1-page spans + DMA32 preservation.
+    {
+        StaticArray<PhysRange, 65> frags{};
+        for (usize i = 0u; i < 64u; ++i) {
+            frags[i] = PhysRange{0x20000000ULL + as<u64>(i) * 4096ULL, 4096ULL};
+        }
+        frags[64] = PhysRange{0x120000000ULL, 4ULL * 4096ULL};
+        StaticArray<u64, 4> bm{};
+        PageBitmapAllocator pa;
+        st.check(pa.init_spans(ArrayRef<PhysRange>(frags.data(), 65u), bm.as_mut_ref()).is_ok(),
+                 "m7_1.premerge_init");
+        st.check(pa.span_count() == 2u && pa.total_pages() == 68u,
+                 "m7_1.premerge_coalesced_zero_loss");
+    }
+
+    // 5. BoardProfile::match_priority selects specific board (100) over generic arch fallback (10).
+    {
+        static auto match_rpi5 = [](const FdtSummary& fdt) noexcept -> bool {
+            return fdt.root_compatible.as_ref().find("raspberrypi,5") != kInvalidIndex;
+        };
+        static const BoardProfile kFakeRpi5{
+            StringRef("test-rpi5-specific"),
+            Limits<u64>::kMax,
+            100u,
+            match_rpi5,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+        };
+        st.check(register_board_profile(kFakeRpi5).is_ok(), "m7_1.board_register_specific");
+        FdtSummary fdt{};
+        fdt.root_compatible.assign("raspberrypi,5-model-b");
+        fdt.gicd_base = 0x107FFF9000ULL;
+        fdt.pcie_ecam_base = 0x1F00000000ULL;
+        st.check(select_board_for_fdt(fdt).name == "test-rpi5-specific",
+                 "m7_1.board_match_priority_wins");
+    }
+
+    keel::println("[PASS] M7.1 Host subsystems (multi-span PageBitmapAllocator, pre-merge, DMA32 ceiling, FDT memreserve/gicv2m, BoardProfile prio, PCIe MSI)");
+}
+
 } // namespace
 
 int main() {
@@ -1404,5 +1683,6 @@ int main() {
     test_m5_host_subsystems(extra);
     test_m6_host_subsystems(extra);
     test_m6_2_usb_audio_host(extra);
+    test_m7_1_host_subsystems(extra);
     return (base_rc == 0 && extra.failed == 0u) ? 0 : 1;
 }

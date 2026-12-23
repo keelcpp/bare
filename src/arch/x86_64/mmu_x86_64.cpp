@@ -119,7 +119,9 @@ void wrmsr(u32 msr, u64 val) noexcept {
 
 [[nodiscard]] u64 alloc_zero_table() noexcept {
     if (!g_pt_pool) return 0u;
-    const u64 pa = g_pt_pool->alloc_page();
+    // Before CR3 switches to HHDM, keep bootstrap page tables below 4 GiB for UEFI identity access
+    // and 32-bit CR3 compatibility in the x86_64 AP SIPI trampoline.
+    const u64 pa = g_mmu_ready ? g_pt_pool->alloc_page() : g_pt_pool->alloc_page(0xFFFFFFFFULL);
     if (pa == 0u) return 0u;
     mem_zero(table_virt(pa), kPageSize);
     return pa;
@@ -237,6 +239,21 @@ void invlpg(u64 va) noexcept {
     }
     table_virt(cur_phys)[pt_index(va, 2u)] = (pa & 0x000FFFFFFFE00000ULL) | encode_2m_flags(perms);
     return Error::ok();
+}
+
+[[nodiscard]] bool has_split_4k_pt(u64 va) noexcept {
+    u64 cur_phys = g_pml4_phys;
+    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+        const u64 entry = table_virt(cur_phys)[pt_index(va, lvl)];
+        if ((entry & kPtePresent) == 0u) {
+            return false;
+        }
+        if (lvl == 2u) {
+            return (entry & kPtePs) == 0u;
+        }
+        cur_phys = entry & kPteAddrMask;
+    }
+    return false;
 }
 
 [[nodiscard]] Error map_4k_page(u64 va, u64 pa, PagePerms perms) noexcept {
@@ -384,20 +401,7 @@ Error x86_64_init_mmu(PageBitmapAllocator& pages,
 
     constexpr u64 kBlock2M = 2ULL * 1024ULL * 1024ULL;
     constexpr u64 kLow4G = 0x100000000ULL;
-
-    u64 max_wb_end = 0u;
-    for (usize i = 0u; i < mem_map.entry_count; ++i) {
-        u32 type = 0u;
-        u64 d_start = 0u;
-        u64 d_end = 0u;
-        u64 attr = 0u;
-        if (!desc_bounds(mem_map, i, type, d_start, d_end, attr)) continue;
-        if (is_wb_desc(type, attr) && d_end > max_wb_end) {
-            max_wb_end = d_end;
-        }
-    }
-    const u64 raw_end = (max_wb_end > kLow4G) ? max_wb_end : kLow4G;
-    const u64 cover_end = (raw_end + (kBlock2M - 1u)) & ~(kBlock2M - 1u);
+    constexpr u64 kMaxHhdmPhys = kHhdmLimit - kHhdmOffset;
 
     // 3. Default all low 4 GiB physical space in HHDM to Uncached DeviceMmio (RW + NX).
     //    This guarantees PCIe ECAM, IOAPIC, HPET, LAPIC, and MMIO holes are never cached as WB RAM.
@@ -406,8 +410,8 @@ Error x86_64_init_mmu(PageBitmapAllocator& pages,
         if (e.is_err()) return e;
     }
 
-    // 4. Overlay WB RAM / ACPI regions from the UEFI memory map (strictly RW + NX in both HHDM and lower-half).
-    for (u64 blk = 0u; blk < cover_end; blk += kBlock2M) {
+    // 4a. Overlay WB RAM / ACPI regions inside [0 .. 4 GiB) (strictly RW + NX; Page 0x0 unmapped).
+    for (u64 blk = 0u; blk < kLow4G; blk += kBlock2M) {
         const u64 blk_end = blk + kBlock2M;
         bool has_wb = false;
         bool has_mmio = false;
@@ -470,6 +474,87 @@ Error x86_64_init_mmu(PageBitmapAllocator& pages,
                     const Error hh_err = map_4k_page(kHhdmOffset + pa, pa, PagePerms::kernel_rw(CacheMode::DeviceMmio));
                     if (hh_err.is_err()) return hh_err;
                 }
+            }
+        }
+    }
+
+    // 4b. Sparsely map physical memory descriptors strictly above 4 GiB (avoids scanning multi-GiB holes).
+    for (usize i = 0u; i < mem_map.entry_count; ++i) {
+        u32 type = 0u;
+        u64 d_start = 0u;
+        u64 d_end = 0u;
+        u64 attr = 0u;
+        if (!desc_bounds(mem_map, i, type, d_start, d_end, attr)) continue;
+        if (d_end <= kLow4G || !is_mmio_desc(type)) continue;
+        const u64 s = ((d_start < kLow4G ? kLow4G : d_start) & ~(kBlock2M - 1u));
+        u64 e = (d_end > kMaxHhdmPhys) ? kMaxHhdmPhys : d_end;
+        e = (e + (kBlock2M - 1u)) & ~(kBlock2M - 1u);
+        for (u64 pa = s; pa < e && pa < kMaxHhdmPhys; pa += kBlock2M) {
+            const Error err = map_2m_page(kHhdmOffset + pa, pa, PagePerms::kernel_rw(CacheMode::DeviceMmio));
+            if (err.is_err()) return err;
+        }
+    }
+    for (usize i = 0u; i < mem_map.entry_count; ++i) {
+        u32 type = 0u;
+        u64 d_start = 0u;
+        u64 d_end = 0u;
+        u64 attr = 0u;
+        if (!desc_bounds(mem_map, i, type, d_start, d_end, attr)) continue;
+        if (d_end <= kLow4G || !is_wb_desc(type, attr)) continue;
+
+        const u64 wb_start = align_up_page_u64((d_start < kLow4G) ? kLow4G : d_start);
+        const u64 wb_end = align_down_page_u64((d_end > kMaxHhdmPhys) ? kMaxHhdmPhys : d_end);
+        u64 cur = wb_start;
+        while (cur < wb_end) {
+            const u64 blk = cur & ~(kBlock2M - 1u);
+            const u64 blk_end = blk + kBlock2M;
+            bool mmio_conflict = false;
+            for (usize j = 0u; j < mem_map.entry_count; ++j) {
+                u32 t2 = 0u;
+                u64 s2 = 0u;
+                u64 e2 = 0u;
+                u64 a2 = 0u;
+                if (!desc_bounds(mem_map, j, t2, s2, e2, a2)) continue;
+                if (is_mmio_desc(t2) && range_overlaps(blk, blk_end, s2, e2)) {
+                    mmio_conflict = true;
+                    break;
+                }
+            }
+            if (cur == blk && blk_end <= wb_end && !mmio_conflict &&
+                !has_split_4k_pt(kHhdmOffset + blk)) {
+                const Error hh_err = map_2m_page(kHhdmOffset + blk, blk, PagePerms::kernel_rw(CacheMode::WriteBack));
+                if (hh_err.is_err()) return hh_err;
+                if (blk < kUserRegionBase && !has_split_4k_pt(blk)) {
+                    const Error id_err = map_2m_page(blk, blk, PagePerms::kernel_rw(CacheMode::WriteBack));
+                    if (id_err.is_err()) return id_err;
+                }
+                cur = blk_end;
+            } else {
+                // Partial 2 MiB boundary or MMIO overlap: map strictly valid WB pages at 4 KiB granularity.
+                const u64 chunk_end = (wb_end < blk_end) ? wb_end : blk_end;
+                for (u64 pa = cur; pa < chunk_end; pa += as<u64>(kPageSize)) {
+                    const u64 pa_end = pa + as<u64>(kPageSize);
+                    bool page_mmio = false;
+                    for (usize j = 0u; j < mem_map.entry_count; ++j) {
+                        u32 t2 = 0u;
+                        u64 s2 = 0u;
+                        u64 e2 = 0u;
+                        u64 a2 = 0u;
+                        if (!desc_bounds(mem_map, j, t2, s2, e2, a2)) continue;
+                        if (is_mmio_desc(t2) && range_overlaps(pa, pa_end, s2, e2)) {
+                            page_mmio = true;
+                            break;
+                        }
+                    }
+                    if (page_mmio) continue;
+                    const Error hh_err = map_4k_page(kHhdmOffset + pa, pa, PagePerms::kernel_rw(CacheMode::WriteBack));
+                    if (hh_err.is_err()) return hh_err;
+                    if (pa < kUserRegionBase) {
+                        const Error id_err = map_4k_page(pa, pa, PagePerms::kernel_rw(CacheMode::WriteBack));
+                        if (id_err.is_err()) return id_err;
+                    }
+                }
+                cur = chunk_end;
             }
         }
     }

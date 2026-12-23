@@ -24,6 +24,19 @@ public:
     PreemptGuard& operator=(PreemptGuard&&) = delete;
 };
 
+enum class SchedPriority : u8 {
+    Idle = 0,
+    Normal = 1,
+    RealTime = 2,
+};
+
+struct SchedThreadOptions {
+    StringRef name{};
+    usize stack_pages = 32u;
+    SchedPriority priority = SchedPriority::Normal;
+    u64 cpu_affinity_mask = 0u; // 0 = any online CPU
+};
+
 struct SchedStats {
     u64 context_switches = 0u;
     u32 active_threads = 0u;
@@ -56,6 +69,13 @@ void set_current_thread_name(StringRef name) noexcept;
                                              void* arg,
                                              StringRef name = {},
                                              usize stack_pages = 32u) noexcept;
+[[nodiscard]] Result<u64> sched_spawn_thread_ex(ThreadStartFn fn,
+                                                void* arg,
+                                                const SchedThreadOptions& opts) noexcept;
+void sched_set_current_priority(SchedPriority prio) noexcept;
+[[nodiscard]] SchedPriority sched_current_priority() noexcept;
+void sched_set_current_affinity(u64 cpu_affinity_mask) noexcept;
+[[nodiscard]] u64 sched_current_affinity() noexcept;
 [[nodiscard]] Error sched_join_thread(u64 handle) noexcept;
 [[nodiscard]] Error sched_detach_thread(u64 handle) noexcept;
 

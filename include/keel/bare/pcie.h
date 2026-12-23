@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/bare/fdt.h"
+#include "keel/bare/irq.h"
 #include "keel/core.h"
 #include "keel/error.h"
 #include "keel/optional.h"
@@ -39,6 +40,20 @@ struct PcieDeviceInfo {
     u8 irq_line = 0u;
     u8 cap_ptr = 0u;
     StaticArray<PcieBar, 6> bars{};
+};
+
+inline constexpr u8 kPciCapIdMsi  = 0x05u;
+inline constexpr u8 kPciCapIdMsix = 0x11u;
+
+struct PcieMsiHandle {
+    PcieBdf bdf{};
+    u32 irq_num = 0u;
+    u8 cap_id = 0u;     // kPciCapIdMsi or kPciCapIdMsix
+    u8 cap_offset = 0u;
+    bool active = false;
+    void* msix_table_virt = nullptr;
+    usize msix_map_bytes = 0u;
+    usize msix_entry_off = 0u;
 };
 
 struct PcieConfigOps {
@@ -85,6 +100,14 @@ public:
     [[nodiscard]] Result<usize> enumerate() noexcept;
 
     void enable_bus_master_mmio(PcieBdf bdf) const noexcept;
+
+    [[nodiscard]] u8 find_capability(PcieBdf bdf, u8 target_cap_id) const noexcept;
+    [[nodiscard]] Error enable_msi_or_msix(const PcieDeviceInfo& dev,
+                                           IrqHandlerFn handler,
+                                           void* ctx,
+                                           u32 target_cpu,
+                                           PcieMsiHandle& out_handle) noexcept;
+    void disable_msi_or_msix(PcieMsiHandle& handle) noexcept;
 
     [[nodiscard]] ArrayRef<PcieDeviceInfo> devices() const noexcept {
         return ArrayRef<PcieDeviceInfo>(m_devices.data(), m_device_count);

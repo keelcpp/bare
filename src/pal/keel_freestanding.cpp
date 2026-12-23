@@ -1,9 +1,12 @@
 #include "keel/arena.h"
 #include "keel/bare/arch.h"
 #include "keel/bare/cpu.h"
+#include "keel/bare/mmu.h"
+#include "keel/bare/page_alloc.h"
 #include "keel/bare/random.h"
 #include "keel/bare/sched.h"
 #include "keel/bare/spinlock.h"
+#include "keel/bits.h"
 #include "keel/core.h"
 #include "keel/io.h"
 #include "keel/memory.h"
@@ -14,24 +17,55 @@ namespace keel::bare {
 
 namespace {
 
-constexpr usize kHeapMagic = 0x4B45454C42415245ULL; // "KEELBARE"
+constexpr u64 kSlabMagic = 0x4B45454C534C4142ULL;  // "KEELSLAB"
+constexpr u64 kLargeMagic = 0x4B45454C4C415247ULL; // "KEELLARG"
 constexpr usize kMinAllocAlign = alignof(std::max_align_t);
+constexpr usize kSlabClassCount = 7u;
+constexpr usize kSlabSizes[kSlabClassCount] = {16u, 32u, 64u, 128u, 256u, 512u, 1024u};
+constexpr usize kMaxEarlyPages = 2048u; // 8 MiB bootstrap pool
+constexpr usize kEarlyBitmapWords = kMaxEarlyPages / 64u;
 
-struct FreeBlock {
-    usize size = 0u;
-    FreeBlock* next = nullptr;
+struct FreeSlot {
+    FreeSlot* next = nullptr;
 };
 
-struct AllocHeader {
-    usize magic = 0u;
-    usize raw_offset = 0u; // Byte offset from `raw_addr` to this header
-    usize raw_size = 0u;
+struct SlabHeader {
+    u64 magic = 0u;
+    SlabHeader* prev = nullptr;
+    SlabHeader* next = nullptr;
+    FreeSlot* free_head = nullptr;
+    u16 class_idx = 0u;
+    u16 slot_size = 0u;
+    u16 used_count = 0u;
+    u16 capacity = 0u;
+    u8 from_phys_pool = 0u;
+    u8 pad[7]{};
+};
+static_assert(sizeof(SlabHeader) <= 64u, "SlabHeader must fit in 64 bytes");
+
+struct LargeHeader {
+    u64 magic = 0u;
+    u64 alloc_base = 0u;
+    usize page_count = 0u;
     usize user_size = 0u;
+    u8 from_phys_pool = 0u;
+    u8 pad[7]{};
 };
+static_assert(sizeof(LargeHeader) <= 64u, "LargeHeader must fit in 64 bytes");
 
-u8* g_heap_base = nullptr;
-usize g_heap_size = 0u;
-FreeBlock* g_free_list = nullptr;
+u8* g_early_base = nullptr;
+usize g_early_pages = 0u;
+usize g_early_used_pages = 0u;
+usize g_early_hint = 0u;
+u64 g_early_bitmap[kEarlyBitmapWords]{};
+
+PageBitmapAllocator* g_bound_phys_pages = nullptr;
+usize g_heap_total_capacity_bytes = 0u;
+usize g_heap_live_bytes = 0u;
+
+SlabHeader* g_partial_slabs[kSlabClassCount]{};
+SlabHeader* g_full_slabs[kSlabClassCount]{};
+
 constinit IrqSpinLock g_heap_lock{};
 constinit IrqSpinLock g_console_lock{};
 
@@ -47,91 +81,213 @@ constinit IrqSpinLock g_console_lock{};
     return true;
 }
 
-void insert_free_block(u8* raw_ptr, usize raw_size) noexcept {
-    if (!raw_ptr || raw_size < sizeof(FreeBlock)) return;
-    auto* blk = ::new (raw_ptr) FreeBlock{raw_size, nullptr};
-    FreeBlock* prev = nullptr;
-    FreeBlock* cur = g_free_list;
-    while (cur && reinterpret_cast<usize>(cur) < reinterpret_cast<usize>(blk)) {
-        prev = cur;
-        cur = cur->next;
+[[nodiscard]] usize early_alloc_pages(usize count, usize align_pages) noexcept {
+    if (!g_early_base || count == 0u || count > (g_early_pages - g_early_used_pages)) {
+        return kInvalidIndex;
     }
-    blk->next = cur;
-    if (prev) {
-        prev->next = blk;
+    const usize base_page = reinterpret_cast<usize>(g_early_base) / kPageSize;
+    const usize align_mask = align_pages - 1u;
+
+    auto scan = [&](usize begin, usize end) noexcept -> usize {
+        usize idx = begin;
+        while (idx + count <= end) {
+            const usize rem = (base_page + idx) & align_mask;
+            if (rem != 0u) {
+                idx += (align_pages - rem);
+                continue;
+            }
+            bool ok = true;
+            for (usize j = 0u; j < count; ++j) {
+                const usize abs_i = idx + j;
+                if (((g_early_bitmap[abs_i / 64u] >> (abs_i % 64u)) & u64{1}) != 0u) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                for (usize j = 0u; j < count; ++j) {
+                    const usize abs_i = idx + j;
+                    g_early_bitmap[abs_i / 64u] |= (u64{1} << (abs_i % 64u));
+                }
+                g_early_used_pages += count;
+                g_early_hint = (idx + count < g_early_pages) ? (idx + count) : 0u;
+                return idx;
+            }
+            idx += align_pages;
+        }
+        return kInvalidIndex;
+    };
+
+    const usize r1 = scan(g_early_hint, g_early_pages);
+    if (r1 != kInvalidIndex) return r1;
+    return scan(0u, g_early_hint);
+}
+
+void early_free_pages(u8* ptr, usize count) noexcept {
+    if (!g_early_base || !ptr || count == 0u) return;
+    const usize base_addr = reinterpret_cast<usize>(g_early_base);
+    const usize addr = reinterpret_cast<usize>(ptr);
+    if (addr < base_addr) return;
+    const usize start_idx = (addr - base_addr) / kPageSize;
+    if (start_idx >= g_early_pages || count > g_early_pages - start_idx) return;
+    for (usize j = 0u; j < count; ++j) {
+        const usize abs_i = start_idx + j;
+        g_early_bitmap[abs_i / 64u] &= ~(u64{1} << (abs_i % 64u));
+    }
+    g_early_used_pages -= count;
+    if (start_idx < g_early_hint) g_early_hint = start_idx;
+}
+
+[[nodiscard]] u8* alloc_backing_pages(usize count, usize align_pages, bool& out_from_phys) noexcept {
+    // Use O(1)/compact early pool for single-page slabs; pull multi-page blocks from phys pool when bound.
+    if (count == 1u && align_pages == 1u) {
+        const usize ei = early_alloc_pages(1u, 1u);
+        if (ei != kInvalidIndex) {
+            out_from_phys = false;
+            return g_early_base + ei * kPageSize;
+        }
+    }
+    if (g_bound_phys_pages && mmu_is_active()) {
+        const u64 pa = g_bound_phys_pages->alloc_pages(count, align_pages);
+        if (pa != 0u) {
+            out_from_phys = true;
+            return static_cast<u8*>(phys_to_virt(pa));
+        }
+    }
+    const usize ei = early_alloc_pages(count, align_pages);
+    if (ei != kInvalidIndex) {
+        out_from_phys = false;
+        return g_early_base + ei * kPageSize;
+    }
+    return nullptr;
+}
+
+void free_backing_pages(u8* ptr, usize count, bool from_phys) noexcept {
+    if (!ptr || count == 0u) return;
+    if (from_phys) {
+        if (g_bound_phys_pages && mmu_is_active()) {
+            const u64 pa = virt_to_phys_hhdm(ptr);
+            keel::discard(g_bound_phys_pages->free_pages(pa, count));
+        }
     } else {
-        g_free_list = blk;
-    }
-    // Coalesce with next block if adjacent.
-    if (blk->next && (reinterpret_cast<u8*>(blk) + blk->size == reinterpret_cast<u8*>(blk->next))) {
-        blk->size += blk->next->size;
-        blk->next = blk->next->next;
-    }
-    // Coalesce with previous block if adjacent.
-    if (prev && (reinterpret_cast<u8*>(prev) + prev->size == reinterpret_cast<u8*>(blk))) {
-        prev->size += blk->size;
-        prev->next = blk->next;
+        early_free_pages(ptr, count);
     }
 }
 
-void* heap_alloc_locked(usize size, usize align) noexcept {
-    if (!g_free_list || size == 0u) return nullptr;
-    if (align != 0u && !is_pow2(align)) return nullptr;
-    const usize eff_align = (align < kMinAllocAlign) ? kMinAllocAlign : align;
-    usize hdr_space = 0u;
-    if (!try_align_up(sizeof(AllocHeader), alignof(AllocHeader), hdr_space)) {
-        return nullptr;
+void slab_list_remove(SlabHeader*& head, SlabHeader* s) noexcept {
+    if (s->prev) {
+        s->prev->next = s->next;
+    } else {
+        head = s->next;
+    }
+    if (s->next) {
+        s->next->prev = s->prev;
+    }
+    s->prev = nullptr;
+    s->next = nullptr;
+}
+
+void slab_list_push(SlabHeader*& head, SlabHeader* s) noexcept {
+    s->prev = nullptr;
+    s->next = head;
+    if (head) {
+        head->prev = s;
+    }
+    head = s;
+}
+
+[[nodiscard]] usize select_slab_class(usize size, usize eff_align) noexcept {
+    const usize need = (size > eff_align) ? size : eff_align;
+    for (usize i = 0u; i < kSlabClassCount; ++i) {
+        if (need <= kSlabSizes[i]) {
+            return i;
+        }
+    }
+    return kInvalidIndex;
+}
+
+[[nodiscard]] void* slab_alloc_locked(usize cls) noexcept {
+    SlabHeader* slab = g_partial_slabs[cls];
+    if (!slab) {
+        bool from_phys = false;
+        u8* page = alloc_backing_pages(1u, 1u, from_phys);
+        if (!page) return nullptr;
+        const usize slot_size = kSlabSizes[cls];
+        const usize first_off = (slot_size > 64u) ? slot_size : 64u;
+        const usize cap = (kPageSize - first_off) / slot_size;
+        slab = ::new (page) SlabHeader{};
+        slab->magic = kSlabMagic;
+        slab->class_idx = as<u16>(cls);
+        slab->slot_size = as<u16>(slot_size);
+        slab->used_count = 0u;
+        slab->capacity = as<u16>(cap);
+        slab->from_phys_pool = from_phys ? 1u : 0u;
+        slab->free_head = nullptr;
+        // Build intrusive singly-linked free list in O(capacity) once per fresh page.
+        for (usize i = cap; i > 0u; --i) {
+            auto* slot = reinterpret_cast<FreeSlot*>(page + first_off + (i - 1u) * slot_size);
+            slot->next = slab->free_head;
+            slab->free_head = slot;
+        }
+        slab_list_push(g_partial_slabs[cls], slab);
     }
 
-    FreeBlock* prev = nullptr;
-    FreeBlock* cur = g_free_list;
-    while (cur) {
-        const usize blk_start = reinterpret_cast<usize>(cur);
-        if (cur->size > Limits<usize>::kMax - blk_start) {
-            break;
-        }
-        const usize blk_end = blk_start + cur->size;
-        if (hdr_space > cur->size) {
-            prev = cur;
-            cur = cur->next;
-            continue;
-        }
-        usize user_addr = 0u;
-        if (!try_align_up(blk_start + hdr_space, eff_align, user_addr) || user_addr > blk_end) {
-            prev = cur;
-            cur = cur->next;
-            continue;
-        }
-        if (size <= blk_end - user_addr) {
-            const usize hdr_addr = user_addr - sizeof(AllocHeader);
-            usize used_end = blk_end;
-            if (!try_align_up(user_addr + size, alignof(FreeBlock), used_end) || used_end > blk_end) {
-                used_end = blk_end;
-            }
-            const usize tail_size = blk_end - used_end;
-            FreeBlock* next = cur->next;
-            if (prev) {
-                prev->next = next;
-            } else {
-                g_free_list = next;
-            }
-            if (tail_size >= sizeof(FreeBlock)) {
-                insert_free_block(reinterpret_cast<u8*>(used_end), tail_size);
-            }
-            const usize raw_size = (tail_size >= sizeof(FreeBlock)) ? (used_end - blk_start) : cur->size;
-            auto* hdr = ::new (reinterpret_cast<void*>(hdr_addr)) AllocHeader{
-                kHeapMagic,
-                hdr_addr - blk_start,
-                raw_size,
-                size,
-            };
-            keel::discard(hdr);
-            return reinterpret_cast<void*>(user_addr);
-        }
-        prev = cur;
-        cur = cur->next;
+    FreeSlot* slot = slab->free_head;
+    slab->free_head = slot->next;
+    ++slab->used_count;
+    if (slab->used_count == slab->capacity) {
+        slab_list_remove(g_partial_slabs[cls], slab);
+        slab_list_push(g_full_slabs[cls], slab);
     }
-    return nullptr;
+    g_heap_live_bytes += as<usize>(slab->slot_size);
+    return slot;
+}
+
+[[nodiscard]] void* large_alloc_locked(usize size, usize eff_align) noexcept {
+    if (eff_align >= kPageSize) {
+        const usize align_pages = eff_align / kPageSize;
+        const usize data_pages = (size + kPageSize - 1u) / kPageSize;
+        if (align_pages > Limits<usize>::kMax - data_pages) return nullptr;
+        const usize total_pages = align_pages + data_pages;
+        bool from_phys = false;
+        u8* base = alloc_backing_pages(total_pages, align_pages, from_phys);
+        if (!base) return nullptr;
+        u8* user = base + eff_align;
+        auto* hdr = ::new (user - sizeof(LargeHeader)) LargeHeader{};
+        hdr->magic = kLargeMagic;
+        hdr->alloc_base = reinterpret_cast<u64>(base);
+        hdr->page_count = total_pages;
+        hdr->user_size = size;
+        hdr->from_phys_pool = from_phys ? 1u : 0u;
+        g_heap_live_bytes += total_pages * kPageSize;
+        return user;
+    }
+
+    const usize user_off = (eff_align > 64u) ? eff_align : 64u;
+    if (size > Limits<usize>::kMax - user_off - (kPageSize - 1u)) return nullptr;
+    const usize total_pages = (user_off + size + kPageSize - 1u) / kPageSize;
+    bool from_phys = false;
+    u8* base = alloc_backing_pages(total_pages, 1u, from_phys);
+    if (!base) return nullptr;
+    auto* hdr = ::new (base) LargeHeader{};
+    hdr->magic = kLargeMagic;
+    hdr->alloc_base = reinterpret_cast<u64>(base);
+    hdr->page_count = total_pages;
+    hdr->user_size = size;
+    hdr->from_phys_pool = from_phys ? 1u : 0u;
+    g_heap_live_bytes += total_pages * kPageSize;
+    return base + user_off;
+}
+
+void* heap_alloc_locked(usize size, usize align) noexcept {
+    if (size == 0u || !g_early_base) return nullptr;
+    if (align != 0u && !is_pow2(align)) return nullptr;
+    const usize eff_align = (align < kMinAllocAlign) ? kMinAllocAlign : align;
+    const usize cls = select_slab_class(size, eff_align);
+    if (cls != kInvalidIndex) {
+        return slab_alloc_locked(cls);
+    }
+    return large_alloc_locked(size, eff_align);
 }
 
 struct NoAllocSlot {
@@ -171,11 +327,53 @@ void* heap_alloc_impl(void*, usize size, usize align) noexcept {
 void heap_free_locked(void* ptr) noexcept {
     if (!ptr) return;
     const usize user_addr = reinterpret_cast<usize>(ptr);
-    auto* hdr = reinterpret_cast<AllocHeader*>(user_addr - sizeof(AllocHeader));
-    if (hdr->magic != kHeapMagic) return;
-    hdr->magic = 0u;
-    u8* raw_ptr = reinterpret_cast<u8*>(reinterpret_cast<usize>(hdr) - hdr->raw_offset);
-    insert_free_block(raw_ptr, hdr->raw_size);
+    if ((user_addr & kPageMask) == 0u) {
+        auto* lhdr = reinterpret_cast<LargeHeader*>(user_addr - sizeof(LargeHeader));
+        if (lhdr->magic != kLargeMagic) return;
+        const u64 base = lhdr->alloc_base;
+        const usize pages = lhdr->page_count;
+        const bool from_phys = (lhdr->from_phys_pool != 0u);
+        lhdr->magic = 0u;
+        g_heap_live_bytes -= pages * kPageSize;
+        free_backing_pages(reinterpret_cast<u8*>(as<usize>(base)), pages, from_phys);
+        return;
+    }
+
+    u8* page_base = reinterpret_cast<u8*>(user_addr & ~kPageMask);
+    const u64 magic = *reinterpret_cast<const u64*>(page_base);
+    if (magic == kSlabMagic) {
+        auto* slab = reinterpret_cast<SlabHeader*>(page_base);
+        const usize cls = as<usize>(slab->class_idx);
+        const bool was_full = (slab->used_count == slab->capacity);
+        auto* slot = static_cast<FreeSlot*>(ptr);
+        slot->next = slab->free_head;
+        slab->free_head = slot;
+        --slab->used_count;
+        g_heap_live_bytes -= as<usize>(slab->slot_size);
+        if (slab->used_count == 0u) {
+            if (was_full) {
+                slab_list_remove(g_full_slabs[cls], slab);
+            } else {
+                slab_list_remove(g_partial_slabs[cls], slab);
+            }
+            const bool from_phys = (slab->from_phys_pool != 0u);
+            slab->magic = 0u;
+            free_backing_pages(page_base, 1u, from_phys);
+        } else if (was_full) {
+            slab_list_remove(g_full_slabs[cls], slab);
+            slab_list_push(g_partial_slabs[cls], slab);
+        }
+        return;
+    }
+    if (magic == kLargeMagic) {
+        auto* lhdr = reinterpret_cast<LargeHeader*>(page_base);
+        const u64 base = lhdr->alloc_base;
+        const usize pages = lhdr->page_count;
+        const bool from_phys = (lhdr->from_phys_pool != 0u);
+        lhdr->magic = 0u;
+        g_heap_live_bytes -= pages * kPageSize;
+        free_backing_pages(reinterpret_cast<u8*>(as<usize>(base)), pages, from_phys);
+    }
 }
 
 void heap_free_impl(void*, void* ptr, usize /*size*/, usize /*align*/) noexcept {
@@ -184,19 +382,61 @@ void heap_free_impl(void*, void* ptr, usize /*size*/, usize /*align*/) noexcept 
     heap_free_locked(ptr);
 }
 
-void* heap_realloc_impl(void*, void* ptr, usize old_size, usize new_size, usize align) noexcept {
-    if (new_size > 0u) {
-        record_no_alloc_violation();
+[[nodiscard]] usize heap_usable_size_locked(void* ptr, usize& out_align) noexcept {
+    out_align = 0u;
+    if (!ptr) return 0u;
+    const usize user_addr = reinterpret_cast<usize>(ptr);
+    out_align = user_addr & (usize{0} - user_addr); // Largest power-of-two dividing user_addr
+    if ((user_addr & kPageMask) == 0u) {
+        auto* lhdr = reinterpret_cast<const LargeHeader*>(user_addr - sizeof(LargeHeader));
+        if (lhdr->magic != kLargeMagic) return 0u;
+        const usize alloc_end = as<usize>(lhdr->alloc_base) + lhdr->page_count * kPageSize;
+        return (alloc_end >= user_addr) ? (alloc_end - user_addr) : 0u;
     }
-    IrqSpinLockGuard guard(g_heap_lock);
-    if (!ptr) return heap_alloc_locked(new_size, align);
-    if (new_size == 0u) {
-        heap_free_locked(ptr);
+    const u8* page_base = reinterpret_cast<const u8*>(user_addr & ~kPageMask);
+    const u64 magic = *reinterpret_cast<const u64*>(page_base);
+    if (magic == kSlabMagic) {
+        const auto* slab = reinterpret_cast<const SlabHeader*>(page_base);
+        out_align = as<usize>(slab->slot_size);
+        return as<usize>(slab->slot_size);
+    }
+    if (magic == kLargeMagic) {
+        const auto* lhdr = reinterpret_cast<const LargeHeader*>(page_base);
+        const usize alloc_end = as<usize>(lhdr->alloc_base) + lhdr->page_count * kPageSize;
+        return (alloc_end >= user_addr) ? (alloc_end - user_addr) : 0u;
+    }
+    return 0u;
+}
+
+void* heap_realloc_impl(void*, void* ptr, usize old_size, usize new_size, usize align) noexcept {
+    if (!ptr) {
+        return heap_alloc_impl(nullptr, new_size, align);
+    }
+    if (new_size > 0u && align != 0u && !is_pow2(align)) {
         return nullptr;
     }
+    {
+        IrqSpinLockGuard guard(g_heap_lock);
+        if (new_size == 0u) {
+            heap_free_locked(ptr);
+            return nullptr;
+        }
+        const usize eff_align = (align < kMinAllocAlign) ? kMinAllocAlign : align;
+        usize cur_align = 0u;
+        const usize cap = heap_usable_size_locked(ptr, cur_align);
+        if (cap > 0u && new_size <= cap && eff_align <= cur_align &&
+            (new_size >= old_size || new_size * 2u >= cap)) {
+            return ptr; // O(1) in-place resize without allocation or copy
+        }
+    }
+    record_no_alloc_violation();
+    IrqSpinLockGuard guard(g_heap_lock);
+    usize cur_align = 0u;
+    const usize cap = heap_usable_size_locked(ptr, cur_align);
     void* next = heap_alloc_locked(new_size, align);
     if (!next) return nullptr;
-    const usize copy_n = (old_size < new_size) ? old_size : new_size;
+    usize copy_n = (old_size < new_size) ? old_size : new_size;
+    if (cap > 0u && cap < copy_n) copy_n = cap;
     mem_copy(next, ptr, copy_n);
     heap_free_locked(ptr);
     return next;
@@ -222,24 +462,43 @@ constexpr usize kThreadScratchSlotBytes = 32u * 1024u;
 void freestanding_init_heap(void* base, usize size_bytes) noexcept {
     IrqSpinLockGuard guard(g_heap_lock);
     const usize raw_start = reinterpret_cast<usize>(base);
-    usize aligned_start = 0u;
-    if (!try_align_up(raw_start, alignof(FreeBlock), aligned_start)) return;
-    if (size_bytes <= (aligned_start - raw_start) + sizeof(FreeBlock)) return;
-    g_heap_base = reinterpret_cast<u8*>(aligned_start);
-    g_heap_size = size_bytes - (aligned_start - raw_start);
-    g_free_list = nullptr;
-    insert_free_block(g_heap_base, g_heap_size);
+    const usize aligned_start = align_up_page(raw_start);
+    if (size_bytes <= (aligned_start - raw_start) + kPageSize) return;
+    const usize avail = size_bytes - (aligned_start - raw_start);
+    usize pages = avail / kPageSize;
+    if (pages > kMaxEarlyPages) pages = kMaxEarlyPages;
+    g_early_base = reinterpret_cast<u8*>(aligned_start);
+    g_early_pages = pages;
+    g_early_used_pages = 0u;
+    g_early_hint = 0u;
+    mem_zero(g_early_bitmap, sizeof(g_early_bitmap));
+    mem_zero(g_partial_slabs, sizeof(g_partial_slabs));
+    mem_zero(g_full_slabs, sizeof(g_full_slabs));
+    g_bound_phys_pages = nullptr;
+    g_heap_total_capacity_bytes = pages * kPageSize;
+    g_heap_live_bytes = 0u;
+}
+
+void freestanding_bind_page_allocator(PageBitmapAllocator& pages) noexcept {
+    IrqSpinLockGuard guard(g_heap_lock);
+    // Move the untouched early slab pool into canonical Higher-Half HHDM so 100% of kernel heap
+    // pointers reside above kHhdmOffset once the MMU is active.
+    if (mmu_is_active() && g_early_base != nullptr && g_early_used_pages == 0u) {
+        const u64 raw_va = reinterpret_cast<u64>(g_early_base);
+        if (raw_va < kHhdmOffset) {
+            g_early_base = static_cast<u8*>(phys_to_virt(raw_va));
+        }
+    }
+    g_bound_phys_pages = &pages;
+    g_heap_total_capacity_bytes = g_early_pages * kPageSize + pages.total_pages() * kPageSize;
 }
 
 usize freestanding_heap_free_bytes() noexcept {
     IrqSpinLockGuard guard(g_heap_lock);
-    usize total = 0u;
-    FreeBlock* cur = g_free_list;
-    while (cur) {
-        total += cur->size;
-        cur = cur->next;
+    if (g_heap_total_capacity_bytes >= g_heap_live_bytes) {
+        return g_heap_total_capacity_bytes - g_heap_live_bytes;
     }
-    return total;
+    return 0u;
 }
 
 } // namespace keel::bare

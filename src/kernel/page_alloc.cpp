@@ -58,16 +58,130 @@ Error PageBitmapAllocator::init(u64 base_addr, usize total_pages, MutArrayRef<u6
     if (bitmap.data() == nullptr || bitmap.size() < needed) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
+    const PhysRange single{base_addr, as<u64>(total_pages) * as<u64>(kPageSize)};
+    return init_spans(ArrayRef<PhysRange>(&single, 1u), MutArrayRef<u64>(bitmap.data(), needed));
+}
+
+Error PageBitmapAllocator::init_spans(ArrayRef<PhysRange> ranges, MutArrayRef<u64> bitmap) noexcept {
+    if (ranges.empty() || bitmap.data() == nullptr || bitmap.empty()) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
+    // Collect up to kMaxRawRanges page-aligned non-empty ranges BEFORE merging so fragmented
+    // UEFI BootServices descriptors coalesce into contiguous banks without dropping DMA32 RAM.
+    StaticArray<PhysRange, kMaxRawRanges> buf{};
+    usize count = 0u;
+    for (usize i = 0u; i < ranges.size(); ++i) {
+        const PhysRange r = ranges[i];
+        if (r.size == 0u) continue;
+        const u64 raw_end = (r.size > Limits<u64>::kMax - r.base) ? Limits<u64>::kMax : (r.base + r.size);
+        const u64 a_start = align_up_page_u64(r.base);
+        const u64 a_end = align_down_page_u64(raw_end);
+        if (a_end <= a_start) continue;
+        const u64 a_size = a_end - a_start;
+        if (count < kMaxRawRanges) {
+            buf[count++] = PhysRange{a_start, a_size};
+        } else {
+            usize min_idx = 0u;
+            for (usize j = 1u; j < kMaxRawRanges; ++j) {
+                if (buf[j].size < buf[min_idx].size) min_idx = j;
+            }
+            if (a_size > buf[min_idx].size) {
+                buf[min_idx] = PhysRange{a_start, a_size};
+            }
+        }
+    }
+    if (count == 0u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
+    // Insertion sort by base address ascending.
+    for (usize i = 1u; i < count; ++i) {
+        const PhysRange key = buf[i];
+        usize j = i;
+        while (j > 0u && buf[j - 1u].base > key.base) {
+            buf[j] = buf[j - 1u];
+            --j;
+        }
+        buf[j] = key;
+    }
+
+    // Coalesce overlapping / adjacent spans in-place.
+    usize merged_count = 1u;
+    for (usize i = 1u; i < count; ++i) {
+        const PhysRange cur = buf[i];
+        PhysRange& prev = buf[merged_count - 1u];
+        const u64 prev_end = prev.base + prev.size;
+        if (cur.base <= prev_end) {
+            const u64 cur_end = cur.base + cur.size;
+            if (cur_end > prev_end) {
+                prev.size = cur_end - prev.base;
+            }
+            continue;
+        }
+        buf[merged_count++] = cur;
+    }
+
+    // If still above kMaxSpans after coalescing, drop the smallest spans while protecting the
+    // last DMA32 (< 4 GiB) span so 32-bit DMA allocations stay viable.
+    constexpr u64 kDma32Limit = 0x100000000ULL;
+    while (merged_count > kMaxSpans) {
+        usize dma32_spans = 0u;
+        for (usize i = 0u; i < merged_count; ++i) {
+            if (buf[i].base < kDma32Limit) ++dma32_spans;
+        }
+        usize drop_idx = kInvalidIndex;
+        for (usize i = 0u; i < merged_count; ++i) {
+            if (buf[i].base < kDma32Limit && dma32_spans <= 1u) {
+                continue; // Never evict the last < 4 GiB span
+            }
+            if (drop_idx == kInvalidIndex || buf[i].size < buf[drop_idx].size) {
+                drop_idx = i;
+            }
+        }
+        if (drop_idx == kInvalidIndex) {
+            drop_idx = 0u;
+        }
+        for (usize i = drop_idx + 1u; i < merged_count; ++i) {
+            buf[i - 1u] = buf[i];
+        }
+        --merged_count;
+    }
+
+    const usize max_bits = bitmap.size() * kBitsPerWord;
+
     IrqSpinLockGuard guard(m_lock);
-    m_base_addr = base_addr;
-    m_total_pages = total_pages;
+    m_span_count = 0u;
+    m_total_pages = 0u;
     m_used_pages = 0u;
     m_next_hint = 0u;
-    m_bitmap = MutArrayRef<u64>(bitmap.data(), needed);
-    for (usize i = 0u; i < needed; ++i) {
-        m_bitmap[i] = 0u;
+
+    usize bit_cursor = 0u;
+    for (usize i = 0u; i < merged_count && bit_cursor < max_bits; ++i) {
+        const u64 pages_u64 = buf[i].size / as<u64>(kPageSize);
+        if (pages_u64 == 0u) continue;
+        const usize rem_bits = max_bits - bit_cursor;
+        const usize take_pages = (pages_u64 > as<u64>(rem_bits)) ? rem_bits : as<usize>(pages_u64);
+        m_spans[m_span_count++] = PhysMemSpan{buf[i].base, take_pages, bit_cursor};
+        bit_cursor += take_pages;
+    }
+    if (m_span_count == 0u || bit_cursor == 0u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
+    m_total_pages = bit_cursor;
+    const usize used_words = required_bitmap_words(m_total_pages);
+    m_bitmap = MutArrayRef<u64>(bitmap.data(), used_words);
+    for (usize w = 0u; w < used_words; ++w) {
+        m_bitmap[w] = 0u;
     }
     return Error::ok();
+}
+
+Optional<PhysRange> PageBitmapAllocator::span_at(usize idx) const noexcept {
+    IrqSpinLockGuard guard(m_lock);
+    if (idx >= m_span_count) return kNullOpt;
+    return PhysRange{m_spans[idx].base_addr, as<u64>(m_spans[idx].page_count) * as<u64>(kPageSize)};
 }
 
 usize PageBitmapAllocator::used_pages() const noexcept {
@@ -103,66 +217,144 @@ bool PageBitmapAllocator::range_is_free(usize start_idx, usize count) const noex
     return true;
 }
 
-u64 PageBitmapAllocator::alloc_page_locked() noexcept {
+u64 PageBitmapAllocator::span_max_end_idx(const PhysMemSpan& sp,
+                                          usize count,
+                                          u64 max_phys_addr) const noexcept {
+    if (count > sp.page_count) return 0u;
+    if (max_phys_addr == Limits<u64>::kMax) {
+        return as<u64>(sp.page_count);
+    }
+    if (sp.base_addr > max_phys_addr) {
+        return 0u;
+    }
+    const u64 avail_bytes = (max_phys_addr - sp.base_addr);
+    // Inclusive upper bound: last byte = base + (end_page * kPageSize) - 1 <= max_phys_addr.
+    if (avail_bytes < as<u64>(kPageSize - 1u)) {
+        return 0u;
+    }
+    const u64 max_pages_u64 = (avail_bytes == Limits<u64>::kMax)
+                                  ? as<u64>(sp.page_count)
+                                  : ((avail_bytes + 1ULL) / as<u64>(kPageSize));
+    const u64 sp_pages_u64 = as<u64>(sp.page_count);
+    return (max_pages_u64 < sp_pages_u64) ? max_pages_u64 : sp_pages_u64;
+}
+
+u64 PageBitmapAllocator::alloc_page_locked(u64 max_phys_addr) noexcept {
     if (!is_initialized() || m_used_pages >= m_total_pages) return 0u;
-    const usize words = m_bitmap.size();
-    const usize start_word = m_next_hint / kBitsPerWord;
-    for (usize step = 0u; step < words; ++step) {
-        const usize w = (start_word + step) % words;
-        const u64 inv = ~m_bitmap[w];
-        if (inv == 0u) continue;
-        const usize bit = as<usize>(countr_zero(inv));
-        const usize idx = w * kBitsPerWord + bit;
-        if (idx >= m_total_pages) continue;
-        set_page_used(idx, true);
-        ++m_used_pages;
-        m_next_hint = (idx + 1u < m_total_pages) ? (idx + 1u) : 0u;
-        return m_base_addr + as<u64>(idx) * as<u64>(kPageSize);
+
+    auto scan_span = [&](const PhysMemSpan& sp, usize local_begin, usize local_end) noexcept -> u64 {
+        if (local_begin >= local_end) return 0u;
+        const usize abs_begin = sp.bit_offset + local_begin;
+        const usize abs_end = sp.bit_offset + local_end;
+        usize idx = abs_begin;
+        while (idx < abs_end) {
+            const usize w = idx / kBitsPerWord;
+            const u32 bit_off = as<u32>(idx % kBitsPerWord);
+            const u64 inv = (~m_bitmap[w]) >> bit_off;
+            if (inv == 0u) {
+                idx = (w + 1u) * kBitsPerWord;
+                continue;
+            }
+            const usize rel_bit = as<usize>(countr_zero(inv));
+            const usize cand = idx + rel_bit;
+            if (cand >= abs_end) {
+                return 0u;
+            }
+            set_page_used(cand, true);
+            ++m_used_pages;
+            m_next_hint = (cand + 1u < m_total_pages) ? (cand + 1u) : 0u;
+            return sp.base_addr + as<u64>(cand - sp.bit_offset) * as<u64>(kPageSize);
+        }
+        return 0u;
+    };
+
+    // Pass 1: search starting from m_next_hint across eligible spans.
+    for (usize s = 0u; s < m_span_count; ++s) {
+        const PhysMemSpan& sp = m_spans[s];
+        const usize sp_end = sp.bit_offset + sp.page_count;
+        if (sp_end <= m_next_hint) continue;
+        const usize limit = as<usize>(span_max_end_idx(sp, 1u, max_phys_addr));
+        if (limit == 0u) continue;
+        const usize local_begin = (m_next_hint > sp.bit_offset) ? (m_next_hint - sp.bit_offset) : 0u;
+        const u64 pa = scan_span(sp, local_begin, limit);
+        if (pa != 0u) return pa;
+    }
+
+    // Pass 2: wrap around from beginning up to m_next_hint.
+    for (usize s = 0u; s < m_span_count; ++s) {
+        const PhysMemSpan& sp = m_spans[s];
+        if (sp.bit_offset >= m_next_hint) break;
+        usize limit = as<usize>(span_max_end_idx(sp, 1u, max_phys_addr));
+        if (limit == 0u) continue;
+        const usize hint_local = m_next_hint - sp.bit_offset;
+        if (hint_local < limit) limit = hint_local;
+        const u64 pa = scan_span(sp, 0u, limit);
+        if (pa != 0u) return pa;
     }
     return 0u;
 }
 
-u64 PageBitmapAllocator::alloc_page() noexcept {
+u64 PageBitmapAllocator::alloc_page(u64 max_phys_addr) noexcept {
     IrqSpinLockGuard guard(m_lock);
-    return alloc_page_locked();
+    return alloc_page_locked(max_phys_addr);
 }
 
-u64 PageBitmapAllocator::alloc_pages(usize count, usize align_pages) noexcept {
+u64 PageBitmapAllocator::alloc_pages(usize count, usize align_pages, u64 max_phys_addr) noexcept {
     IrqSpinLockGuard guard(m_lock);
     if (!is_initialized() || count == 0u || count > (m_total_pages - m_used_pages) || !is_pow2(align_pages)) {
         return 0u;
     }
     if (count == 1u && align_pages == 1u) {
-        return alloc_page_locked();
+        return alloc_page_locked(max_phys_addr);
     }
 
-    const u64 base_page = m_base_addr / as<u64>(kPageSize);
     const u64 align_mask = as<u64>(align_pages - 1u);
 
-    auto scan_range = [&](usize begin, usize end) noexcept -> u64 {
-        usize idx = begin;
-        while (idx + count <= end) {
-            const u64 rem = (base_page + as<u64>(idx)) & align_mask;
+    auto scan_span = [&](const PhysMemSpan& sp, usize local_begin, usize local_end) noexcept -> u64 {
+        if (count > local_end || local_begin + count > local_end) return 0u;
+        const u64 base_page = sp.base_addr / as<u64>(kPageSize);
+        usize local_idx = local_begin;
+        while (local_idx + count <= local_end) {
+            const u64 rem = (base_page + as<u64>(local_idx)) & align_mask;
             if (rem != 0u) {
-                idx += as<usize>(align_pages - as<usize>(rem));
+                local_idx += as<usize>(align_pages - as<usize>(rem));
                 continue;
             }
-            if (range_is_free(idx, count)) {
+            const usize abs_idx = sp.bit_offset + local_idx;
+            if (range_is_free(abs_idx, count)) {
                 for (usize j = 0u; j < count; ++j) {
-                    set_page_used(idx + j, true);
+                    set_page_used(abs_idx + j, true);
                 }
                 m_used_pages += count;
-                m_next_hint = (idx + count < m_total_pages) ? (idx + count) : 0u;
-                return m_base_addr + as<u64>(idx) * as<u64>(kPageSize);
+                m_next_hint = (abs_idx + count < m_total_pages) ? (abs_idx + count) : 0u;
+                return sp.base_addr + as<u64>(local_idx) * as<u64>(kPageSize);
             }
-            idx += align_pages;
+            local_idx += align_pages;
         }
         return 0u;
     };
 
-    const u64 first = scan_range(m_next_hint, m_total_pages);
-    if (first != 0u) return first;
-    return scan_range(0u, m_next_hint);
+    // Pass 1: from m_next_hint onward.
+    for (usize s = 0u; s < m_span_count; ++s) {
+        const PhysMemSpan& sp = m_spans[s];
+        const usize sp_end = sp.bit_offset + sp.page_count;
+        if (sp_end <= m_next_hint) continue;
+        const usize limit = as<usize>(span_max_end_idx(sp, count, max_phys_addr));
+        if (limit < count) continue;
+        const usize local_begin = (m_next_hint > sp.bit_offset) ? (m_next_hint - sp.bit_offset) : 0u;
+        const u64 pa = scan_span(sp, local_begin, limit);
+        if (pa != 0u) return pa;
+    }
+
+    // Pass 2: wrap around from beginning.
+    for (usize s = 0u; s < m_span_count; ++s) {
+        const PhysMemSpan& sp = m_spans[s];
+        const usize limit = as<usize>(span_max_end_idx(sp, count, max_phys_addr));
+        if (limit < count) continue;
+        const u64 pa = scan_span(sp, 0u, limit);
+        if (pa != 0u) return pa;
+    }
+    return 0u;
 }
 
 Error PageBitmapAllocator::free_pages(u64 addr, usize count) noexcept {
@@ -170,44 +362,58 @@ Error PageBitmapAllocator::free_pages(u64 addr, usize count) noexcept {
     if (!is_initialized() || count == 0u || (addr & as<u64>(kPageSize - 1u)) != 0u) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
-    if (addr < m_base_addr) {
-        return Error{ErrorCode::OutOfRange, 0};
-    }
-    const u64 rel_bytes = addr - m_base_addr;
-    const usize start_idx = as<usize>(rel_bytes / as<u64>(kPageSize));
-    if (start_idx >= m_total_pages || count > m_total_pages - start_idx) {
-        return Error{ErrorCode::OutOfRange, 0};
-    }
-    for (usize i = 0u; i < count; ++i) {
-        if (!is_page_used(start_idx + i)) {
-            return Error{ErrorCode::InvalidArgument, 0};
+
+    for (usize s = 0u; s < m_span_count; ++s) {
+        const PhysMemSpan& sp = m_spans[s];
+        const u64 sp_bytes = as<u64>(sp.page_count) * as<u64>(kPageSize);
+        if (addr < sp.base_addr || addr - sp.base_addr >= sp_bytes) {
+            continue;
         }
+        const usize local_idx = as<usize>((addr - sp.base_addr) / as<u64>(kPageSize));
+        if (count > sp.page_count - local_idx) {
+            return Error{ErrorCode::OutOfRange, 0};
+        }
+        const usize abs_idx = sp.bit_offset + local_idx;
+        for (usize i = 0u; i < count; ++i) {
+            if (!is_page_used(abs_idx + i)) {
+                return Error{ErrorCode::InvalidArgument, 0};
+            }
+        }
+        for (usize i = 0u; i < count; ++i) {
+            set_page_used(abs_idx + i, false);
+        }
+        m_used_pages -= count;
+        if (abs_idx < m_next_hint) {
+            m_next_hint = abs_idx;
+        }
+        return Error::ok();
     }
-    for (usize i = 0u; i < count; ++i) {
-        set_page_used(start_idx + i, false);
-    }
-    m_used_pages -= count;
-    if (start_idx < m_next_hint) {
-        m_next_hint = start_idx;
-    }
-    return Error::ok();
+
+    return Error{ErrorCode::OutOfRange, 0};
 }
 
 void PageBitmapAllocator::reserve_range(u64 start_addr, u64 size_bytes) noexcept {
     IrqSpinLockGuard guard(m_lock);
     if (!is_initialized() || size_bytes == 0u) return;
-    const u64 pool_end = m_base_addr + as<u64>(m_total_pages) * as<u64>(kPageSize);
-    if (start_addr >= pool_end) return;
-    const u64 req_end = (size_bytes > (Limits<u64>::kMax - start_addr)) ? pool_end : (start_addr + size_bytes);
-    if (req_end <= m_base_addr) return;
-    const u64 clamp_start = align_down_page_u64((start_addr < m_base_addr) ? m_base_addr : start_addr);
-    const u64 clamp_end = align_up_page_u64((req_end > pool_end) ? pool_end : req_end);
-    const usize first_idx = as<usize>((clamp_start - m_base_addr) / as<u64>(kPageSize));
-    const usize last_idx = as<usize>((clamp_end - m_base_addr) / as<u64>(kPageSize));
-    for (usize idx = first_idx; idx < last_idx && idx < m_total_pages; ++idx) {
-        if (!is_page_used(idx)) {
-            set_page_used(idx, true);
-            ++m_used_pages;
+    const u64 req_end = (size_bytes > (Limits<u64>::kMax - start_addr)) ? Limits<u64>::kMax : (start_addr + size_bytes);
+    if (req_end <= start_addr) return;
+
+    for (usize s = 0u; s < m_span_count; ++s) {
+        const PhysMemSpan& sp = m_spans[s];
+        const u64 sp_end = sp.base_addr + as<u64>(sp.page_count) * as<u64>(kPageSize);
+        if (start_addr >= sp_end || req_end <= sp.base_addr) {
+            continue;
+        }
+        const u64 clamp_start = align_down_page_u64((start_addr < sp.base_addr) ? sp.base_addr : start_addr);
+        const u64 clamp_end = align_up_page_u64((req_end > sp_end) ? sp_end : req_end);
+        const usize first_local = as<usize>((clamp_start - sp.base_addr) / as<u64>(kPageSize));
+        const usize last_local = as<usize>((clamp_end - sp.base_addr) / as<u64>(kPageSize));
+        for (usize li = first_local; li < last_local && li < sp.page_count; ++li) {
+            const usize abs_idx = sp.bit_offset + li;
+            if (!is_page_used(abs_idx)) {
+                set_page_used(abs_idx, true);
+                ++m_used_pages;
+            }
         }
     }
 }

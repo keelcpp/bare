@@ -4,6 +4,7 @@
 #include "keel/ref.h"
 #include "keel/result.h"
 #include "keel/static_array.h"
+#include "keel/string.h"
 
 namespace keel::bare {
 
@@ -33,11 +34,17 @@ enum class CpuEnableMethod : u8 {
 // Summary of hardware discovered from a Flattened Device Tree (FDT / DTB blob).
 struct FdtSummary {
     static constexpr usize kMaxRamRanges = 8u;
+    static constexpr usize kMaxReservedRanges = 16u;
     static constexpr usize kMaxVirtioMmio = 32u;
     static constexpr usize kMaxCpus = 64u;
 
+    FixedString<64> root_compatible{};
+
     StaticArray<MemRange, kMaxRamRanges> ram_ranges{};
     usize ram_range_count = 0u;
+
+    StaticArray<MemRange, kMaxReservedRanges> reserved_ranges{};
+    usize reserved_range_count = 0u;
 
     u32 cpu_count = 0u;
     StaticArray<u64, kMaxCpus> cpu_mpidrs{};
@@ -53,6 +60,8 @@ struct FdtSummary {
     PcieAperture pcie_mmio64{};
     u64 gicd_base = 0u;
     u64 gicc_base = 0u;
+    u64 gicv2m_base = 0u;
+    u64 gicv2m_size = 0u;
 
     StaticArray<u64, kMaxVirtioMmio> virtio_mmio_bases{};
     usize virtio_mmio_count = 0u;

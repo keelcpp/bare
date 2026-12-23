@@ -238,6 +238,10 @@ Error irq_disable_line(u32 irq_num) noexcept {
     return Error::ok();
 }
 
+Error irq_configure_spi(u32 /*irq_num*/, bool /*edge_triggered*/, u32 /*target_cpu_id*/) noexcept {
+    return Error::ok();
+}
+
 void x86_64_start_local_timer() noexcept {
     // Periodic mode (bit 17), unmasked, vector 32.
     lapic_write(kLapicLvtTimer, (u32{1} << 17) | kTimerVector);

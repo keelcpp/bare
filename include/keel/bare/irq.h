@@ -19,6 +19,7 @@ bool irq_dispatch(u32 irq_num) noexcept;
 [[nodiscard]] Error irq_init_controller() noexcept;
 [[nodiscard]] Error irq_enable_line(u32 irq_num, u8 priority = 0x80u) noexcept;
 [[nodiscard]] Error irq_disable_line(u32 irq_num) noexcept;
+[[nodiscard]] Error irq_configure_spi(u32 irq_num, bool edge_triggered, u32 target_cpu_id) noexcept;
 
 [[nodiscard]] Error timer_init_periodic(u32 hz) noexcept;
 [[nodiscard]] u64 timer_tick_count() noexcept;

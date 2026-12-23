@@ -6,6 +6,7 @@
 #include "keel/bare/arch.h"
 #include "keel/bare/block_cache.h"
 #include "keel/bare/block_device.h"
+#include "keel/bare/board.h"
 #include "keel/bare/cpu.h"
 #include "keel/bare/crc32.h"
 #include "keel/bare/dma.h"
@@ -3565,6 +3566,409 @@ inline void test_m6_framebuffer_and_usb(PageBitmapAllocator& pages,
 
     keel::println("[PASS] M6.1 FramebufferConsole (keel::font + ramfb/GOP) + xHCI 1.2 + USB Hub + HID + MSC exFAT + CDC-ECM TCP/IP");
 }
+
+struct M71RtCtx {
+    WaitQueue wq{};
+    Atomic<u32> wake_seq{0u};
+    Atomic<u32> target_cpu{0u};
+    Atomic<u32> runs{0u};
+    Atomic<u32> wrong_cpu{0u};
+    Atomic<u64> last_wake_ns{0u};
+    Atomic<u64> max_latency_ns{0u};
+    Atomic<bool> stop{false};
+};
+
+inline void m71_rt_worker(void* arg) noexcept {
+    auto* ctx = static_cast<M71RtCtx*>(arg);
+    const u32 want_cpu = ctx->target_cpu.load(MemoryOrder::Relaxed);
+    u32 seen = 0u;
+    while (!ctx->stop.load(MemoryOrder::Acquire)) {
+        const u64 dl = monotonic_ns() + 50000000ULL;
+        const bool woken = ctx->wq.wait_if_equal(ctx->wake_seq, seen, dl);
+        if (!woken) continue;
+        const u32 cur_seq = ctx->wake_seq.load(MemoryOrder::Acquire);
+        if (cur_seq == seen) continue; // Ignore delayed wake_one() from previous sequence
+        seen = cur_seq;
+        if (ctx->stop.load(MemoryOrder::Acquire)) break;
+        const u64 now = monotonic_ns();
+        const u64 wake_ts = ctx->last_wake_ns.load(MemoryOrder::Acquire);
+        if (wake_ts != 0u && now >= wake_ts) {
+            const u64 lat = now - wake_ts;
+            u64 cur_max = ctx->max_latency_ns.load(MemoryOrder::Relaxed);
+            while (lat > cur_max &&
+                   !ctx->max_latency_ns.compare_exchange_weak(cur_max, lat, MemoryOrder::Relaxed)) {
+            }
+        }
+        if (current_cpu_id() != want_cpu) {
+            ctx->wrong_cpu.fetch_add(1u, MemoryOrder::Relaxed);
+        }
+        ctx->runs.fetch_add(1u, MemoryOrder::Release);
+    }
+}
+
+inline void m71_hog_worker(void* arg) noexcept {
+    auto* stop = static_cast<Atomic<bool>*>(arg);
+    u64 acc = 0u;
+    while (!stop->load(MemoryOrder::Acquire)) {
+        acc = acc * 6364136223846793005ULL + 1442695040888963407ULL;
+        cpu_relax();
+    }
+    keel::discard(acc);
+}
+
+struct M71MsiCtx {
+    XhciController* xhci = nullptr;
+    WaitQueue wq{};
+    Atomic<u32> irq_seq{0u};
+    Atomic<u32> irq_count{0u};
+};
+
+inline void m71_xhci_msi_isr(u32 /*irq_num*/, void* ctx_raw) noexcept {
+    auto* ctx = static_cast<M71MsiCtx*>(ctx_raw);
+    if (!ctx || !ctx->xhci) return;
+    keel::discard(ctx->xhci->ack_pending_irq());
+    ctx->irq_count.fetch_add(1u, MemoryOrder::Relaxed);
+    ctx->irq_seq.fetch_add(1u, MemoryOrder::Release);
+    ctx->wq.wake_one();
+}
+
+struct M71MsiWaiterCtx {
+    M71MsiCtx* msi = nullptr;
+    Atomic<u32> target_cpu{0u};
+    Atomic<bool> woken_by_irq{false};
+    Atomic<bool> affinity_ok{true};
+    Atomic<bool> stop{false};
+};
+
+inline void m71_msi_rt_waiter(void* arg) noexcept {
+    auto* ctx = static_cast<M71MsiWaiterCtx*>(arg);
+    const u32 want_cpu = ctx->target_cpu.load(MemoryOrder::Relaxed);
+    if (current_cpu_id() != want_cpu) {
+        ctx->affinity_ok.store(false, MemoryOrder::Release);
+    }
+    u32 seen = ctx->msi->irq_seq.load(MemoryOrder::Acquire);
+    while (!ctx->stop.load(MemoryOrder::Acquire)) {
+        const u64 dl = monotonic_ns() + 200000000ULL;
+        if (ctx->msi->wq.wait_if_equal(ctx->msi->irq_seq, seen, dl)) {
+            if (current_cpu_id() != want_cpu) {
+                ctx->affinity_ok.store(false, MemoryOrder::Release);
+            }
+            if (ctx->msi->irq_count.load(MemoryOrder::Acquire) > 0u) {
+                ctx->woken_by_irq.store(true, MemoryOrder::Release);
+                break;
+            }
+            seen = ctx->msi->irq_seq.load(MemoryOrder::Acquire);
+        } else {
+            break;
+        }
+    }
+}
+
+struct M71MutexRtCtx {
+    Mutex mu{};
+    Atomic<u32> target_cpu{0u};
+    Atomic<bool> locked_ready{false};
+    Atomic<bool> acquired{false};
+    Atomic<bool> wrong_cpu{false};
+};
+
+inline void m71_mutex_rt_worker(void* arg) noexcept {
+    auto* ctx = static_cast<M71MutexRtCtx*>(arg);
+    const u32 want_cpu = ctx->target_cpu.load(MemoryOrder::Relaxed);
+    ctx->locked_ready.store(true, MemoryOrder::Release);
+    ctx->mu.lock();
+    if (current_cpu_id() != want_cpu) {
+        ctx->wrong_cpu.store(true, MemoryOrder::Release);
+    }
+    ctx->acquired.store(true, MemoryOrder::Release);
+    ctx->mu.unlock();
+}
+
+inline void test_m7_1_realtime_and_msi(PageBitmapAllocator& pages, TestStats& st) {
+    sched_reap_detached();
+    const usize free_pages_before = pages.free_pages();
+    const usize heap_free_before = freestanding_heap_free_bytes();
+
+    // 1. Active BoardProfile + Full RAM Harvesting + DMA32 ceiling.
+    const BoardProfile& board = active_board_profile();
+#if defined(__aarch64__)
+    st.check(board.name == "aarch64-qemu-virt", "m7_1.board_profile_aarch64");
+    st.check(pages.total_pages() > 200000u, "m7_1.full_ram_harvested_aarch64");
+#elif defined(__x86_64__)
+    st.check(board.name == "x86_64-uefi-pc", "m7_1.board_profile_x86_64");
+    st.check(pages.total_pages() > 45000u, "m7_1.full_ram_harvested_x86_64");
+#endif
+    {
+        auto dma32_r = DmaBuffer::alloc(pages, 4u, 1u, 0xFFFFFFFFULL);
+        st.check(dma32_r.is_ok() && (dma32_r.value().phys() + dma32_r.value().size_bytes() - 1ULL) <= 0xFFFFFFFFULL,
+                 "m7_1.dma32_buffer_below_4g");
+    }
+
+    // 2. O(1) Segregated Slab + 16 MiB large page-backed heap stress with exact zero-leak check.
+    {
+        constexpr usize kN = 128u;
+        constexpr usize kSizes[7] = {16u, 32u, 64u, 128u, 256u, 512u, 1024u};
+        void* ptrs[kN]{};
+        usize sizes[kN]{};
+        bool alloc_ok = true;
+        for (usize i = 0u; i < kN; ++i) {
+            const usize sz = kSizes[i % 7u];
+            sizes[i] = sz;
+            ptrs[i] = default_allocator()->try_alloc_bytes(sz, sz);
+            if (!ptrs[i] || (reinterpret_cast<usize>(ptrs[i]) & (sz - 1u)) != 0u) {
+                alloc_ok = false;
+            } else {
+                mem_set(ptrs[i], as<u8>(i & 0xFFu), sz);
+            }
+        }
+        // Assert small slab and large allocations both live in canonical Higher-Half HHDM.
+        bool hhdm_ok = true;
+        for (usize i = 0u; i < kN; ++i) {
+            if (!ptrs[i] || reinterpret_cast<u64>(ptrs[i]) < kHhdmOffset) {
+                hhdm_ok = false;
+            }
+        }
+        // Large 16 MiB allocation (exceeds the old 8 MiB fixed heap!).
+        constexpr usize kLargeBytes = 16u * 1024u * 1024u;
+        void* big = default_allocator()->try_alloc_bytes(kLargeBytes, 4096u);
+        st.check(big != nullptr && (reinterpret_cast<usize>(big) & 4095u) == 0u &&
+                     reinterpret_cast<u64>(big) >= kHhdmOffset,
+                 "m7_1.slab_large_16m_alloc");
+        if (big) {
+            static_cast<u8*>(big)[0] = 0x5Au;
+            static_cast<u8*>(big)[kLargeBytes - 1u] = 0xA5u;
+            st.check(static_cast<u8*>(big)[0] == 0x5Au &&
+                         static_cast<u8*>(big)[kLargeBytes - 1u] == 0xA5u,
+                     "m7_1.slab_large_16m_rw");
+            default_allocator()->free_bytes(big, kLargeBytes, 4096u);
+        }
+        // O(1) in-place realloc inside slab class (17 -> 32 B returns exact same pointer)
+        // and cross-class growth (32 -> 256 B preserves payload).
+        void* rp = default_allocator()->try_alloc_bytes(17u, 8u);
+        bool realloc_ok = (rp != nullptr && reinterpret_cast<u64>(rp) >= kHhdmOffset);
+        if (rp) {
+            mem_set(rp, 0x3Cu, 17u);
+            void* rp_same = default_allocator()->realloc_bytes(rp, 17u, 32u, 8u);
+            realloc_ok = realloc_ok && (rp_same == rp);
+            void* rp_big = default_allocator()->realloc_bytes(rp_same, 32u, 256u, 8u);
+            realloc_ok = realloc_ok && (rp_big != nullptr);
+            if (rp_big) {
+                const auto* rb = static_cast<const u8*>(rp_big);
+                for (usize k = 0u; k < 17u; ++k) {
+                    if (rb[k] != 0x3Cu) realloc_ok = false;
+                }
+                default_allocator()->free_bytes(rp_big, 256u, 8u);
+            }
+        }
+        st.check(hhdm_ok && realloc_ok, "m7_1.slab_hhdm_and_inplace_realloc");
+        bool content_ok = true;
+        for (usize i = 0u; i < kN; ++i) {
+            if (ptrs[i]) {
+                const auto* b = static_cast<const u8*>(ptrs[i]);
+                if (b[0] != as<u8>(i & 0xFFu) || b[sizes[i] - 1u] != as<u8>(i & 0xFFu)) {
+                    content_ok = false;
+                }
+            }
+        }
+        // Free in interleaved order to exercise slab partial/full/empty transitions.
+        for (usize i = 0u; i < kN; i += 2u) {
+            if (ptrs[i]) default_allocator()->free_bytes(ptrs[i], sizes[i], sizes[i]);
+        }
+        for (usize i = 1u; i < kN; i += 2u) {
+            if (ptrs[i]) default_allocator()->free_bytes(ptrs[i], sizes[i], sizes[i]);
+        }
+        st.check(alloc_ok && content_ok, "m7_1.slab_all_classes_aligned_and_intact");
+    }
+
+    // 3. Real-Time SMP Scheduler: priority preemption + strict single-core CPU affinity under load.
+    const u32 online = online_cpu_count();
+    const u32 rt_cpu = (online > 1u) ? 1u : 0u;
+    {
+        M71RtCtx rt_ctx{};
+        rt_ctx.target_cpu.store(rt_cpu, MemoryOrder::Relaxed);
+        Atomic<bool> hog_stop{false};
+
+        u64 hog_handles[2]{};
+        usize hog_count = 0u;
+        for (usize i = 0u; i < 2u; ++i) {
+            SchedThreadOptions hopts{};
+            hopts.name = "m71_hog";
+            hopts.stack_pages = 8u;
+            hopts.priority = SchedPriority::Normal;
+            hopts.cpu_affinity_mask = u64{1} << rt_cpu;
+            auto hr = sched_spawn_thread_ex(&m71_hog_worker, &hog_stop, hopts);
+            if (hr.is_ok()) hog_handles[hog_count++] = hr.value();
+        }
+
+        SchedThreadOptions rtopts{};
+        rtopts.name = "m71_rt";
+        rtopts.stack_pages = 16u;
+        rtopts.priority = SchedPriority::RealTime;
+        rtopts.cpu_affinity_mask = u64{1} << rt_cpu;
+        auto rr = sched_spawn_thread_ex(&m71_rt_worker, &rt_ctx, rtopts);
+        st.check(rr.is_ok(), "m7_1.rt_thread_spawn");
+        if (rr.is_ok()) {
+            sched_sleep_ns(2000000ULL);
+            constexpr u32 kPings = 8u;
+            for (u32 p = 0u; p < kPings; ++p) {
+                rt_ctx.last_wake_ns.store(monotonic_ns(), MemoryOrder::Release);
+                rt_ctx.wake_seq.fetch_add(1u, MemoryOrder::Release);
+                rt_ctx.wq.wake_one();
+                const u64 dl = monotonic_ns() + 50000000ULL;
+                while (rt_ctx.runs.load(MemoryOrder::Acquire) < p + 1u && monotonic_ns() < dl) {
+                    sched_yield();
+                }
+            }
+            rt_ctx.stop.store(true, MemoryOrder::Release);
+            rt_ctx.wake_seq.fetch_add(1u, MemoryOrder::Release);
+            rt_ctx.wq.wake_all();
+            keel::discard(sched_join_thread(rr.value()));
+
+            keel::println("[M7.1] RT affinity cpu={} runs={}/{} wrong_cpu={} max_lat_us={}",
+                          rt_cpu, rt_ctx.runs.load(MemoryOrder::Acquire), kPings,
+                          rt_ctx.wrong_cpu.load(MemoryOrder::Acquire),
+                          rt_ctx.max_latency_ns.load(MemoryOrder::Acquire) / 1000ULL);
+            st.check(rt_ctx.runs.load(MemoryOrder::Acquire) == kPings &&
+                         rt_ctx.wrong_cpu.load(MemoryOrder::Acquire) == 0u,
+                     "m7_1.rt_priority_and_affinity_ok");
+        }
+        // Also verify keel::Mutex::unlock() respects RT priority & CPU affinity.
+        {
+            M71MutexRtCtx mctx{};
+            mctx.target_cpu.store(rt_cpu, MemoryOrder::Relaxed);
+            mctx.mu.lock();
+            SchedThreadOptions mopts{};
+            mopts.name = "m71_mu_rt";
+            mopts.stack_pages = 16u;
+            mopts.priority = SchedPriority::RealTime;
+            mopts.cpu_affinity_mask = u64{1} << rt_cpu;
+            auto mr = sched_spawn_thread_ex(&m71_mutex_rt_worker, &mctx, mopts);
+            st.check(mr.is_ok(), "m7_1.rt_mutex_spawn");
+            if (mr.is_ok()) {
+                const u64 ready_dl = monotonic_ns() + 50000000ULL;
+                while (!mctx.locked_ready.load(MemoryOrder::Acquire) && monotonic_ns() < ready_dl) {
+                    sched_yield();
+                }
+                sched_sleep_ns(2000000ULL);
+                mctx.mu.unlock();
+                keel::discard(sched_join_thread(mr.value()));
+                st.check(mctx.acquired.load(MemoryOrder::Acquire) &&
+                             !mctx.wrong_cpu.load(MemoryOrder::Acquire),
+                         "m7_1.rt_mutex_wakeup_affinity_ok");
+            } else {
+                mctx.mu.unlock();
+            }
+        }
+        hog_stop.store(true, MemoryOrder::Release);
+        for (usize i = 0u; i < hog_count; ++i) {
+            keel::discard(sched_join_thread(hog_handles[i]));
+        }
+    }
+
+    // 4. Live hardware PCIe MSI/MSI-X delivery (qemu-xhci -> GICv2m/LAPIC -> ISR -> WaitQueue -> RT thread).
+    {
+        PcieBus pci;
+        bool pci_ok = false;
+        void* ecam_virt = nullptr;
+        usize ecam_bytes = 0u;
+#if defined(__aarch64__)
+        const FdtSummary& fdt = aarch64_fdt_summary();
+        if (fdt.pcie_ecam_base != 0u && fdt.pcie_ecam_size != 0u) {
+            ecam_bytes = 0x1000000u;
+            auto ecam_r = mmu_map_mmio(fdt.pcie_ecam_base, ecam_bytes);
+            if (ecam_r.is_ok()) {
+                ecam_virt = ecam_r.value();
+                pci_ok = pci.init_ecam(ecam_virt, 0u, 15u, fdt.pcie_mmio32, fdt.pcie_mmio64).is_ok() &&
+                         pci.enumerate().is_ok();
+            }
+        }
+#elif defined(__x86_64__)
+        const AcpiInfo& acpi = x86_64_acpi_info();
+        if (acpi.pcie_ecam_phys != 0u) {
+            const usize bus_cnt = as<usize>(as<u32>(acpi.pcie_bus_end - acpi.pcie_bus_start) + 1u);
+            ecam_bytes = bus_cnt * (1024u * 1024u);
+            auto ecam_r = mmu_map_mmio(acpi.pcie_ecam_phys, ecam_bytes);
+            if (ecam_r.is_ok()) {
+                ecam_virt = ecam_r.value();
+                pci_ok = pci.init_ecam(ecam_virt, acpi.pcie_bus_start, acpi.pcie_bus_end).is_ok() &&
+                         pci.enumerate().is_ok();
+            }
+        }
+#endif
+        const PcieDeviceInfo* xhci_dev = pci_ok ? pci.find_by_class(0x0Cu, 0x03u, 0x30u) : nullptr;
+        st.check(xhci_dev != nullptr, "m7_1.msi_find_xhci");
+        if (xhci_dev) {
+            XhciController xhci;
+            M71MsiCtx msi_ctx{};
+            msi_ctx.xhci = &xhci;
+            PcieMsiHandle msi_handle{};
+            // Arm hardware MSI/MSI-X vector before starting xHCI (matches real PCIe driver sequence).
+            pci.enable_bus_master_mmio(xhci_dev->bdf);
+            const Error merr = pci.enable_msi_or_msix(*xhci_dev, &m71_xhci_msi_isr, &msi_ctx, rt_cpu, msi_handle);
+            st.check(merr.is_ok() && msi_handle.active, "m7_1.msi_enable_hw");
+            if (merr.is_ok() && msi_handle.active) {
+                const Error xerr = xhci.init_pci(pages, pci, *xhci_dev);
+                st.check(xerr.is_ok(), "m7_1.msi_xhci_init");
+                if (xerr.is_ok()) {
+                    // Drain any initial Port Status Change events and re-arm IMAN.IP.
+                    xhci.poll_events();
+                    keel::discard(xhci.ack_pending_irq());
+
+                    M71MsiWaiterCtx wctx{};
+                    wctx.msi = &msi_ctx;
+                    wctx.target_cpu.store(rt_cpu, MemoryOrder::Relaxed);
+                    SchedThreadOptions wopts{};
+                    wopts.name = "m71_msi_rt";
+                    wopts.stack_pages = 16u;
+                    wopts.priority = SchedPriority::RealTime;
+                    wopts.cpu_affinity_mask = u64{1} << rt_cpu;
+                    auto wr = sched_spawn_thread_ex(&m71_msi_rt_waiter, &wctx, wopts);
+                    st.check(wr.is_ok(), "m7_1.msi_waiter_spawn");
+                    if (wr.is_ok()) {
+                        sched_sleep_ns(2000000ULL);
+                        for (u32 c = 0u; c < 3u; ++c) {
+                            auto cmd_r = xhci.submit_noop_command();
+                            st.check(cmd_r.is_ok(), "m7_1.msi_submit_noop");
+                            sched_sleep_ns(5000000ULL);
+                            xhci.poll_events();
+                            keel::discard(xhci.ack_pending_irq());
+                        }
+                        wctx.stop.store(true, MemoryOrder::Release);
+                        msi_ctx.wq.wake_all();
+                        keel::discard(sched_join_thread(wr.value()));
+
+                        keel::println("[M7.1] Hardware PCIe {} irq={} target_cpu={} count={} woken_rt={} aff_ok={} cap_ctrl=0x{:x} cmd=0x{:x}",
+                                      (msi_handle.cap_id == kPciCapIdMsix) ? "MSI-X" : "MSI",
+                                      msi_handle.irq_num, rt_cpu,
+                                      msi_ctx.irq_count.load(MemoryOrder::Acquire),
+                                      wctx.woken_by_irq.load(MemoryOrder::Acquire) ? "yes" : "no",
+                                      wctx.affinity_ok.load(MemoryOrder::Acquire) ? "yes" : "no",
+                                      pci.read_cfg16(xhci_dev->bdf, as<u16>(msi_handle.cap_offset + 2u)),
+                                      pci.read_cfg16(xhci_dev->bdf, 0x04u));
+                        st.check(msi_ctx.irq_count.load(MemoryOrder::Acquire) >= 1u &&
+                                     wctx.woken_by_irq.load(MemoryOrder::Acquire) &&
+                                     wctx.affinity_ok.load(MemoryOrder::Acquire),
+                                 "m7_1.hw_msi_to_rt_thread_ok");
+                    }
+                    xhci.shutdown();
+                }
+                pci.disable_msi_or_msix(msi_handle);
+            }
+        }
+        if (ecam_virt) {
+            mmu_unmap_mmio(ecam_virt, ecam_bytes);
+        }
+    }
+
+    sched_reap_detached();
+    const usize free_pages_after = pages.free_pages();
+    const usize heap_free_after = freestanding_heap_free_bytes();
+    st.check(free_pages_after == free_pages_before, "m7_1.zero_page_leaks");
+    st.check(heap_free_after == heap_free_before, "m7_1.zero_heap_leaks");
+
+    keel::println("[PASS] M7.1 BoardProfile + Full RAM ({}MiB) + O(1) Slab Heap + RT SMP Affinity + Live PCIe MSI/MSI-X",
+                  (pages.total_pages() * kPageSize) / (1024u * 1024u));
+}
 #endif
 
 inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
@@ -3601,6 +4005,7 @@ inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     test_hardware_disks_and_keel_fs_pal(pages, st);
     test_hardware_net_and_ftp_pal(pages, st);
     test_m6_framebuffer_and_usb(pages, fb, st);
+    test_m7_1_realtime_and_msi(pages, st);
     const u64 t1 = monotonic_ticks();
     st.check(t1 >= t0, "clock.monotonic");
     st.check(freq > 0u, "clock.calibrated_freq");

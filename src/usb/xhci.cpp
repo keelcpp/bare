@@ -618,7 +618,7 @@ void XhciController::poll_events_locked() noexcept {
         progressed = true;
     }
 
-    if (progressed) {
+    if (progressed || (rt_read32(kRtIr0Erdp) & (1u << 3)) != 0u) {
         const u64 deq_phys = m_evt_ring_dma.phys() +
                              as<u64>(m_evt_deq_idx) * as<u64>(sizeof(XhciTrb));
         rt_write64(kRtIr0Erdp, deq_phys | (1ULL << 3)); // Clear EHB
@@ -631,6 +631,34 @@ void XhciController::poll_events() noexcept {
     IrqSpinLockGuard guard(m_lock);
     if (!m_initialized) return;
     poll_events_locked();
+}
+
+bool XhciController::ack_pending_irq() noexcept {
+    if (!m_bar0) return false;
+    const u32 sts = op_read32(kOpUsbSts);
+    const u32 iman = rt_read32(kRtIr0Iman);
+    const bool pending = ((sts & kStsEint) != 0u) || ((iman & 1u) != 0u);
+    if ((sts & kStsEint) != 0u) {
+        op_write32(kOpUsbSts, kStsEint);
+    }
+    if ((iman & 1u) != 0u) {
+        rt_write32(kRtIr0Iman, (iman & ~1u) | 0x3u); // RW1C IP while keeping IE=1
+    }
+    return pending;
+}
+
+Result<u64> XhciController::submit_noop_command() noexcept {
+    IrqSpinLockGuard guard(m_lock);
+    if (!m_initialized) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    m_cmd_done = false;
+    m_cmd_cc = 0u;
+    m_cmd_slot_id = 0u;
+    const u64 trb_phys = m_cmd_ring.enqueue(0u, 0u, as<u32>(kTrbCmdNoop) << 10);
+    m_cmd_expected_phys = trb_phys;
+    ring_doorbell(0u, 0u);
+    return trb_phys;
 }
 
 Error XhciController::send_command_locked(u64 param,

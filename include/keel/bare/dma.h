@@ -78,7 +78,8 @@ public:
 
     [[nodiscard]] static Result<DmaBuffer> alloc(PageBitmapAllocator& pool,
                                                  usize page_count,
-                                                 usize align_pages = 1u) noexcept;
+                                                 usize align_pages = 1u,
+                                                 u64 max_phys_addr = 0u) noexcept;
 
     void reset() noexcept;
 

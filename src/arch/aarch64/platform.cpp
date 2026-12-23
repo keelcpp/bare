@@ -1,4 +1,5 @@
 #include "keel/bare/arch.h"
+#include "keel/bare/board.h"
 #include "keel/bare/cpu.h"
 #include "keel/bare/fdt.h"
 #include "keel/bare/framebuffer.h"
@@ -18,6 +19,7 @@
 
 namespace keel::bare {
 void freestanding_init_heap(void* base, usize size_bytes) noexcept;
+void freestanding_bind_page_allocator(PageBitmapAllocator& pages) noexcept;
 Error aarch64_init_mmu(PageBitmapAllocator& pages, ArrayRef<MemRange> ram_ranges) noexcept;
 Error aarch64_map_mmio_2m_range(u64 phys_addr, u64 size_bytes) noexcept;
 bool aarch64_try_recover_fault_probe(u64 esr, u64 far, u64& elr) noexcept;
@@ -27,6 +29,7 @@ const FdtSummary& aarch64_fdt_summary() noexcept;
 
 extern "C" {
 using InitFn = void (*)();
+extern keel::u8 __image_start[];
 extern keel::u8 __heap_start[];
 extern InitFn __init_array_start[];
 extern InitFn __init_array_end[];
@@ -42,8 +45,7 @@ constexpr u64 kDefaultPl011Phys = 0x09000000ULL;
 constinit u64 g_pl011_phys = kDefaultPl011Phys;
 
 constexpr usize kBootHeapBytes = 8u * 1024u * 1024u;
-constexpr usize kBootPoolPages = 8192u; // 32 MiB physical page pool
-constexpr usize kBootBitmapWords = PageBitmapAllocator::required_bitmap_words(kBootPoolPages);
+constexpr usize kBootBitmapWords = 65536u; // 512 KiB .bss -> manages up to 16 GiB of 4 KiB pages
 
 alignas(64) u64 g_boot_bitmap[kBootBitmapWords]{};
 constinit PageBitmapAllocator g_boot_pages{};
@@ -467,29 +469,45 @@ extern "C" void bare_aarch64_entry(keel::u64 dtb_phys) noexcept {
         total_ram_bytes += ram_slice[i].size;
     }
 
-    // 2. Initialize early heap and physical page pool, skipping over DTB if it overlaps.
+    // 2. Initialize early heap and harvest all usable physical RAM spans from FDT.
     keel::u64 heap_addr = keel::bare::align_up_page_u64(reinterpret_cast<keel::u64>(__heap_start));
-    const keel::u64 total_boot_bytes = keel::as<keel::u64>(keel::bare::kBootHeapBytes) +
-                                       keel::as<keel::u64>(keel::bare::kBootPoolPages) *
-                                           keel::as<keel::u64>(keel::bare::kPageSize);
     if (dtb_phys != 0u && dtb_size > 0u) {
         const keel::u64 dtb_end = keel::bare::align_up_page_u64(dtb_phys + keel::as<keel::u64>(dtb_size));
-        if (heap_addr < dtb_end && dtb_phys < heap_addr + total_boot_bytes) {
+        if (heap_addr < dtb_end && dtb_phys < heap_addr + keel::as<keel::u64>(keel::bare::kBootHeapBytes)) {
             heap_addr = dtb_end;
         }
     }
     keel::bare::freestanding_init_heap(reinterpret_cast<void*>(keel::as<keel::usize>(heap_addr)),
                                        keel::bare::kBootHeapBytes);
 
-    const keel::u64 pool_addr = heap_addr + keel::as<keel::u64>(keel::bare::kBootHeapBytes);
-    const keel::Error err = keel::bare::g_boot_pages.init(
-        pool_addr,
-        keel::bare::kBootPoolPages,
+    keel::StaticArray<keel::bare::PhysRange, keel::bare::FdtSummary::kMaxRamRanges> phys_spans{};
+    keel::usize span_n = 0u;
+    for (keel::usize i = 0u; i < ram_slice.size() && span_n < phys_spans.size(); ++i) {
+        if (ram_slice[i].size > 0u) {
+            phys_spans[span_n++] = keel::bare::PhysRange{ram_slice[i].base, ram_slice[i].size};
+        }
+    }
+    const keel::Error err = keel::bare::g_boot_pages.init_spans(
+        keel::ArrayRef<keel::bare::PhysRange>(phys_spans.data(), span_n),
         keel::MutArrayRef<keel::u64>(keel::bare::g_boot_bitmap, keel::bare::kBootBitmapWords)
     );
     if (err.is_err()) {
         keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize boot PageBitmapAllocator\n");
         keel::bare::qemu_exit(false);
+    }
+
+    // Reserve kernel image, .bss, early stack, early heap, DTB blob, and FDT reserved ranges.
+    const keel::u64 img_start = reinterpret_cast<keel::u64>(__image_start);
+    const keel::u64 boot_end = heap_addr + keel::as<keel::u64>(keel::bare::kBootHeapBytes);
+    if (boot_end > img_start) {
+        keel::bare::g_boot_pages.reserve_range(img_start, boot_end - img_start);
+    }
+    if (dtb_phys != 0u && dtb_size > 0u) {
+        keel::bare::g_boot_pages.reserve_range(dtb_phys, keel::as<keel::u64>(dtb_size));
+    }
+    for (keel::usize i = 0u; i < keel::bare::g_fdt_summary.reserved_range_count; ++i) {
+        const auto& rsv = keel::bare::g_fdt_summary.reserved_ranges[i];
+        keel::bare::g_boot_pages.reserve_range(rsv.base, rsv.size);
     }
 
     // 3. Switch from bootstrap block tables to fine-grained Higher-Half 4-level MMU (W^X + HHDM + Null trap).
@@ -498,6 +516,7 @@ extern "C" void bare_aarch64_entry(keel::u64 dtb_phys) noexcept {
         keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize AArch64 4-level MMU\n");
         keel::bare::qemu_exit(false);
     }
+    keel::bare::freestanding_bind_page_allocator(keel::bare::g_boot_pages);
     if (keel::bare::g_fdt_summary.pcie_ecam_base != 0u && keel::bare::g_fdt_summary.pcie_ecam_size != 0u) {
         keel::discard(keel::bare::aarch64_map_mmio_2m_range(
             keel::bare::g_fdt_summary.pcie_ecam_base,
@@ -518,12 +537,13 @@ extern "C" void bare_aarch64_entry(keel::u64 dtb_phys) noexcept {
     // 5. Run global C++ constructors after heap, page pool, MMU, CpuLocal, and TLS are live.
     keel::bare::run_global_constructors();
 
-    // 6. Initialize GICv2 and start 1000 Hz periodic virtual timer interrupts.
+    // 6. Initialize GICv2, select active BoardProfile, and start 1000 Hz periodic virtual timer interrupts.
     const keel::Error irq_err = keel::bare::irq_init_controller();
     if (irq_err.is_err()) {
         keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize GICv2\n");
         keel::bare::qemu_exit(false);
     }
+    const keel::bare::BoardProfile& board = keel::bare::select_board_for_fdt(keel::bare::g_fdt_summary);
     const keel::Error tmr_err = keel::bare::timer_init_periodic(1000u);
     if (tmr_err.is_err()) {
         keel::bare::console_write("[KEEL-BARE] FATAL: failed to start ARM Generic Timer\n");
@@ -559,16 +579,19 @@ extern "C" void bare_aarch64_entry(keel::u64 dtb_phys) noexcept {
         has_ramfb = fb_err.is_ok();
     }
 
-    keel::println("[KEEL-BARE] FDT: ram={}MiB cpus={} online_cpus={} pl011=0x{:x} fw_cfg=0x{:x} ramfb={} gicd=0x{:x} pcie_ecam=0x{:x} virtio_mmio={}",
+    keel::println("[KEEL-BARE] FDT: board={} ram={}MiB pool_pages={} spans={} cpus={} online_cpus={} pl011=0x{:x} fw_cfg=0x{:x} gicd=0x{:x} gicv2m=0x{:x} pcie_ecam=0x{:x} rsv={}",
+                  board.name,
                   total_ram_bytes / (1024ULL * 1024ULL),
+                  keel::bare::g_boot_pages.total_pages(),
+                  keel::bare::g_boot_pages.span_count(),
                   keel::bare::g_fdt_summary.cpu_count,
                   online_cpus,
                   keel::bare::g_fdt_summary.pl011_base,
                   keel::bare::g_fdt_summary.fw_cfg_base,
-                  has_ramfb ? "yes" : "no",
                   keel::bare::g_fdt_summary.gicd_base,
+                  keel::bare::g_fdt_summary.gicv2m_base,
                   keel::bare::g_fdt_summary.pcie_ecam_base,
-                  keel::bare::g_fdt_summary.virtio_mmio_count);
+                  keel::bare::g_fdt_summary.reserved_range_count);
 
     const keel::i32 rc = bare_kernel_main(keel::bare::g_boot_pages, has_ramfb ? &keel::bare::g_fb_info : nullptr);
     keel::bare::qemu_exit(rc == 0);

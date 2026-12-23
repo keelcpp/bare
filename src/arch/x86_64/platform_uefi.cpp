@@ -1,5 +1,6 @@
 #include "keel/bare/acpi.h"
 #include "keel/bare/arch.h"
+#include "keel/bare/board.h"
 #include "keel/bare/cpu.h"
 #include "keel/bare/framebuffer.h"
 #include "keel/bare/irq.h"
@@ -17,6 +18,7 @@
 
 namespace keel::bare {
 void freestanding_init_heap(void* base, usize size_bytes) noexcept;
+void freestanding_bind_page_allocator(PageBitmapAllocator& pages) noexcept;
 void x86_64_init_gdt_idt() noexcept;
 const AcpiInfo& x86_64_acpi_info() noexcept;
 } // namespace keel::bare
@@ -48,6 +50,14 @@ constexpr EfiStatus kEfiSuccess = 0u;
 constexpr u32 kAllocateAnyPages = 0u;
 constexpr u32 kAllocateMaxAddress = 1u;
 constexpr u32 kEfiLoaderData = 2u;
+
+[[nodiscard]] constexpr bool is_harvestable_ram_type(u32 type) noexcept {
+    // Strictly harvest free conventional RAM and reclaimed UEFI Boot Services memory.
+    // NEVER harvest EfiLoaderCode/Data, EfiACPIReclaimMemory, EfiACPIMemoryNVS, or RuntimeServices*.
+    return type == 3u /* EfiBootServicesCode */ ||
+           type == 4u /* EfiBootServicesData */ ||
+           type == 7u /* EfiConventionalMemory */;
+}
 
 [[nodiscard]] constexpr bool is_usable_ram_type(u32 type) noexcept {
     switch (type) {
@@ -344,11 +354,11 @@ bool try_rdrand64(u64& out) noexcept {
 }
 
 constexpr usize kBootHeapBytes = 8u * 1024u * 1024u;
-constexpr usize kBootPoolPages = 8192u; // 32 MiB physical page pool
-constexpr usize kTotalAllocPages = (kBootHeapBytes / kPageSize) + kBootPoolPages;
-constexpr usize kBootBitmapWords = PageBitmapAllocator::required_bitmap_words(kBootPoolPages);
+constexpr usize kBootHeapPages = kBootHeapBytes / kPageSize;
+constexpr usize kBootBitmapWords = 65536u; // 512 KiB .bss -> manages up to 16 GiB of 4 KiB pages
 
 alignas(64) u64 g_boot_bitmap[kBootBitmapWords]{};
+alignas(64) PhysRange g_harvested_ranges[PageBitmapAllocator::kMaxRawRanges]{};
 alignas(16) u8 g_mem_map_buf[32768]{};
 constinit PageBitmapAllocator g_boot_pages{};
 
@@ -472,17 +482,17 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         }
     }
 
-    // 4. Allocate contiguous physical region (< 4 GiB so PML4 fits 32-bit CR3 in AP trampoline)
-    //    for early heap + PageBitmapAllocator, plus a 4 KiB AP trampoline page below 640 KiB.
+    // 4. Allocate contiguous physical region (< 4 GiB) for the 8 MiB early bootstrap slab pool,
+    //    plus a 4 KiB AP trampoline page below 640 KiB.
     keel::bare::EfiPhysicalAddress alloc_base = 0xFFFFFFFFULL;
     if (bs->allocate_pages(keel::bare::kAllocateMaxAddress,
                            keel::bare::kEfiLoaderData,
-                           keel::bare::kTotalAllocPages,
+                           keel::bare::kBootHeapPages,
                            &alloc_base) != keel::bare::kEfiSuccess) {
         alloc_base = 0u;
         if (bs->allocate_pages(keel::bare::kAllocateAnyPages,
                                keel::bare::kEfiLoaderData,
-                               keel::bare::kTotalAllocPages,
+                               keel::bare::kBootHeapPages,
                                &alloc_base) != keel::bare::kEfiSuccess) {
             keel::bare::console_write("[KEEL-BARE] FATAL: UEFI AllocatePages failed\n");
             keel::bare::qemu_exit(false);
@@ -546,18 +556,64 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
     // Initialize BSP CpuLocal (IA32_GS_BASE / IA32_KERNEL_GS_BASE) right after segment reloads.
     keel::bare::cpu_init_bsp(0u);
 
-    // 6. Initialize early freestanding heap and physical page pool.
+    // 6. Initialize early freestanding heap and harvest all usable physical RAM spans >= 1 MiB.
     keel::bare::freestanding_init_heap(reinterpret_cast<void*>(keel::as<keel::usize>(alloc_base)),
                                        keel::bare::kBootHeapBytes);
-    const keel::u64 pool_base = alloc_base + keel::as<keel::u64>(keel::bare::kBootHeapBytes);
-    const keel::Error err = keel::bare::g_boot_pages.init(
-        pool_base,
-        keel::bare::kBootPoolPages,
+
+    keel::usize harvest_count = 0u;
+    constexpr keel::u64 kMinHarvestPhys = 0x100000ULL; // Keep low 1 MiB BIOS/AP trampoline untouched
+    for (keel::usize i = 0u; i < map_entries; ++i) {
+        auto* desc = reinterpret_cast<const keel::bare::EfiMemoryDescriptor*>(
+            keel::bare::g_mem_map_buf + i * map_desc_size
+        );
+        if (!keel::bare::is_harvestable_ram_type(desc->type) || desc->number_of_pages == 0u) {
+            continue;
+        }
+        keel::u64 d_start = desc->physical_start;
+        const keel::u64 d_bytes = desc->number_of_pages * 4096ULL;
+        const keel::u64 d_end = (d_bytes > keel::Limits<keel::u64>::kMax - d_start)
+                                    ? keel::Limits<keel::u64>::kMax
+                                    : (d_start + d_bytes);
+        if (d_end <= kMinHarvestPhys) continue;
+        if (d_start < kMinHarvestPhys) d_start = kMinHarvestPhys;
+        const keel::u64 seg_size = d_end - d_start;
+        if (seg_size == 0u) continue;
+        if (harvest_count < keel::bare::PageBitmapAllocator::kMaxRawRanges) {
+            keel::bare::g_harvested_ranges[harvest_count++] = keel::bare::PhysRange{d_start, seg_size};
+        } else {
+            keel::usize min_idx = 0u;
+            for (keel::usize j = 1u; j < keel::bare::PageBitmapAllocator::kMaxRawRanges; ++j) {
+                if (keel::bare::g_harvested_ranges[j].size < keel::bare::g_harvested_ranges[min_idx].size) min_idx = j;
+            }
+            if (seg_size > keel::bare::g_harvested_ranges[min_idx].size) {
+                keel::bare::g_harvested_ranges[min_idx] = keel::bare::PhysRange{d_start, seg_size};
+            }
+        }
+    }
+
+    const keel::Error err = keel::bare::g_boot_pages.init_spans(
+        keel::ArrayRef<keel::bare::PhysRange>(keel::bare::g_harvested_ranges, harvest_count),
         keel::MutArrayRef<keel::u64>(keel::bare::g_boot_bitmap, keel::bare::kBootBitmapWords)
     );
     if (err.is_err()) {
         keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize boot PageBitmapAllocator\n");
         keel::bare::qemu_exit(false);
+    }
+
+    // Defensively reserve low 1 MiB, early heap, PE image, AP trampoline, and live BSP UEFI stack.
+    keel::bare::g_boot_pages.reserve_range(0u, kMinHarvestPhys);
+    keel::bare::g_boot_pages.reserve_range(alloc_base, keel::as<keel::u64>(keel::bare::kBootHeapBytes));
+    if (kernel_pe.image_base != 0u && kernel_pe.image_size > 0u) {
+        keel::bare::g_boot_pages.reserve_range(kernel_pe.image_base, kernel_pe.image_size);
+    }
+    if (tramp_phys != 0u) {
+        keel::bare::g_boot_pages.reserve_range(tramp_phys, keel::bare::kPageSize);
+    }
+    {
+        keel::u64 cur_rsp = 0u;
+        asm volatile("mov %%rsp, %0" : "=r"(cur_rsp));
+        const keel::u64 stack_guard_lo = (cur_rsp > (256ULL * 1024ULL)) ? (cur_rsp - 256ULL * 1024ULL) : 0u;
+        keel::bare::g_boot_pages.reserve_range(stack_guard_lo, 512ULL * 1024ULL);
     }
 
     // 7. Switch to 4-level Higher-Half MMU (UEFI-accurate MMIO UC + HHDM + PE W^X + Null trap + CR0.WP + PAT WC).
@@ -576,6 +632,7 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize x86_64 4-level MMU\n");
         keel::bare::qemu_exit(false);
     }
+    keel::bare::freestanding_bind_page_allocator(keel::bare::g_boot_pages);
 
     // 8. Initialize BSP hardware TLS (%gs:0x58 + IA32_FS_BASE) before global C++ constructors.
     const keel::Error tls_err = keel::bare::tls_init_early_bsp();
@@ -616,12 +673,13 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
     }
     keel::bare::calibrate_tsc_freq();
 
-    // 10. Initialize Local APIC (disable legacy 8259 PIC) and start 1000 Hz periodic timer IRQs.
+    // 10. Initialize Local APIC (disable legacy 8259 PIC), select BoardProfile, and start 1000 Hz periodic timer.
     const keel::Error irq_err = keel::bare::irq_init_controller();
     if (irq_err.is_err()) {
         keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize Local APIC\n");
         keel::bare::qemu_exit(false);
     }
+    const keel::bare::BoardProfile& board = keel::bare::select_board_for_acpi(keel::bare::g_acpi_info);
     const keel::Error tmr_err = keel::bare::timer_init_periodic(1000u);
     if (tmr_err.is_err()) {
         keel::bare::console_write("[KEEL-BARE] FATAL: failed to start LAPIC timer\n");
@@ -643,9 +701,12 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
     keel::bare::kmod_init(keel::bare::g_boot_pages);
     keel::bare::process_subsystem_init(keel::bare::g_boot_pages);
 
-    keel::println("[KEEL-BARE] ExitBootServices ok: map_entries={} ram_mib={} gop={}",
+    keel::println("[KEEL-BARE] ExitBootServices ok: board={} map_entries={} ram_mib={} pool_pages={} spans={} gop={}",
+                  board.name,
                   map_entries,
                   usable_ram_bytes / (1024ULL * 1024ULL),
+                  keel::bare::g_boot_pages.total_pages(),
+                  keel::bare::g_boot_pages.span_count(),
                   has_gop ? "yes" : "no");
     keel::println("[KEEL-BARE] ACPI: cpus={} online_cpus={} lapic=0x{:x} ecam=0x{:x} hpet=0x{:x} tsc_hz={}",
                   keel::bare::g_acpi_info.cpu_count,

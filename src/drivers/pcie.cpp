@@ -1,4 +1,6 @@
 #include "keel/bare/pcie.h"
+#include "keel/bare/board.h"
+#include "keel/bare/mmu.h"
 
 namespace keel::bare {
 
@@ -389,6 +391,211 @@ Result<usize> PcieBus::enumerate() noexcept {
 void PcieBus::enable_bus_master_mmio(PcieBdf bdf) const noexcept {
     const u16 cmd = read_cfg16(bdf, 0x04u);
     write_cfg16(bdf, 0x04u, as<u16>(cmd | 0x0006u));
+}
+
+u8 PcieBus::find_capability(PcieBdf bdf, u8 target_cap_id) const noexcept {
+    if (!is_initialized()) return 0u;
+    const u16 status = read_cfg16(bdf, 0x06u);
+    if ((status & 0x0010u) == 0u) {
+        return 0u; // Capabilities List not implemented
+    }
+    u8 ptr = as<u8>(read_cfg8(bdf, 0x34u) & 0xFCu);
+    for (u32 hop = 0u; hop < 48u && ptr >= 0x40u; ++hop) {
+        const u8 id = read_cfg8(bdf, ptr);
+        if (id == target_cap_id) {
+            return ptr;
+        }
+        const u8 next = as<u8>(read_cfg8(bdf, as<u16>(ptr + 1u)) & 0xFCu);
+        if (next == ptr) break;
+        ptr = next;
+    }
+    return 0u;
+}
+
+Error PcieBus::enable_msi_or_msix(const PcieDeviceInfo& dev,
+                                  IrqHandlerFn handler,
+                                  void* ctx,
+                                  u32 target_cpu,
+                                  PcieMsiHandle& out_handle) noexcept {
+    if (out_handle.active) {
+        disable_msi_or_msix(out_handle);
+    }
+    out_handle = PcieMsiHandle{};
+    if (!is_initialized() || !handler) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
+    const u8 msix_cap = find_capability(dev.bdf, kPciCapIdMsix);
+    const u8 msi_cap = find_capability(dev.bdf, kPciCapIdMsi);
+    if (msix_cap == 0u && msi_cap == 0u) {
+        return Error{ErrorCode::NotSupported, 0};
+    }
+
+    const BoardProfile& board = active_board_profile();
+    if (!board.alloc_msi_vector) {
+        return Error{ErrorCode::NotSupported, 0};
+    }
+
+    PcieMsiMessage msg{};
+    const Error vec_err = board.alloc_msi_vector(dev.bdf, target_cpu, msg);
+    if (vec_err.is_err()) {
+        return vec_err;
+    }
+
+    const Error reg_err = irq_register(msg.irq_num, handler, ctx);
+    if (reg_err.is_err()) {
+        if (board.free_msi_vector) board.free_msi_vector(msg.irq_num);
+        return reg_err;
+    }
+
+#if defined(KEEL_FREESTANDING)
+    const Error en_err = irq_enable_line(msg.irq_num, 0x60u);
+    if (en_err.is_err()) {
+        keel::discard(irq_unregister(msg.irq_num));
+        if (board.free_msi_vector) board.free_msi_vector(msg.irq_num);
+        return en_err;
+    }
+
+    // Prefer MSI-X (0x11) when present and backed by a valid MMIO BAR.
+    if (msix_cap != 0u) {
+        const u16 init_ctrl = read_cfg16(dev.bdf, as<u16>(msix_cap + 2u));
+        const usize raw_entries = as<usize>(init_ctrl & 0x07FFu) + 1u;
+        const u32 dw1 = read_cfg32(dev.bdf, as<u16>(msix_cap + 4u));
+        const u8 bir = as<u8>(dw1 & 0x07u);
+        const u64 table_off = as<u64>(dw1 & ~0x07u);
+        if (bir < 6u && dev.bars[bir].is_mmio && dev.bars[bir].phys_addr != 0u &&
+            table_off + 16u <= dev.bars[bir].size) {
+            const usize max_bar_entries = as<usize>((dev.bars[bir].size - table_off) / 16ULL);
+            const usize table_entries = (raw_entries < max_bar_entries) ? raw_entries : max_bar_entries;
+            const u64 entry_phys = dev.bars[bir].phys_addr + table_off;
+            const u64 page_phys = align_down_page_u64(entry_phys);
+            const usize entry_off_in_page = as<usize>(entry_phys - page_phys);
+            const usize map_bytes = align_up_page(entry_off_in_page + table_entries * 16u);
+            auto map_r = mmu_map_mmio(page_phys, map_bytes);
+            if (map_r.is_ok()) {
+                u16 cmd = read_cfg16(dev.bdf, 0x04u);
+                // Ensure Memory Space (0x0002) and Bus Master (0x0004) are enabled before MSI-X table MMIO.
+                write_cfg16(dev.bdf, 0x04u, as<u16>(cmd | 0x0006u));
+
+                u16 ctrl = read_cfg16(dev.bdf, as<u16>(msix_cap + 2u));
+                // Disable & function-mask while programming table entries.
+                write_cfg16(dev.bdf, as<u16>(msix_cap + 2u), as<u16>((ctrl & ~0x8000u) | 0x4000u));
+
+                auto* entry = reinterpret_cast<volatile u32*>(
+                    static_cast<u8*>(map_r.value()) + entry_off_in_page
+                );
+                // Mask all stale vectors 1..N-1 left unmasked by UEFI firmware drivers.
+                for (usize v = 1u; v < table_entries; ++v) {
+                    volatile u32* vec = entry + v * 4u;
+                    vec[3] = vec[3] | 1u;
+                }
+                entry[3] = 1u; // Mask entry 0
+                entry[0] = as<u32>(msg.address & 0xFFFFFFFFULL);
+                entry[1] = as<u32>(msg.address >> 32);
+                entry[2] = msg.data;
+                entry[3] = 0u; // Unmask entry 0
+                keel::discard(entry[3]); // Flush posted MMIO write
+
+                // Ensure Memory Space | Bus Master | Interrupt Disable (legacy INTx off) and enable MSI-X.
+                cmd = read_cfg16(dev.bdf, 0x04u);
+                write_cfg16(dev.bdf, 0x04u, as<u16>(cmd | 0x0406u));
+                ctrl = read_cfg16(dev.bdf, as<u16>(msix_cap + 2u));
+                write_cfg16(dev.bdf, as<u16>(msix_cap + 2u), as<u16>((ctrl | 0x8000u) & ~0x4000u));
+
+                out_handle.bdf = dev.bdf;
+                out_handle.irq_num = msg.irq_num;
+                out_handle.cap_id = kPciCapIdMsix;
+                out_handle.cap_offset = msix_cap;
+                out_handle.active = true;
+                out_handle.msix_table_virt = map_r.value();
+                out_handle.msix_map_bytes = map_bytes;
+                out_handle.msix_entry_off = entry_off_in_page;
+                return Error::ok();
+            }
+        }
+    }
+#else
+    keel::unused(msix_cap);
+#endif
+
+    // Fall back to MSI (0x05).
+    if (msi_cap != 0u) {
+        u16 ctrl = read_cfg16(dev.bdf, as<u16>(msi_cap + 2u));
+        const bool is_64 = (ctrl & (u16{1} << 7)) != 0u;
+        const bool has_pvm = (ctrl & (u16{1} << 8)) != 0u;
+
+        // Clear MSI Enable (bit 0) and set Multiple Message Enable [6:4] = 0 (1 vector).
+        ctrl = as<u16>(ctrl & ~(u16{1} | (u16{0x7u} << 4)));
+        write_cfg16(dev.bdf, as<u16>(msi_cap + 2u), ctrl);
+
+        write_cfg32(dev.bdf, as<u16>(msi_cap + 4u), as<u32>(msg.address & 0xFFFFFFFFULL));
+        if (is_64) {
+            write_cfg32(dev.bdf, as<u16>(msi_cap + 8u), as<u32>(msg.address >> 32));
+            write_cfg16(dev.bdf, as<u16>(msi_cap + 12u), as<u16>(msg.data & 0xFFFFu));
+            if (has_pvm) {
+                const u32 mask = read_cfg32(dev.bdf, as<u16>(msi_cap + 16u));
+                write_cfg32(dev.bdf, as<u16>(msi_cap + 16u), mask & ~u32{1});
+            }
+        } else {
+            write_cfg16(dev.bdf, as<u16>(msi_cap + 8u), as<u16>(msg.data & 0xFFFFu));
+            if (has_pvm) {
+                const u32 mask = read_cfg32(dev.bdf, as<u16>(msi_cap + 12u));
+                write_cfg32(dev.bdf, as<u16>(msi_cap + 12u), mask & ~u32{1});
+            }
+        }
+
+        // Ensure Memory Space | Bus Master | Interrupt Disable (legacy INTx off) and enable MSI (bit 0).
+        const u16 cmd = read_cfg16(dev.bdf, 0x04u);
+        write_cfg16(dev.bdf, 0x04u, as<u16>(cmd | 0x0406u));
+        write_cfg16(dev.bdf, as<u16>(msi_cap + 2u), as<u16>(ctrl | u16{1}));
+
+        out_handle.bdf = dev.bdf;
+        out_handle.irq_num = msg.irq_num;
+        out_handle.cap_id = kPciCapIdMsi;
+        out_handle.cap_offset = msi_cap;
+        out_handle.active = true;
+        return Error::ok();
+    }
+
+#if defined(KEEL_FREESTANDING)
+    keel::discard(irq_disable_line(msg.irq_num));
+#endif
+    keel::discard(irq_unregister(msg.irq_num));
+    if (board.free_msi_vector) board.free_msi_vector(msg.irq_num);
+    return Error{ErrorCode::NotSupported, 0};
+}
+
+void PcieBus::disable_msi_or_msix(PcieMsiHandle& handle) noexcept {
+    if (!handle.active) {
+        return;
+    }
+    if (handle.cap_id == kPciCapIdMsix) {
+        const u16 ctrl = read_cfg16(handle.bdf, as<u16>(handle.cap_offset + 2u));
+        write_cfg16(handle.bdf, as<u16>(handle.cap_offset + 2u), as<u16>((ctrl & ~0x8000u) | 0x4000u));
+#if defined(KEEL_FREESTANDING)
+        if (handle.msix_table_virt) {
+            auto* entry = reinterpret_cast<volatile u32*>(
+                static_cast<u8*>(handle.msix_table_virt) + handle.msix_entry_off
+            );
+            entry[3] = 1u; // Mask entry 0
+            keel::discard(entry[3]);
+            mmu_unmap_mmio(handle.msix_table_virt, handle.msix_map_bytes);
+        }
+#endif
+    } else if (handle.cap_id == kPciCapIdMsi) {
+        const u16 ctrl = read_cfg16(handle.bdf, as<u16>(handle.cap_offset + 2u));
+        write_cfg16(handle.bdf, as<u16>(handle.cap_offset + 2u), as<u16>(ctrl & ~u16{1}));
+    }
+
+#if defined(KEEL_FREESTANDING)
+    keel::discard(irq_disable_line(handle.irq_num));
+#endif
+    keel::discard(irq_unregister(handle.irq_num));
+    const BoardProfile& board = active_board_profile();
+    if (board.free_msi_vector) {
+        board.free_msi_vector(handle.irq_num);
+    }
+    handle = PcieMsiHandle{};
 }
 
 const PcieDeviceInfo* PcieBus::find_by_class(u8 cls, u8 sub, u8 prog_if, usize index) const noexcept {

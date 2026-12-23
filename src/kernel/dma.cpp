@@ -1,4 +1,5 @@
 #include "keel/bare/dma.h"
+#include "keel/bare/board.h"
 #include "keel/bare/mmu.h"
 #include "keel/memory.h"
 
@@ -6,11 +7,16 @@ namespace keel::bare {
 
 #if defined(KEEL_FREESTANDING)
 
-Result<DmaBuffer> DmaBuffer::alloc(PageBitmapAllocator& pool, usize page_count, usize align_pages) noexcept {
+Result<DmaBuffer> DmaBuffer::alloc(PageBitmapAllocator& pool,
+                                   usize page_count,
+                                   usize align_pages,
+                                   u64 max_phys_addr) noexcept {
     if (page_count == 0u || !pool.is_initialized() || !mmu_is_active()) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
-    const u64 phys = pool.alloc_pages(page_count, align_pages);
+    const u64 board_limit = active_board_profile().dma_phys_limit;
+    const u64 eff_limit = (max_phys_addr == 0u || max_phys_addr > board_limit) ? board_limit : max_phys_addr;
+    const u64 phys = pool.alloc_pages(page_count, align_pages, eff_limit);
     if (phys == 0u) {
         return Error{ErrorCode::OutOfRange, 0};
     }

@@ -25,6 +25,7 @@ constexpr u32 kGicdIcEnabler = 0x180u;
 constexpr u32 kGicdIcPendr   = 0x280u;
 constexpr u32 kGicdIPriority = 0x400u;
 constexpr u32 kGicdITargets  = 0x800u;
+constexpr u32 kGicdICfgr     = 0xC00u;
 constexpr u32 kGicdSgir      = 0xF00u;
 
 constexpr u32 kGiccCtlr = 0x000u;
@@ -206,6 +207,36 @@ Error irq_disable_line(u32 irq_num) noexcept {
     }
     IrqSpinLockGuard guard(g_gicd_lock);
     *gicd32(kGicdIcEnabler + (irq_num / 32u) * 4u) = u32{1} << (irq_num & 31u);
+    asm volatile("dsb sy\nisb\n" ::: "memory");
+    return Error::ok();
+}
+
+Error irq_configure_spi(u32 irq_num, bool edge_triggered, u32 target_cpu_id) noexcept {
+    if (irq_num < 32u || irq_num >= g_max_irqs) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    IrqSpinLockGuard guard(g_gicd_lock);
+
+    // Configure trigger mode in GICD_ICFGR (2 bits per interrupt: 0b10 = edge, 0b00 = level).
+    const u32 cfg_off = kGicdICfgr + (irq_num / 16u) * 4u;
+    const u32 cfg_shift = (irq_num % 16u) * 2u;
+    u32 cfg = *gicd32(cfg_off);
+    cfg &= ~(u32{0x3u} << cfg_shift);
+    if (edge_triggered) {
+        cfg |= (u32{0x2u} << cfg_shift);
+    }
+    *gicd32(cfg_off) = cfg;
+
+    // Route SPI to target CPU via GICD_ITARGETSR when known.
+    if (target_cpu_id < kMaxCpus && g_cpu_gic_mask[target_cpu_id] != 0u) {
+        const u32 tgt_off = kGicdITargets + (irq_num & ~3u);
+        const u32 tgt_shift = (irq_num & 3u) * 8u;
+        u32 tgt = *gicd32(tgt_off);
+        tgt &= ~(u32{0xFFu} << tgt_shift);
+        tgt |= (as<u32>(g_cpu_gic_mask[target_cpu_id]) << tgt_shift);
+        *gicd32(tgt_off) = tgt;
+    }
+
     asm volatile("dsb sy\nisb\n" ::: "memory");
     return Error::ok();
 }

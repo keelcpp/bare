@@ -28,6 +28,9 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/kernel/sched.cpp
     src/kernel/smp.cpp
     src/kernel/tls.cpp
+    src/boards/board_registry.cpp
+    src/boards/board_x86_64_uefi_pc.cpp
+    src/boards/board_qemu_virt_aarch64.cpp
     src/elf/elf_format.cpp
     src/elf/kmod_loader.cpp
     src/drivers/e1000.cpp
@@ -122,6 +125,7 @@ if(NOT KEEL_BARE_FREESTANDING)
             HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include"
             SCAN_DIRS
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/kernel"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/boards"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/elf"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/fs"

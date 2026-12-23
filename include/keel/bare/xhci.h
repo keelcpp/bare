@@ -61,6 +61,7 @@ inline constexpr u8 kTrbCmdEvaluateContext = 13u;
 inline constexpr u8 kTrbCmdResetEndpoint = 14u;
 inline constexpr u8 kTrbCmdStopEndpoint = 15u;
 inline constexpr u8 kTrbCmdSetTrDequeue = 16u;
+inline constexpr u8 kTrbCmdNoop = 23u;
 inline constexpr u8 kTrbEventTransfer = 32u;
 inline constexpr u8 kTrbEventCmdComplete = 33u;
 inline constexpr u8 kTrbEventPortStatus = 34u;
@@ -224,6 +225,14 @@ public:
                                                 XhciAsyncCompletion& out) noexcept;
 
     void poll_events() noexcept;
+
+    // Clears pending xHCI EINT/IMAN.IP bits (safe to call from hardware MSI/MSI-X ISR).
+    // Returns true if an interrupt was pending.
+    [[nodiscard]] bool ack_pending_irq() noexcept;
+
+    // Submits a Command Ring No-Op TRB (type 23) and rings doorbell 0 without busy-polling,
+    // allowing interrupt-driven WaitQueue verification on real MSI/MSI-X hardware.
+    [[nodiscard]] Result<u64> submit_noop_command() noexcept;
 
     [[nodiscard]] u16 current_frame_index() const noexcept;
 
