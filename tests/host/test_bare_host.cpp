@@ -1,11 +1,19 @@
 #include "keel/memory_diag.h"
 #include "keel/bare/acpi.h"
 #include "keel/bare/elf.h"
+#include "keel/bare/fb_console.h"
+#include "keel/bare/fb_console_font.h"
 #include "keel/bare/fdt.h"
 #include "keel/bare/ipc_kernel.h"
 #include "keel/bare/kmod.h"
 #include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
+#include "keel/bare/ramfb.h"
+#include "keel/bare/usb.h"
+#include "keel/bare/usb_hid.h"
+#include "keel/bare/usb_msc.h"
+#include "keel/bare/usb_net.h"
+#include "keel/bare/xhci.h"
 #include "test_bare_common.h"
 
 namespace {
@@ -126,6 +134,12 @@ void test_synthetic_fdt(keel::bare::tests::TestStats& st) {
     prop_reg22(0x09000000ULL, 0x1000ULL);
     push_be32(structs, 2u);
 
+    // /fw-cfg@9020000
+    push_be32(structs, 1u); push_cstr_padded4(structs, "fw-cfg@9020000");
+    prop_str(s_compat, "qemu,fw-cfg-mmio");
+    prop_reg22(0x09020000ULL, 0x18ULL);
+    push_be32(structs, 2u);
+
     // /virtio_mmio@a000000
     push_be32(structs, 1u); push_cstr_padded4(structs, "virtio_mmio@a000000");
     prop_str(s_compat, "virtio,mmio");
@@ -181,6 +195,7 @@ void test_synthetic_fdt(keel::bare::tests::TestStats& st) {
                      f.cpu_mpidrs[2] == 2u && f.cpu_mpidrs[3] == 3u, "fdt.cpu_mpidrs");
         st.check(f.psci_method == keel::bare::PsciMethod::Hvc, "fdt.psci_hvc");
         st.check(f.pl011_base == 0x09000000ULL, "fdt.pl011");
+        st.check(f.fw_cfg_base == 0x09020000ULL, "fdt.fw_cfg");
         st.check(f.virtio_mmio_count == 1u && f.virtio_mmio_bases[0] == 0x0A000000ULL, "fdt.virtio");
         st.check(f.pcie_ecam_base == 0x4010000000ULL, "fdt.ecam");
         st.check(f.gicd_base == 0x08000000ULL && f.gicc_base == 0x08010000ULL, "fdt.gicv2");
@@ -743,6 +758,244 @@ void test_m5_host_subsystems(keel::bare::tests::TestStats& st) {
     keel::println("[PASS] M5 Host subsystems (ELF64 validator/relocs, KMODSIG1, KernelVM recycle, Shm, IPC)");
 }
 
+void test_m6_host_subsystems(keel::bare::tests::TestStats& st) {
+    using namespace keel;
+    using namespace keel::bare;
+
+    // 1. fw_cfg file directory parser & big-endian RAMFBCfg wire encoder.
+    {
+        const RamfbConfigWire wire = encode_ramfb_cfg_be(0x42000000ULL, kRamfbFourccXrgb8888, 800u, 600u, 3200u);
+        st.check(wire.bytes[4] == 0x42u && wire.bytes[8] == 0x34u && wire.bytes[9] == 0x32u &&
+                     wire.bytes[10] == 0x52u && wire.bytes[11] == 0x58u,
+                 "ramfb.wire_be_enc");
+        st.check(wire.bytes[18] == 0x03u && wire.bytes[19] == 0x20u &&
+                     wire.bytes[22] == 0x02u && wire.bytes[23] == 0x58u,
+                 "ramfb.dims_be");
+
+        Array<u8> dir;
+        dir.resize(4u + 2u * 64u, u8{0});
+        dir[3] = 2u; // count_be = 2
+        const StringRef n0 = "etc/other";
+        mem_copy(dir.data() + 4u + 8u, n0.data(), n0.size());
+        dir[4u + 5u] = 0x10u;
+        const StringRef n1 = "etc/ramfb";
+        mem_copy(dir.data() + 4u + 64u + 8u, n1.data(), n1.size());
+        dir[4u + 64u + 4u] = 0x01u;
+        dir[4u + 64u + 5u] = 0x23u;
+        const Optional<u16> sel = find_fw_cfg_file_selector(dir.as_ref(), "etc/ramfb");
+        st.check(sel.has_value() && *sel == 0x0123u, "ramfb.fw_cfg_dir_find");
+        st.check(!find_fw_cfg_file_selector(dir.as_ref(), "etc/missing").has_value(), "ramfb.fw_cfg_missing");
+    }
+
+    // 2. Built-in procedural TrueType (.ttf) + keel::font glyph atlas + FramebufferConsole.
+#if defined(KEEL_BARE_HAS_KEEL_FONT)
+    {
+        Array<u8> ttf = build_builtin_mono_ttf();
+        st.check(ttf.size() > 1000u, "fb_ttf.generated");
+        auto face_r = keel::font::FontFace::from_bytes(ByteRef(ttf.data(), ttf.size()));
+        st.check(face_r.is_ok() && face_r.value().family_name() == "KeelMono" &&
+                     face_r.value().is_monospace(),
+                 "fb_ttf.keel_font_valid");
+
+        auto atlas_r = build_glyph_atlas_from_ttf(ByteRef(ttf.data(), ttf.size()), 16.0f);
+        st.check(atlas_r.is_ok() && atlas_r.value().is_valid(), "fb_ttf.atlas_built");
+        if (atlas_r.is_ok()) {
+            const ByteRef g_cyr = atlas_r.value().lookup_glyph(0x041F); // 'П'
+            u32 lit = 0u;
+            for (usize i = 0u; i < g_cyr.size(); ++i) {
+                if (g_cyr[i] > 0u) ++lit;
+            }
+            st.check(lit > 4u, "fb_ttf.cyrillic_rasterized");
+
+            FramebufferInfo fb{0x10000000ULL, 640u, 320u, 640u * 4u, PixelFormat::Bgra8888};
+            Array<u8> vram;
+            vram.resize(fb.byte_size(), u8{0});
+            FramebufferConsole con;
+            st.check(con.init(fb, vram.as_mut_ref(), keel::move(atlas_r.value())).is_ok(), "fb_con.init");
+            con.write("\x1b[38;2;136;192;208mKEEL\x1b[0m ");
+            // Split Cyrillic UTF-8 sequence across two write() calls!
+            const StringRef cyr = "Привет, MOTU M4!";
+            con.write(StringRef(cyr.data(), 3u));
+            con.write(StringRef(cyr.data() + 3u, cyr.size() - 3u));
+            con.write("\nLine2");
+            st.check(con.has_dirty_rows(), "fb_con.dirty_set");
+            con.flush();
+            st.check(!con.has_dirty_rows() && con.flush_count() == 1u, "fb_con.flushed");
+            const FbCell* c0 = con.cell_at(0u, 0u);
+            const FbCell* c5 = con.cell_at(5u, 0u);
+            st.check(c0 && c0->codepoint == u32{'K'} && c0->fg_rgb == 0x0088C0D0u, "fb_con.truecolor");
+            st.check(c5 && c5->codepoint == 0x041Fu, "fb_con.split_utf8_cyrillic");
+
+            // Check VRAM actually contains non-zero rendered pixels.
+            u32 non_zero_px = 0u;
+            for (usize i = 0u; i < 640u * 20u * 4u; ++i) {
+                if (vram[i] != 0u) ++non_zero_px;
+            }
+            st.check(non_zero_px > 100u, "fb_con.vram_rendered");
+
+            // Test keyboard input ring.
+            con.push_input("ok");
+            st.check(con.input_available() == 2u, "fb_con.input_count");
+            st.check(con.pop_input_char().value_or('\0') == 'o' &&
+                         con.pop_input_char().value_or('\0') == 'k' &&
+                         !con.pop_input_char().has_value(),
+                     "fb_con.input_fifo");
+            con.shutdown();
+
+            // Non-multiple height bottom-margin clear check (zero firmware artifacts in leftover scanlines).
+            auto atlas2_r = build_glyph_atlas_from_ttf(ByteRef(ttf.data(), ttf.size()), 16.0f);
+            if (atlas2_r.is_ok()) {
+                const u32 ch = atlas2_r.value().cell_h();
+                const u32 odd_h = ch * 4u + 6u;
+                FramebufferInfo fb_odd{0x10000000ULL, 320u, odd_h, 320u * 4u, PixelFormat::Bgra8888};
+                Array<u8> vram_odd;
+                vram_odd.resize(fb_odd.byte_size(), u8{0xFFu});
+                FramebufferConsole con_odd;
+                st.check(con_odd.init(fb_odd, vram_odd.as_mut_ref(), keel::move(atlas2_r.value())).is_ok(),
+                         "fb_con.odd_h_init");
+                con_odd.flush();
+                const u32 expected_bg = fb_odd.encode_rgb(0x12u, 0x16u, 0x1Eu);
+                bool margin_ok = true;
+                for (u32 y = ch * 4u; y < odd_h && margin_ok; ++y) {
+                    const usize roff = as<usize>(y) * as<usize>(fb_odd.pitch_bytes);
+                    const u32 px = as<u32>(vram_odd[roff + 0u]) |
+                                   (as<u32>(vram_odd[roff + 1u]) << 8) |
+                                   (as<u32>(vram_odd[roff + 2u]) << 16) |
+                                   (as<u32>(vram_odd[roff + 3u]) << 24);
+                    if (px != expected_bg) margin_ok = false;
+                }
+                st.check(margin_ok, "fb_con.bottom_margin_cleared");
+                con_odd.shutdown();
+            }
+        }
+    }
+#endif
+
+    // 3. xHCI TRB ring Link/Toggle-Cycle wrap, 64 KiB boundary split, and Interval calculation.
+    {
+        StaticArray<XhciTrb, 4> ring_mem{};
+        XhciRingState rs;
+        rs.init(ring_mem.data(), 0x200000ULL, 4u);
+        const u64 p0 = rs.enqueue(1u, 0u, kTrbNormal << 10);
+        const u64 p1 = rs.enqueue(2u, 0u, kTrbNormal << 10);
+        const u64 p2 = rs.enqueue(3u, 0u, kTrbNormal << 10);
+        st.check(p0 == 0x200000ULL && p1 == 0x200010ULL && p2 == 0x200020ULL, "xhci.ring_seq");
+        const u64 p3 = rs.enqueue(4u, 0u, kTrbNormal << 10);
+        st.check(p3 == 0x200000ULL && rs.cycle == 0u && ring_mem[3].type() == kTrbLink &&
+                     (ring_mem[3].control & 0x3u) == 0x3u,
+                 "xhci.ring_link_toggle");
+
+        StaticArray<XhciDmaChunk, 8> chunks{};
+        const usize nc = xhci_split_64k_chunks(0x10F000ULL, 10000u, 65536u, chunks.as_mut_ref());
+        st.check(nc == 2u && chunks[0].phys_addr == 0x10F000ULL && chunks[0].length == 4096u &&
+                     chunks[1].phys_addr == 0x110000ULL && chunks[1].length == 5904u,
+                 "xhci.split_64k");
+
+        st.check(xhci_compute_endpoint_interval(UsbSpeed::High, UsbEndpointType::Isochronous, 1u) == 0u,
+                 "xhci.interval_hs_isoch");
+        st.check(xhci_compute_endpoint_interval(UsbSpeed::Full, UsbEndpointType::Interrupt, 10u) == 6u,
+                 "xhci.interval_fs_int");
+        st.check(xhci_compute_endpoint_interval(UsbSpeed::High, UsbEndpointType::Bulk, 1u) == 0u,
+                 "xhci.interval_bulk");
+    }
+
+    // 4. Multi-config USB descriptor parser (RNDIS vs CDC-ECM), IAD, UTF-16LE MAC, HID, MSC CBW/CSW.
+    {
+        // Config 1: RNDIS (0x02/0x02/0xFF)
+        const u8 cfg_rndis[] = {
+            9u, 0x02u, 18u, 0u, 1u, 1u, 0u, 0x80u, 50u,
+            9u, 0x04u, 0u, 0u, 0u, 0x02u, 0x02u, 0xFFu, 0u,
+        };
+        // Config 2: CDC-ECM (0x02/0x06) + Union (0x06) + Ethernet (0x0F) + Data 0x0A Alt 0 & Alt 1
+        const u8 cfg_ecm[] = {
+            9u, 0x02u, 62u, 0u, 2u, 2u, 0u, 0x80u, 50u,
+            8u, 0x0Bu, 0u, 2u, 0x02u, 0x06u, 0x00u, 0u,                 // IAD
+            9u, 0x04u, 0u, 0u, 0u, 0x02u, 0x06u, 0x00u, 0u,             // Comm iface 0
+            5u, 0x24u, 0x06u, 0u, 1u,                                   // CDC Union: ctrl=0, data=1
+            13u, 0x24u, 0x0Fu, 4u, 0u, 0u, 0u, 0u, 0xEAu, 0x05u, 0u, 0u, 0u, // CDC Eth: iMAC=4, seg=1514
+            9u, 0x04u, 1u, 0u, 0u, 0x0Au, 0x00u, 0x00u, 0u,             // Data iface 1 alt 0
+            9u, 0x04u, 1u, 1u, 2u, 0x0Au, 0x00u, 0x00u, 0u,             // Data iface 1 alt 1
+            7u, 0x05u, 0x81u, 0x02u, 0x00u, 0x02u, 0u,                  // Bulk IN 0x81 MPS=512
+            7u, 0x05u, 0x02u, 0x02u, 0x00u, 0x02u, 0u,                  // Bulk OUT 0x02 MPS=512
+        };
+        auto c1 = parse_usb_configuration(ByteRef(cfg_rndis, sizeof(cfg_rndis)));
+        auto c2 = parse_usb_configuration(ByteRef(cfg_ecm, sizeof(cfg_ecm)));
+        // Adjust total_length byte for cfg_ecm!
+        Array<u8> ecm_fix;
+        ecm_fix.append(ByteRef(cfg_ecm, sizeof(cfg_ecm)));
+        ecm_fix[2] = as<u8>(ecm_fix.size() & 0xFFu);
+        ecm_fix[3] = as<u8>((ecm_fix.size() >> 8) & 0xFFu);
+        c2 = parse_usb_configuration(ecm_fix.as_ref());
+        st.check(c1.is_ok() && c2.is_ok(), "usb.parse_cfgs");
+        if (c1.is_ok() && c2.is_ok()) {
+            const UsbParsedConfig both[2] = {c1.value(), c2.value()};
+            st.check(select_best_usb_configuration(ArrayRef<UsbParsedConfig>(both, 2u)) == 1u,
+                     "usb.select_cdc_ecm_over_rndis");
+            const UsbInterfaceAltInfo* comm = c2.value().find_class_alt(0x02u, 0x06u);
+            CdcEcmDescInfo ecm_info{};
+            st.check(comm && parse_cdc_ecm_functional_descriptors(
+                                 ByteRef(ecm_fix.data() + comm->cs_offset, comm->cs_length), ecm_info).is_ok() &&
+                         ecm_info.has_union && ecm_info.data_iface == 1u &&
+                         ecm_info.has_ethernet && ecm_info.i_mac_address == 4u &&
+                         ecm_info.max_segment_size == 1514u,
+                     "usb.cdc_ecm_func_desc");
+        }
+
+        // UTF-16LE string descriptor -> MAC address.
+        const u8 str_desc[] = {
+            26u, 0x03u,
+            '5', 0u, '2', 0u, '5', 0u, '4', 0u, '0', 0u, '0', 0u,
+            '1', 0u, '2', 0u, '3', 0u, '4', 0u, '5', 0u, '8', 0u,
+        };
+        char mac_buf[32]{};
+        const StringRef mac_s = decode_usb_string_utf16le(ByteRef(str_desc, sizeof(str_desc)),
+                                                          MutStringRef(mac_buf, sizeof(mac_buf)));
+        const Optional<MacAddr> mac = parse_usb_hex_mac(mac_s);
+        st.check(mac.has_value() && (*mac)[0] == 0x52u && (*mac)[5] == 0x58u, "usb.utf16_mac_parse");
+
+        // HID Keyboard boot report (LeftShift + 'a' + RightArrow).
+        UsbKeyboardState kstate{};
+        StaticArray<UsbKeyEvent, 8> kevs{};
+        char ktext[32]{};
+        usize klen = 0u;
+        const u8 krep[8] = {0x02u, 0u, 0x04u, 0x4Fu, 0u, 0u, 0u, 0u};
+        const usize ne = decode_hid_boot_keyboard_report(
+            ByteRef(krep, sizeof(krep)), kstate, kevs.as_mut_ref(), MutStringRef(ktext, sizeof(ktext)), klen
+        );
+        st.check(ne == 2u && StringRef(ktext, klen) == "A\x1b[C", "usb.hid_kbd_decode");
+
+        // HID absolute tablet report.
+        const u8 trep[6] = {0x01u, 0x34u, 0x12u, 0x78u, 0x56u, 0xFFu};
+        const auto pev = decode_hid_pointer_report(ByteRef(trep, sizeof(trep)), true);
+        st.check(pev.has_value() && pev->is_absolute && pev->buttons == 1u &&
+                     pev->abs_x == 0x1234u && pev->abs_y == 0x5678u && pev->wheel == -1,
+                 "usb.hid_tablet_decode");
+
+        // MSC BOT CBW / CSW framing.
+        const u8 cdb[6] = {0x12u, 0u, 0u, 0u, 36u, 0u};
+        u8 cbw[31]{};
+        st.check(encode_msc_cbw(0xAABBCCDDu, 36u, true, 0u, ByteRef(cdb, 6u), MutByteRef(cbw, 31u)).is_ok() &&
+                     cbw[0] == 'U' && cbw[1] == 'S' && cbw[2] == 'B' && cbw[3] == 'C' &&
+                     cbw[12] == 0x80u && cbw[14] == 6u,
+                 "usb.msc_cbw_encode");
+        const u8 csw_raw[13] = {'U', 'S', 'B', 'S', 0xDDu, 0xCCu, 0xBBu, 0xAAu, 0u, 0u, 0u, 0u, 0u};
+        MscCsw csw{};
+        st.check(decode_msc_csw(ByteRef(csw_raw, 13u), 0xAABBCCDDu, csw).is_ok() && csw.status == 0u,
+                 "usb.msc_csw_decode");
+
+        // SCSI READ(16) / WRITE(16) CDB encoding for > 2 TiB LBAs.
+        u8 cdb16_r[16]{};
+        u8 cdb16_w[16]{};
+        encode_scsi_rw16_cdb(false, 0x0000000100000020ULL, 16u, cdb16_r);
+        encode_scsi_rw16_cdb(true, 0x0000000200000040ULL, 32u, cdb16_w);
+        st.check(cdb16_r[0] == 0x88u && cdb16_r[5] == 0x01u && cdb16_r[9] == 0x20u && cdb16_r[13] == 16u &&
+                     cdb16_w[0] == 0x8Au && cdb16_w[5] == 0x02u && cdb16_w[9] == 0x40u && cdb16_w[13] == 32u,
+                 "usb.msc_rw16_cdb");
+    }
+
+    keel::println("[PASS] M6.1 Host subsystems (ramfb/fw_cfg, KeelMono TTF + keel::font, FramebufferConsole, xHCI, USB/HID/MSC/CDC-ECM)");
+}
+
 } // namespace
 
 int main() {
@@ -771,5 +1024,6 @@ int main() {
     test_synthetic_fdt(extra);
     test_synthetic_acpi(extra);
     test_m5_host_subsystems(extra);
+    test_m6_host_subsystems(extra);
     return (base_rc == 0 && extra.failed == 0u) ? 0 : 1;
 }

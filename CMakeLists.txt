@@ -45,6 +45,15 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/fs/fat32.cpp
     src/fs/partition.cpp
     src/fs/vfs.cpp
+    src/video/ramfb.cpp
+    src/video/builtin_mono_ttf.cpp
+    src/video/fb_console.cpp
+    src/usb/xhci.cpp
+    src/usb/usb_core.cpp
+    src/usb/usb_hub.cpp
+    src/usb/usb_hid.cpp
+    src/usb/usb_msc.cpp
+    src/usb/usb_net.cpp
 )
 
 if(NOT KEEL_BARE_FREESTANDING)
@@ -113,6 +122,8 @@ if(NOT KEEL_BARE_FREESTANDING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/fs"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/net_stack"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/user"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/video"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/usb"
             STANDALONE_HEADERS ${KEEL_BARE_BUILD_TESTS}
             TEST_NAME test_guidelines_headers
             WARNINGS ON
@@ -152,6 +163,17 @@ if(NOT KEEL_BARE_FREESTANDING)
         add_executable(test_bare_host tests/host/test_bare_host.cpp)
         target_link_libraries(test_bare_host PRIVATE keel::bare)
         target_include_directories(test_bare_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/font/CMakeLists.txt")
+            set(KEEL_FONT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+            add_subdirectory(third_party/font "${CMAKE_CURRENT_BINARY_DIR}/font" EXCLUDE_FROM_ALL)
+            target_link_libraries(test_bare_host PRIVATE keel::font)
+            target_compile_definitions(test_bare_host PRIVATE KEEL_BARE_HAS_KEEL_FONT=1)
+        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../font/CMakeLists.txt")
+            set(KEEL_FONT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+            add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../font" "${CMAKE_CURRENT_BINARY_DIR}/font" EXCLUDE_FROM_ALL)
+            target_link_libraries(test_bare_host PRIVATE keel::font)
+            target_compile_definitions(test_bare_host PRIVATE KEEL_BARE_HAS_KEEL_FONT=1)
+        endif()
         if(COMMAND keel_enforce_guidelines)
             keel_enforce_guidelines(test_bare_host
                 SCOPE ALL
@@ -297,6 +319,13 @@ else()
         set(KEEL_HTTP_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../http")
     endif()
 
+    set(KEEL_FONT_ROOT_DIR "")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/font/include/keel/font.h")
+        set(KEEL_FONT_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/font")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../font/include/keel/font.h")
+        set(KEEL_FONT_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../font")
+    endif()
+
     set(_KEEL_BARE_EXTRA_LIBS "")
     if(KEEL_NET_ROOT_DIR)
         set(_ECO_SOURCES
@@ -356,6 +385,14 @@ else()
                 "${KEEL_HTTP_ROOT_DIR}/include"
             )
         endif()
+        if(KEEL_FONT_ROOT_DIR)
+            list(APPEND _ECO_SOURCES
+                "${KEEL_FONT_ROOT_DIR}/src/font.cpp"
+            )
+            list(APPEND _ECO_INCS
+                "${KEEL_FONT_ROOT_DIR}/include"
+            )
+        endif()
         add_library(keel_bare_ecosystem STATIC ${_ECO_SOURCES})
         target_compile_features(keel_bare_ecosystem PUBLIC cxx_std_20)
         target_include_directories(keel_bare_ecosystem PUBLIC ${_ECO_INCS})
@@ -371,6 +408,9 @@ else()
         if(KEEL_HTTP_ROOT_DIR)
             target_compile_definitions(keel_bare_ecosystem PRIVATE KEEL_HTTP_USE_KEEL_NET=1)
             target_compile_definitions(keel_bare_ecosystem PUBLIC KEEL_BARE_HAS_KEEL_HTTP=1)
+        endif()
+        if(KEEL_FONT_ROOT_DIR)
+            target_compile_definitions(keel_bare_ecosystem PUBLIC KEEL_BARE_HAS_KEEL_FONT=1)
         endif()
         set(_KEEL_BARE_EXTRA_LIBS keel_bare_ecosystem)
     endif()
@@ -508,13 +548,14 @@ else()
             if(QEMU_AARCH64_EXE)
                 set(_AARCH64_VIRTIO_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_virtio.img")
                 set(_AARCH64_NVME_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_nvme.img")
-                set(_QEMU_ARGS "-M|virt|-cpu|cortex-a72|-smp|4|-m|1G|-nographic|-no-reboot|-device|virtio-rng-device|-drive|if=none,id=vdisk0,format=raw,file=${_AARCH64_VIRTIO_IMG}|-device|virtio-blk-device,drive=vdisk0|-drive|if=none,id=nvmedisk0,format=raw,file=${_AARCH64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-netdev|user,id=slirp0,restrict=on|-netdev|hubport,id=hp_slirp,hubid=0,netdev=slirp0|-netdev|hubport,id=hp0,hubid=0|-device|virtio-net-device,netdev=hp0,mac=52:54:00:12:34:56|-netdev|hubport,id=hp1,hubid=0|-device|e1000,netdev=hp1,mac=52:54:00:12:34:57|-semihosting-config|enable=on,target=native|-kernel|${_KERNEL_IMG}")
+                set(_AARCH64_USB_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_usb.img")
+                set(_QEMU_ARGS "-M|virt|-cpu|cortex-a72|-smp|4|-m|1G|-display|none|-serial|stdio|-no-reboot|-device|ramfb|-device|virtio-rng-device|-drive|if=none,id=vdisk0,format=raw,file=${_AARCH64_VIRTIO_IMG}|-device|virtio-blk-device,drive=vdisk0|-drive|if=none,id=nvmedisk0,format=raw,file=${_AARCH64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-device|qemu-xhci,id=xhci0|-device|usb-hub,bus=xhci0.0,port=1|-device|usb-kbd,bus=xhci0.0,port=1.1|-device|usb-tablet,bus=xhci0.0,port=1.2|-drive|if=none,id=usbdisk0,format=raw,file=${_AARCH64_USB_IMG}|-device|usb-storage,bus=xhci0.0,port=2,drive=usbdisk0|-netdev|user,id=slirp0,restrict=on|-netdev|hubport,id=hp_slirp,hubid=0,netdev=slirp0|-netdev|hubport,id=hp0,hubid=0|-device|virtio-net-device,netdev=hp0,mac=52:54:00:12:34:56|-netdev|hubport,id=hp1,hubid=0|-device|e1000,netdev=hp1,mac=52:54:00:12:34:57|-netdev|hubport,id=hp2,hubid=0|-device|usb-net,bus=xhci0.0,port=3,netdev=hp2,mac=52:54:00:12:34:58|-semihosting-config|enable=on,target=native|-kernel|${_KERNEL_IMG}")
                 add_test(
                     NAME qemu_aarch64_selftest
                     COMMAND "${CMAKE_COMMAND}"
                         "-DQEMU_EXE=${QEMU_AARCH64_EXE}"
                         "-DQEMU_ARGS=${_QEMU_ARGS}"
-                        "-DDISK_IMAGES=${_AARCH64_VIRTIO_IMG}|${_AARCH64_NVME_IMG}"
+                        "-DDISK_IMAGES=${_AARCH64_VIRTIO_IMG}|${_AARCH64_NVME_IMG}|${_AARCH64_USB_IMG}"
                         "-DDISK_SIZE_MB=16"
                         "-DEXPECTED_SUBSTRING=[KEEL-BARE] ALL TESTS PASSED"
                         "-DEXPECTED_EXIT_CODE=0"
@@ -563,13 +604,14 @@ else()
             if(QEMU_X86_64_EXE AND EXISTS "${_OVMF_CODE}")
                 set(_X64_VIRTIO_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_virtio.img")
                 set(_X64_NVME_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_nvme.img")
-                set(_QEMU_ARGS "-machine|q35|-cpu|max|-smp|4|-m|256M|-display|none|-serial|stdio|-no-reboot|-device|isa-debug-exit,iobase=0xf4,iosize=0x04|-drive|if=pflash,format=raw,readonly=on,file=${_OVMF_CODE}|-drive|format=raw,file=fat:rw:${_ESP_DIR}|-drive|if=none,id=vdisk0,format=raw,file=${_X64_VIRTIO_IMG}|-device|virtio-blk-pci,drive=vdisk0,disable-legacy=on|-drive|if=none,id=nvmedisk0,format=raw,file=${_X64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-netdev|user,id=slirp0,restrict=on|-netdev|hubport,id=hp_slirp,hubid=0,netdev=slirp0|-netdev|hubport,id=hp0,hubid=0|-device|virtio-net-pci,netdev=hp0,disable-legacy=on,mac=52:54:00:12:34:56|-netdev|hubport,id=hp1,hubid=0|-device|e1000,netdev=hp1,mac=52:54:00:12:34:57")
+                set(_X64_USB_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_usb.img")
+                set(_QEMU_ARGS "-machine|q35|-cpu|max|-smp|4|-m|256M|-display|none|-serial|stdio|-no-reboot|-device|isa-debug-exit,iobase=0xf4,iosize=0x04|-drive|if=pflash,format=raw,readonly=on,file=${_OVMF_CODE}|-drive|format=raw,file=fat:rw:${_ESP_DIR}|-drive|if=none,id=vdisk0,format=raw,file=${_X64_VIRTIO_IMG}|-device|virtio-blk-pci,drive=vdisk0,disable-legacy=on|-drive|if=none,id=nvmedisk0,format=raw,file=${_X64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-device|qemu-xhci,id=xhci0|-device|usb-hub,bus=xhci0.0,port=1|-device|usb-kbd,bus=xhci0.0,port=1.1|-device|usb-tablet,bus=xhci0.0,port=1.2|-drive|if=none,id=usbdisk0,format=raw,file=${_X64_USB_IMG}|-device|usb-storage,bus=xhci0.0,port=2,drive=usbdisk0|-netdev|user,id=slirp0,restrict=on|-netdev|hubport,id=hp_slirp,hubid=0,netdev=slirp0|-netdev|hubport,id=hp0,hubid=0|-device|virtio-net-pci,netdev=hp0,disable-legacy=on,mac=52:54:00:12:34:56|-netdev|hubport,id=hp1,hubid=0|-device|e1000,netdev=hp1,mac=52:54:00:12:34:57|-netdev|hubport,id=hp2,hubid=0|-device|usb-net,bus=xhci0.0,port=3,netdev=hp2,mac=52:54:00:12:34:58")
                 add_test(
                     NAME qemu_x86_64_uefi_selftest
                     COMMAND "${CMAKE_COMMAND}"
                         "-DQEMU_EXE=${QEMU_X86_64_EXE}"
                         "-DQEMU_ARGS=${_QEMU_ARGS}"
-                        "-DDISK_IMAGES=${_X64_VIRTIO_IMG}|${_X64_NVME_IMG}"
+                        "-DDISK_IMAGES=${_X64_VIRTIO_IMG}|${_X64_NVME_IMG}|${_X64_USB_IMG}"
                         "-DDISK_SIZE_MB=16"
                         "-DEXPECTED_SUBSTRING=[KEEL-BARE] ALL TESTS PASSED"
                         "-DEXPECTED_EXIT_CODE=33"

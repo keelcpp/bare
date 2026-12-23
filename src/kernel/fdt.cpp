@@ -73,6 +73,7 @@ struct NodeState {
     bool is_memory = false;
     bool is_cpu = false;
     bool is_pl011 = false;
+    bool is_fw_cfg = false;
     bool is_pcie_ecam = false;
     bool is_virtio_mmio = false;
     bool is_gic_v2 = false;
@@ -234,6 +235,9 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
             if (node.is_pl011 && node.has_reg && out.pl011_base == 0u) {
                 out.pl011_base = node.reg_base;
             }
+            if (node.is_fw_cfg && node.has_reg && out.fw_cfg_base == 0u) {
+                out.fw_cfg_base = node.reg_base;
+            }
             if (node.is_pcie_ecam && node.has_reg && out.pcie_ecam_base == 0u) {
                 out.pcie_ecam_base = node.reg_base;
                 out.pcie_ecam_size = node.reg_size;
@@ -303,6 +307,7 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
                 if (prop_string_eq(prop_val, "cpu")) cur.is_cpu = true;
             } else if (prop_name == "compatible") {
                 if (compat_list_contains(prop_val, "arm,pl011")) cur.is_pl011 = true;
+                if (compat_list_contains(prop_val, "qemu,fw-cfg-mmio")) cur.is_fw_cfg = true;
                 if (compat_list_contains(prop_val, "pci-host-ecam-generic")) cur.is_pcie_ecam = true;
                 if (compat_list_contains(prop_val, "virtio,mmio")) cur.is_virtio_mmio = true;
                 if (compat_list_contains(prop_val, "arm,cortex-a15-gic") ||

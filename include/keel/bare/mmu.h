@@ -119,6 +119,12 @@ void mmu_sync_icache_range(u64 virt_addr, usize size_bytes) noexcept;
 // Maps a physical MMIO range as DeviceMmio RW+NX. Uses HHDM directly when already mapped DeviceMmio;
 // otherwise allocates a KernelVM window and maps 4 KiB pages.
 [[nodiscard]] Result<void*> mmu_map_mmio(u64 phys_addr, usize size_bytes) noexcept;
+void mmu_unmap_mmio(void* virt_addr, usize size_bytes) noexcept;
+
+// Maps a physical framebuffer range as WriteCombining RW+NX. Uses HHDM directly when already mapped
+// WriteCombining; otherwise allocates a KernelVM window and maps 4 KiB pages.
+[[nodiscard]] Result<void*> mmu_map_wc(u64 phys_addr, usize size_bytes) noexcept;
+void mmu_unmap_wc(void* virt_addr, usize size_bytes) noexcept;
 
 [[nodiscard]] Result<GuardedAllocation> mmu_alloc_guarded(PageBitmapAllocator& pages, usize page_count) noexcept;
 [[nodiscard]] Error mmu_free_guarded(PageBitmapAllocator& pages, const GuardedAllocation& alloc) noexcept;

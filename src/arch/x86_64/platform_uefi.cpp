@@ -344,7 +344,7 @@ bool try_rdrand64(u64& out) noexcept {
 }
 
 constexpr usize kBootHeapBytes = 8u * 1024u * 1024u;
-constexpr usize kBootPoolPages = 4096u; // 16 MiB physical page pool
+constexpr usize kBootPoolPages = 8192u; // 32 MiB physical page pool
 constexpr usize kTotalAllocPages = (kBootHeapBytes / kPageSize) + kBootPoolPages;
 constexpr usize kBootBitmapWords = PageBitmapAllocator::required_bitmap_words(kBootPoolPages);
 

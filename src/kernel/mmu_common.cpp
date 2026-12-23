@@ -224,10 +224,114 @@ Result<void*> mmu_map_mmio(u64 phys_addr, usize size_bytes) noexcept {
             for (usize j = 0u; j < i; ++j) {
                 keel::discard(mmu_unmap_page(va_base + as<u64>(j) * as<u64>(kPageSize)));
             }
+            vm_release_range(va_base, pages);
             return e;
         }
     }
     return reinterpret_cast<void*>(as<usize>(va_base) + off);
+}
+
+void mmu_unmap_mmio(void* virt_addr, usize size_bytes) noexcept {
+    if (!mmu_is_active() || !virt_addr || size_bytes == 0u) {
+        return;
+    }
+    const u64 va = as<u64>(reinterpret_cast<usize>(virt_addr));
+    if (va < kKernelVmBase || va >= kKernelVmLimit) {
+        return; // HHDM fast path: leave permanent HHDM mapping intact.
+    }
+    const u64 s_va = align_down_page_u64(va);
+    if (as<u64>(size_bytes) > Limits<u64>::kMax - va) {
+        return;
+    }
+    const u64 e_va = align_up_page_u64(va + as<u64>(size_bytes));
+    if (e_va <= s_va || e_va > kKernelVmLimit) {
+        return;
+    }
+    const usize pages = as<usize>((e_va - s_va) / as<u64>(kPageSize));
+    for (usize i = 0u; i < pages; ++i) {
+        keel::discard(mmu_unmap_page(s_va + as<u64>(i) * as<u64>(kPageSize)));
+    }
+    vm_release_range(s_va, pages);
+}
+
+Result<void*> mmu_map_wc(u64 phys_addr, usize size_bytes) noexcept {
+    if (!mmu_is_active() || phys_addr == 0u || size_bytes == 0u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (as<u64>(size_bytes) > Limits<u64>::kMax - phys_addr) {
+        return Error{ErrorCode::Overflow, 0};
+    }
+    const u64 s_pa = align_down_page_u64(phys_addr);
+    const u64 e_pa = align_up_page_u64(phys_addr + as<u64>(size_bytes));
+    if (e_pa <= s_pa) {
+        return Error{ErrorCode::Overflow, 0};
+    }
+    const usize off = as<usize>(phys_addr - s_pa);
+    const usize pages = as<usize>((e_pa - s_pa) / as<u64>(kPageSize));
+
+    // Fast path: check if the range is already mapped in HHDM as writable WriteCombining NX.
+    constexpr u64 kHhdmSpan = kHhdmLimit - kHhdmOffset;
+    if (e_pa <= kHhdmSpan) {
+        constexpr u64 kBlock2M = 2ULL * 1024ULL * 1024ULL;
+        const u64 step = (pages > 256u && (s_pa & (kBlock2M - 1u)) == 0u && ((e_pa - s_pa) & (kBlock2M - 1u)) == 0u)
+                             ? kBlock2M
+                             : as<u64>(kPageSize);
+        bool all_wc = true;
+        for (u64 pa = s_pa; pa < e_pa; pa += step) {
+            const auto perms = mmu_query_perms(kHhdmOffset + pa);
+            if (!perms.has_value() || !perms->writable || perms->executable ||
+                perms->cache != CacheMode::WriteCombining) {
+                all_wc = false;
+                break;
+            }
+        }
+        if (all_wc) {
+            return phys_to_virt(phys_addr);
+        }
+    }
+
+    // Slow path: allocate a KernelVM window and map 4 KiB WriteCombining pages.
+    const u64 va_base = vm_reserve_range(pages);
+    if (va_base == 0u) {
+        return Error{ErrorCode::OutOfRange, 0};
+    }
+    const PagePerms wc_perms = PagePerms::kernel_rw(CacheMode::WriteCombining);
+    for (usize i = 0u; i < pages; ++i) {
+        const u64 va = va_base + as<u64>(i) * as<u64>(kPageSize);
+        const u64 pa = s_pa + as<u64>(i) * as<u64>(kPageSize);
+        const Error e = mmu_map_page(va, pa, wc_perms);
+        if (e.is_err()) {
+            for (usize j = 0u; j < i; ++j) {
+                keel::discard(mmu_unmap_page(va_base + as<u64>(j) * as<u64>(kPageSize)));
+            }
+            vm_release_range(va_base, pages);
+            return e;
+        }
+    }
+    return reinterpret_cast<void*>(as<usize>(va_base) + off);
+}
+
+void mmu_unmap_wc(void* virt_addr, usize size_bytes) noexcept {
+    if (!mmu_is_active() || !virt_addr || size_bytes == 0u) {
+        return;
+    }
+    const u64 va = as<u64>(reinterpret_cast<usize>(virt_addr));
+    if (va < kKernelVmBase || va >= kKernelVmLimit) {
+        return; // HHDM fast path: leave permanent HHDM mapping intact.
+    }
+    const u64 s_va = align_down_page_u64(va);
+    if (as<u64>(size_bytes) > Limits<u64>::kMax - va) {
+        return;
+    }
+    const u64 e_va = align_up_page_u64(va + as<u64>(size_bytes));
+    if (e_va <= s_va || e_va > kKernelVmLimit) {
+        return;
+    }
+    const usize pages = as<usize>((e_va - s_va) / as<u64>(kPageSize));
+    for (usize i = 0u; i < pages; ++i) {
+        keel::discard(mmu_unmap_page(s_va + as<u64>(i) * as<u64>(kPageSize)));
+    }
+    vm_release_range(s_va, pages);
 }
 
 #endif // KEEL_FREESTANDING

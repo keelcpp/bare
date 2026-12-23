@@ -46,6 +46,7 @@ struct FdtSummary {
     PsciMethod psci_method = PsciMethod::None;
 
     u64 pl011_base = 0u;
+    u64 fw_cfg_base = 0u;
     u64 pcie_ecam_base = 0u;
     u64 pcie_ecam_size = 0u;
     PcieAperture pcie_mmio32{};

@@ -7,6 +7,7 @@
 #include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/process.h"
+#include "keel/bare/ramfb.h"
 #include "keel/bare/random.h"
 #include "keel/bare/sched.h"
 #include "keel/bare/smp.h"
@@ -41,12 +42,14 @@ constexpr u64 kDefaultPl011Phys = 0x09000000ULL;
 constinit u64 g_pl011_phys = kDefaultPl011Phys;
 
 constexpr usize kBootHeapBytes = 8u * 1024u * 1024u;
-constexpr usize kBootPoolPages = 4096u; // 16 MiB physical page pool
+constexpr usize kBootPoolPages = 8192u; // 32 MiB physical page pool
 constexpr usize kBootBitmapWords = PageBitmapAllocator::required_bitmap_words(kBootPoolPages);
 
 alignas(64) u64 g_boot_bitmap[kBootBitmapWords]{};
 constinit PageBitmapAllocator g_boot_pages{};
 constinit FdtSummary g_fdt_summary{};
+constinit DmaBuffer g_ramfb_dma{};
+constinit FramebufferInfo g_fb_info{};
 
 struct AArch64TrapFrame {
     u64 regs[30]; // x0..x29
@@ -542,15 +545,31 @@ extern "C" void bare_aarch64_entry(keel::u64 dtb_phys) noexcept {
     keel::bare::kmod_init(keel::bare::g_boot_pages);
     keel::bare::process_subsystem_init(keel::bare::g_boot_pages);
 
-    keel::println("[KEEL-BARE] FDT: ram={}MiB cpus={} online_cpus={} pl011=0x{:x} gicd=0x{:x} pcie_ecam=0x{:x} virtio_mmio={}",
+    // 10. Optional QEMU fw_cfg + ramfb framebuffer bring-up (AArch64 -device ramfb).
+    bool has_ramfb = false;
+    if (keel::bare::g_fdt_summary.fw_cfg_base != 0u) {
+        const keel::Error fb_err = keel::bare::ramfb_init_from_fw_cfg(
+            keel::bare::g_boot_pages,
+            keel::bare::g_fdt_summary.fw_cfg_base,
+            800u,
+            600u,
+            keel::bare::g_ramfb_dma,
+            keel::bare::g_fb_info
+        );
+        has_ramfb = fb_err.is_ok();
+    }
+
+    keel::println("[KEEL-BARE] FDT: ram={}MiB cpus={} online_cpus={} pl011=0x{:x} fw_cfg=0x{:x} ramfb={} gicd=0x{:x} pcie_ecam=0x{:x} virtio_mmio={}",
                   total_ram_bytes / (1024ULL * 1024ULL),
                   keel::bare::g_fdt_summary.cpu_count,
                   online_cpus,
                   keel::bare::g_fdt_summary.pl011_base,
+                  keel::bare::g_fdt_summary.fw_cfg_base,
+                  has_ramfb ? "yes" : "no",
                   keel::bare::g_fdt_summary.gicd_base,
                   keel::bare::g_fdt_summary.pcie_ecam_base,
                   keel::bare::g_fdt_summary.virtio_mmio_count);
 
-    const keel::i32 rc = bare_kernel_main(keel::bare::g_boot_pages, nullptr);
+    const keel::i32 rc = bare_kernel_main(keel::bare::g_boot_pages, has_ramfb ? &keel::bare::g_fb_info : nullptr);
     keel::bare::qemu_exit(rc == 0);
 }

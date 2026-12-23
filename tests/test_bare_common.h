@@ -13,6 +13,8 @@
 #include "keel/bare/exfat.h"
 #include "keel/bare/fat32.h"
 #include "keel/bare/fdt.h"
+#include "keel/bare/fb_console.h"
+#include "keel/bare/fb_console_font.h"
 #include "keel/bare/framebuffer.h"
 #include "keel/bare/irq.h"
 #include "keel/bare/mmu.h"
@@ -27,9 +29,14 @@
 #include "keel/bare/smp.h"
 #include "keel/bare/spinlock.h"
 #include "keel/bare/tls.h"
+#include "keel/bare/usb.h"
+#include "keel/bare/usb_hid.h"
+#include "keel/bare/usb_msc.h"
+#include "keel/bare/usb_net.h"
 #include "keel/bare/vfs.h"
 #include "keel/bare/virtio_blk.h"
 #include "keel/bare/virtio_net.h"
+#include "keel/bare/xhci.h"
 #include "keel/format.h"
 #include "keel/fs.h"
 #include "keel/hash_map.h"
@@ -3119,6 +3126,347 @@ inline void test_hardware_net_and_ftp_pal(PageBitmapAllocator& pages, TestStats&
 }
 #endif
 
+#if defined(KEEL_FREESTANDING)
+inline void test_m6_framebuffer_and_usb(PageBitmapAllocator& pages,
+                                        const FramebufferInfo* fb,
+                                        TestStats& st) {
+    sched_reap_detached();
+    const usize free_pages_before = pages.free_pages();
+    const usize heap_free_before = freestanding_heap_free_bytes();
+
+    // 1. Live Framebuffer (ramfb on AArch64, UEFI GOP on x86_64) + FramebufferConsole (keel::font).
+    st.check(fb != nullptr && fb->is_valid(), "m6.fb_present");
+    if (fb && fb->is_valid()) {
+        auto wc_r = mmu_map_wc(fb->phys_base, fb->byte_size());
+        st.check(wc_r.is_ok(), "m6.fb_map_wc");
+#if defined(KEEL_BARE_HAS_KEEL_FONT)
+        if (wc_r.is_ok()) {
+            auto atlas_r = build_builtin_ttf_glyph_atlas(16.0f);
+            st.check(atlas_r.is_ok() && atlas_r.value().is_valid(), "m6.fb_font_atlas");
+            if (atlas_r.is_ok()) {
+                FramebufferConsole con;
+                MutByteRef vram(static_cast<u8*>(wc_r.value()), fb->byte_size());
+                st.check(con.init(*fb, vram, keel::move(atlas_r.value())).is_ok(), "m6.fb_con_init");
+                con.clear();
+                con.write("\x1b[38;2;136;192;208m[KEEL::BARE M6.1]\x1b[0m Фреймбуфер и xHCI USB 3.0 готовы!\n");
+                con.write("Архитектура: ");
+                con.write(arch_name(current_arch()));
+                con.write("\n");
+                con.flush();
+                st.check(!con.has_dirty_rows() && con.flush_count() == 1u, "m6.fb_con_flushed");
+                con.push_input("usb-ok");
+                st.check(con.input_available() == 6u && con.pop_input_char().value_or('\0') == 'u',
+                         "m6.fb_con_input_ring");
+                con.shutdown();
+            }
+            mmu_unmap_wc(wc_r.value(), fb->byte_size());
+        }
+#endif
+    }
+
+    // 2. Initialize PCIe ECAM and locate xHCI 1.2 host controller (0C:03:30).
+    PcieBus pci;
+    bool pci_ok = false;
+#if defined(__aarch64__)
+    const FdtSummary& fdt = aarch64_fdt_summary();
+    if (fdt.pcie_ecam_base != 0u && fdt.pcie_ecam_size != 0u) {
+        auto ecam_r = mmu_map_mmio(fdt.pcie_ecam_base, 0x1000000u);
+        if (ecam_r.is_ok()) {
+            const u8 bus_end = as<u8>((fdt.pcie_ecam_size > 0x01000000ULL) ? 15u : ((fdt.pcie_ecam_size >> 20) - 1u));
+            if (pci.init(PcieConfigOps::from_ecam(ecam_r.value(), 0u), 0u, bus_end,
+                         fdt.pcie_mmio32, fdt.pcie_mmio64).is_ok()) {
+                pci_ok = pci.enumerate().is_ok();
+            }
+        }
+    }
+#elif defined(__x86_64__)
+    const AcpiInfo& acpi = x86_64_acpi_info();
+    if (acpi.pcie_ecam_phys != 0u) {
+        const u8 bus_end = (acpi.pcie_bus_end > 15u) ? 15u : acpi.pcie_bus_end;
+        const usize span = as<usize>(bus_end - acpi.pcie_bus_start + 1u) * (1024u * 1024u);
+        auto ecam_r = mmu_map_mmio(acpi.pcie_ecam_phys, span);
+        if (ecam_r.is_ok()) {
+            if (pci.init(PcieConfigOps::from_ecam(ecam_r.value(), acpi.pcie_bus_start),
+                         acpi.pcie_bus_start, bus_end).is_ok()) {
+                pci_ok = pci.enumerate().is_ok();
+            }
+        }
+    }
+#endif
+    st.check(pci_ok, "m6.pci_enumerate");
+
+    XhciController xhci;
+    UsbBus usb_bus;
+    const PcieDeviceInfo* xhci_pci = pci_ok ? pci.find_by_class(0x0Cu, 0x03u, 0x30u) : nullptr;
+    st.check(xhci_pci != nullptr, "m6.xhci_pci_found");
+    if (xhci_pci) {
+        const Error xe = xhci.init_pci(pages, pci, *xhci_pci);
+        st.check(xe.is_ok(), "m6.xhci_init");
+        if (xe.is_ok()) {
+            auto enum_r = usb_bus.enumerate(pages, xhci);
+            st.check(enum_r.is_ok() && enum_r.value() >= 5u, "m6.usb_enum_all_devices");
+            if (enum_r.is_ok()) {
+                const auto devs = usb_bus.devices();
+                for (usize i = 0u; i < devs.size(); ++i) {
+                    keel::println("[M6.1] USB slot={} tier={} route=0x{:x} root_p={} hub_p={} vid=0x{:x} pid=0x{:x} prod='{}'",
+                                  devs[i].slot_id, devs[i].tier, devs[i].route_string,
+                                  devs[i].root_port, devs[i].hub_port,
+                                  devs[i].dev_desc.vendor_id, devs[i].dev_desc.product_id,
+                                  devs[i].product.as_ref());
+                }
+
+                const UsbDeviceRecord* hub_dev = usb_bus.find_by_interface_class(0x09u);
+                const UsbDeviceRecord* kbd_dev = usb_bus.find_by_interface_class(0x03u, 0x01u, 0x01u);
+                const UsbDeviceRecord* tab_dev = nullptr;
+                for (usize i = 0u; i < devs.size(); ++i) {
+                    if (devs[i].dev_desc.vendor_id == 0x0627u && devs[i].dev_desc.product_id == 0x0001u) {
+                        tab_dev = &devs[i];
+                        break;
+                    }
+                }
+                const UsbDeviceRecord* msc_dev = usb_bus.find_by_interface_class(0x08u, 0x06u, 0x50u);
+                const UsbDeviceRecord* ecm_dev = usb_bus.find_by_interface_class(0x02u, 0x06u);
+
+                st.check(hub_dev != nullptr && hub_dev->tier == 1u, "m6.usb_hub_found");
+                st.check(kbd_dev != nullptr && kbd_dev->tier >= 2u && kbd_dev->parent_slot_id != 0u,
+                         "m6.usb_kbd_behind_hub");
+                st.check(tab_dev != nullptr && tab_dev->tier >= 2u && tab_dev->parent_slot_id != 0u,
+                         "m6.usb_tablet_behind_hub");
+                st.check(msc_dev != nullptr, "m6.usb_msc_found");
+                st.check(ecm_dev != nullptr, "m6.usb_cdc_ecm_found");
+
+                // 3. HID Keyboard & Tablet init + clean poll.
+                {
+                    UsbHidKeyboard kbd;
+                    UsbHidPointer ptr;
+                    if (kbd_dev) {
+                        st.check(kbd.init(pages, xhci, *kbd_dev).is_ok(), "m6.hid_kbd_init");
+                        keel::discard(kbd.poll());
+                    }
+                    if (tab_dev) {
+                        st.check(ptr.init(pages, xhci, *tab_dev).is_ok(), "m6.hid_tablet_init");
+                        keel::discard(ptr.poll());
+                    }
+                    ptr.shutdown();
+                    kbd.shutdown();
+                }
+
+                // 4. USB Mass Storage (BOT/SCSI) -> GPT -> exFAT -> VFS (/usb) + font load from /usb!
+                if (msc_dev) {
+                    UsbMscDevice msc;
+                    st.check(msc.init(usb_bus, *msc_dev).is_ok() && msc.block_size() == 512u &&
+                                 msc.block_count() >= 4096u,
+                             "m6.usb_msc_init");
+                    if (msc.is_initialized()) {
+                        const StaticArray<u8, 16> g_usb = {
+                            0x21u, 0x32u, 0x43u, 0x54u, 0x65u, 0x76u, 0x87u, 0x98u,
+                            0xA9u, 0xBAu, 0xCBu, 0xDCu, 0xEDu, 0xFEu, 0x06u, 0x01u,
+                        };
+                        st.check(format_gpt_single_partition(msc, "KEEL_USB", kGptBasicDataTypeGuid, g_usb, 64u).is_ok(),
+                                 "m6.usb_msc_gpt");
+                        auto pt = parse_partitions(msc);
+                        st.check(pt.is_ok() && pt.value().count == 1u, "m6.usb_msc_gpt_parse");
+                        if (pt.is_ok() && pt.value().count == 1u) {
+                            PartitionBlockDevice p_usb;
+                            st.check(p_usb.init(msc, pt.value().entries[0].first_lba,
+                                                pt.value().entries[0].block_count).is_ok(),
+                                     "m6.usb_part_init");
+                            st.check(ExfatFilesystem::mkfs(p_usb, "KEELUSB", 8u).is_ok(), "m6.usb_exfat_mkfs");
+                            auto fs_usb = ExfatFilesystem::mount(p_usb);
+                            st.check(fs_usb.is_ok(), "m6.usb_exfat_mount");
+                            if (fs_usb.is_ok()) {
+                                Vfs& vfs = kernel_vfs();
+                                vfs.clear_mounts();
+                                st.check(vfs.mount("/usb", keel::move(fs_usb.value())).is_ok(), "m6.usb_vfs_mount");
+                                const StringRef msg = "MOTU M4 UAC2 готов на Keel::Bare!";
+                                st.check(fs_write_text_atomic("/usb/motu_m4_ready.txt", msg).is_ok(),
+                                         "m6.usb_write_file");
+                                auto rd = fs_read_text("/usb/motu_m4_ready.txt");
+                                st.check(rd.is_ok() && rd.value().as_ref() == msg, "m6.usb_read_verify");
+#if defined(KEEL_BARE_HAS_KEEL_FONT)
+                                Array<u8> ttf_bytes = build_builtin_mono_ttf();
+                                st.check(fs_write_file("/usb/keel_mono.ttf",
+                                                       ByteRef(ttf_bytes.data(), ttf_bytes.size())).is_ok(),
+                                         "m6.usb_write_ttf");
+                                auto file_atlas = build_glyph_atlas_from_ttf_file("/usb/keel_mono.ttf", 16.0f);
+                                st.check(file_atlas.is_ok() && file_atlas.value().is_valid(),
+                                         "m6.usb_load_ttf_via_keel_font");
+#endif
+                                // 4-thread SMP concurrent read/write stress over live USB MSC exFAT.
+                                Atomic<u32> smp_usb_ok{0u};
+                                {
+                                    StaticArray<Thread, 4> workers{};
+                                    for (u32 w = 0u; w < 4u; ++w) {
+                                        auto tr = Thread::spawn([w, &smp_usb_ok]() {
+                                            String path = format_alloc(default_allocator(), "/usb/smp_{}.txt", w);
+                                            String body = format_alloc(default_allocator(), "usb-smp-worker-{}", w);
+                                            if (fs_write_text(path.as_ref(), body.as_ref()).is_ok()) {
+                                                auto got = fs_read_text(path.as_ref());
+                                                if (got.is_ok() && got.value().as_ref() == body.as_ref()) {
+                                                    smp_usb_ok.fetch_add(1u, MemoryOrder::Release);
+                                                }
+                                            }
+                                        }, "usb-smp");
+                                        if (tr.is_ok()) workers[w] = keel::move(tr.value());
+                                    }
+                                    for (u32 w = 0u; w < 4u; ++w) {
+                                        workers[w].join();
+                                    }
+                                }
+                                st.check(smp_usb_ok.load(MemoryOrder::Acquire) == 4u, "m6.usb_msc_smp_4thread_rw");
+                                st.check(vfs.sync_all().is_ok(), "m6.usb_vfs_sync");
+                                vfs.clear_mounts();
+                            }
+                        }
+                    }
+                    msc.shutdown();
+
+                    // Exercise xHCI endpoint reconfigure (Drop+Add) and deconfigure_endpoints on live silicon/QEMU.
+                    const UsbInterfaceAltInfo* msc_alt = msc_dev->active_config.find_class_alt(0x08u, 0x06u, 0x50u);
+                    if (msc_alt) {
+                        const UsbEndpointInfo* ei = msc_alt->find_endpoint(UsbEndpointType::Bulk, true);
+                        const UsbEndpointInfo* eo = msc_alt->find_endpoint(UsbEndpointType::Bulk, false);
+                        if (ei && eo) {
+                            const XhciEndpointConfig recfg[2] = {
+                                {ei->addr, UsbEndpointType::Bulk, ei->max_packet_size, 0u, ei->max_burst, 0u, 0u},
+                                {eo->addr, UsbEndpointType::Bulk, eo->max_packet_size, 0u, eo->max_burst, 0u, 0u},
+                            };
+                            const u8 addrs[2] = {ei->addr, eo->addr};
+                            st.check(xhci.configure_endpoints(msc_dev->slot_id,
+                                                              ArrayRef<XhciEndpointConfig>(recfg, 2u)).is_ok(),
+                                     "m6.xhci_reconfigure_drop_add");
+                            st.check(xhci.deconfigure_endpoints(msc_dev->slot_id,
+                                                                ArrayRef<u8>(addrs, 2u)).is_ok(),
+                                     "m6.xhci_deconfigure_eps");
+                        }
+                    }
+                }
+
+                // 5. USB CDC-ECM (52:54:00:12:34:58) cross-NIC ICMP + TCP over QEMU hub 0.
+                if (ecm_dev) {
+                    UsbCdcEcmDevice ecm;
+                    st.check(ecm.init(pages, usb_bus, *ecm_dev).is_ok(), "m6.usb_ecm_init");
+                    if (ecm.is_initialized()) {
+                        const MacAddr emac = ecm.mac_addr();
+                        st.check(emac[0] == 0x52u && emac[1] == 0x54u && emac[2] == 0x00u &&
+                                     emac[3] == 0x12u && emac[4] == 0x34u && emac[5] == 0x58u,
+                                 "m6.usb_ecm_mac");
+
+                        VirtioNetDevice peer_vnet;
+                        bool peer_ok = false;
+#if defined(__aarch64__)
+                        for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
+                            if (peer_vnet.init_mmio(pages, fdt.virtio_mmio_bases[i]).is_ok()) {
+                                peer_ok = true;
+                                break;
+                            }
+                        }
+#elif defined(__x86_64__)
+                        const PcieDeviceInfo* vpci = pci.find_by_vendor(0x1AF4u, 0x1041u);
+                        if (!vpci) vpci = pci.find_by_vendor(0x1AF4u, 0x1000u);
+                        if (vpci) {
+                            peer_ok = peer_vnet.init_pci(pages, pci, *vpci).is_ok();
+                        }
+#endif
+                        st.check(peer_ok, "m6.peer_nic_init");
+                        if (peer_ok) {
+                            PeerSourceGuardNetDevice ecm_guarded(ecm, peer_vnet.mac_addr());
+                            PeerSourceGuardNetDevice peer_guarded(peer_vnet, ecm.mac_addr());
+                            const NetIpv4 u_ip(10u, 0u, 2u, 43u);
+                            const NetIpv4 p_ip(10u, 0u, 2u, 41u);
+                            ecm_guarded.set_peer_ip(p_ip);
+                            peer_guarded.set_peer_ip(u_ip);
+
+                            NetStack ustack;
+                            NetStack pstack;
+                            st.check(ustack.init(ecm_guarded).is_ok() && pstack.init(peer_guarded).is_ok(),
+                                     "m6.stacks_init");
+                            ustack.configure_static(NetInterfaceConfig{
+                                u_ip, NetIpv4(255u, 255u, 255u, 0u),
+                                NetIpv4(10u, 0u, 2u, 2u), NetIpv4(10u, 0u, 2u, 3u), 30u,
+                            });
+                            pstack.configure_static(NetInterfaceConfig{
+                                p_ip, NetIpv4(255u, 255u, 255u, 0u),
+                                NetIpv4(10u, 0u, 2u, 2u), NetIpv4(10u, 0u, 2u, 3u), 30u,
+                            });
+                            st.check(ustack.start_worker().is_ok() && pstack.start_worker().is_ok(),
+                                     "m6.stacks_start");
+
+                            u64 rtt_ns = 0u;
+                            st.check(ustack.ping(p_ip, 42u, 2000u, rtt_ns).is_ok(),
+                                     "m6.usb_ecm_icmp_ping");
+
+                            // Cross-NIC TCP echo round-trip.
+                            auto ls = pstack.tcp_listen(NetIpv4::any(), 9001u);
+                            st.check(ls.is_ok(), "m6.usb_tcp_listen");
+                            if (ls.is_ok()) {
+                                const u64 lfd = ls.value();
+                                Atomic<bool> tcp_ok{false};
+                                auto thr_r = Thread::spawn([&pstack, lfd, &tcp_ok]() {
+                                    auto acc = pstack.tcp_accept(lfd, 2000u);
+                                    if (acc.is_err()) return;
+                                    const u64 cfd = acc.value();
+                                    u8 rx[64]{};
+                                    auto rr = pstack.tcp_read(cfd, MutByteRef(rx, sizeof(rx)), 2000u);
+                                    if (rr.is_ok() && rr.value() > 0u) {
+                                        if (pstack.tcp_write(cfd, ByteRef(rx, rr.value()), 2000u).is_ok()) {
+                                            tcp_ok.store(true, MemoryOrder::Release);
+                                        }
+                                    }
+                                    keel::discard(pstack.tcp_close(cfd));
+                                }, "m6-tcp-srv");
+
+                                auto cs = ustack.tcp_connect(
+                                    NetEndpoint{p_ip, 9001u},
+                                    u_ip,
+                                    0u,
+                                    2000u
+                                );
+                                if (cs.is_ok()) {
+                                    const u64 fd = cs.value();
+                                    const StringRef payload = "USB_CDC_ECM_TCP_OK";
+                                    const auto se = ustack.tcp_write(
+                                        fd, ByteRef(reinterpret_cast<const u8*>(payload.data()), payload.size()), 2000u
+                                    );
+                                    u8 rx[64]{};
+                                    auto rr = ustack.tcp_read(fd, MutByteRef(rx, sizeof(rx)), 2000u);
+                                    st.check(se.is_ok() && rr.is_ok() &&
+                                                 StringRef(reinterpret_cast<const char*>(rx), rr.value()) == payload,
+                                             "m6.usb_ecm_tcp_echo");
+                                    keel::discard(ustack.tcp_close(fd));
+                                } else {
+                                    keel::println("[M6.1] tcp_connect err={}", cs.error());
+                                    st.check(false, "m6.usb_ecm_tcp_connect");
+                                }
+                                if (thr_r.is_ok()) thr_r.value().join();
+                                st.check(tcp_ok.load(MemoryOrder::Acquire), "m6.usb_ecm_tcp_srv_ok");
+                                keel::discard(pstack.tcp_close(lfd));
+                            }
+
+                            ustack.shutdown();
+                            pstack.shutdown();
+                            peer_vnet.shutdown();
+                        }
+                        ecm.shutdown();
+                    }
+                }
+            }
+            usb_bus.shutdown();
+        }
+        xhci.shutdown();
+    }
+
+    sched_reap_detached();
+    const usize free_pages_after = pages.free_pages();
+    const usize heap_free_after = freestanding_heap_free_bytes();
+    st.check(free_pages_after <= free_pages_before && (free_pages_before - free_pages_after) <= 8u,
+             "m6.zero_dma_leaks");
+    st.check(heap_free_after == heap_free_before, "m6.zero_heap_leaks");
+
+    keel::println("[PASS] M6.1 FramebufferConsole (keel::font + ramfb/GOP) + xHCI 1.2 + USB Hub + HID + MSC exFAT + CDC-ECM TCP/IP");
+}
+#endif
+
 inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     keel::println("[KEEL-BARE] arch={} page_size={}", arch_name(current_arch()), kPageSize);
     if (fb && fb->is_valid()) {
@@ -3152,6 +3500,7 @@ inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     test_preemptive_smp_scheduler(pages, st);
     test_hardware_disks_and_keel_fs_pal(pages, st);
     test_hardware_net_and_ftp_pal(pages, st);
+    test_m6_framebuffer_and_usb(pages, fb, st);
     const u64 t1 = monotonic_ticks();
     st.check(t1 >= t0, "clock.monotonic");
     st.check(freq > 0u, "clock.calibrated_freq");
