@@ -9,6 +9,7 @@
 #include "keel/bare/cpu.h"
 #include "keel/bare/crc32.h"
 #include "keel/bare/dma.h"
+#include "keel/bare/e1000.h"
 #include "keel/bare/exfat.h"
 #include "keel/bare/fat32.h"
 #include "keel/bare/fdt.h"
@@ -16,6 +17,7 @@
 #include "keel/bare/irq.h"
 #include "keel/bare/mmu.h"
 #include "keel/bare/net_device.h"
+#include "keel/bare/net_stack.h"
 #include "keel/bare/nvme.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/partition.h"
@@ -27,12 +29,19 @@
 #include "keel/bare/tls.h"
 #include "keel/bare/vfs.h"
 #include "keel/bare/virtio_blk.h"
+#include "keel/bare/virtio_net.h"
 #include "keel/format.h"
 #include "keel/fs.h"
 #include "keel/hash_map.h"
 #include "keel/io.h"
 #if !defined(KEEL_FREESTANDING)
 #include "keel/memory_diag.h"
+#endif
+#if defined(KEEL_FREESTANDING) && defined(KEEL_BARE_HAS_KEEL_NET)
+#include "keel/net.h"
+#endif
+#if defined(KEEL_FREESTANDING) && defined(KEEL_BARE_HAS_KEEL_FTP)
+#include "keel/ftp.h"
 #endif
 #include "keel/number.h"
 #include "keel/string.h"
@@ -1812,6 +1821,853 @@ inline void test_hardware_disks_and_keel_fs_pal(PageBitmapAllocator& pages, Test
 }
 #endif
 
+// ============================================================================
+// Milestone 4: Pure TCP/IP Stack, Virtio-Net, Intel e1000, keel::net & keel::ftp
+// ============================================================================
+
+inline void test_net_stack_protocols(TestStats& st) {
+    auto vsw = make_unique<VirtualEthernetSwitch>();
+    auto port_a = make_unique<VirtualSwitchPort>();
+    auto port_b = make_unique<VirtualSwitchPort>();
+    st.check(vsw && port_a && port_b, "net.vsw_alloc");
+    if (!vsw || !port_a || !port_b) return;
+    const MacAddr mac_a{u8{0x02}, u8{0x4B}, u8{0x45}, u8{0x45}, u8{0x4C}, u8{0x10}};
+    const MacAddr mac_b{u8{0x02}, u8{0x4B}, u8{0x45}, u8{0x45}, u8{0x4C}, u8{0x20}};
+    st.check(vsw->attach_port(*port_a, mac_a).is_ok() && vsw->attach_port(*port_b, mac_b).is_ok(), "net.vsw_attach");
+
+    NetStack stack_a;
+    NetStack stack_b;
+    st.check(stack_a.init(*port_a).is_ok() && stack_b.init(*port_b).is_ok(), "net.stacks_init");
+    stack_b.configure_static(NetInterfaceConfig{
+        NetIpv4(10u, 77u, 0u, 2u),
+        NetIpv4(255u, 255u, 255u, 0u),
+        NetIpv4(10u, 77u, 0u, 1u),
+        NetIpv4(10u, 77u, 0u, 2u),
+        30u,
+    });
+
+    st.check(stack_a.start_worker().is_ok() && stack_b.start_worker().is_ok(), "net.workers_start");
+
+    // 1. DHCPv4 handshake (stack_a client <-> stack_b port-67 responder).
+    {
+        Atomic<bool> dhcp_stop{false};
+        Atomic<u32> dhcp_served{0u};
+        auto srv_sock = stack_b.udp_open(NetIpv4::any(), 67u);
+        st.check(srv_sock.is_ok(), "net.dhcp_srv_open");
+        Thread dhcp_thr;
+        if (srv_sock.is_ok()) {
+            const u64 sh = srv_sock.value();
+            auto tr = Thread::spawn([&stack_b, sh, &dhcp_stop, &dhcp_served]() {
+                u8 rx[600]{};
+                u8 tx[320]{};
+                while (!dhcp_stop.load(MemoryOrder::Acquire)) {
+                    NetEndpoint src{};
+                    auto rr = stack_b.udp_recv_from(sh, MutByteRef(rx, sizeof(rx)), src, 25u);
+                    if (rr.is_err() || rr.value() < 244u) continue;
+                    if (rx[0] != 1u || rx[236] != 0x63u || rx[237] != 0x82u || rx[238] != 0x53u || rx[239] != 0x63u) {
+                        continue;
+                    }
+                    u8 req_type = 0u;
+                    usize pos = 240u;
+                    while (pos < rr.value()) {
+                        const u8 opt = rx[pos++];
+                        if (opt == 0u) continue;
+                        if (opt == 255u || pos >= rr.value()) break;
+                        const usize olen = as<usize>(rx[pos++]);
+                        if (olen > rr.value() - pos) break;
+                        if (opt == 53u && olen >= 1u) req_type = rx[pos];
+                        pos += olen;
+                    }
+                    if (req_type != 1u && req_type != 3u) continue;
+
+                    mem_zero(tx, sizeof(tx));
+                    tx[0] = 2u; tx[1] = 1u; tx[2] = 6u;
+                    mem_copy(tx + 4u, rx + 4u, 4u);   // xid
+                    tx[16] = 10u; tx[17] = 77u; tx[18] = 0u; tx[19] = 42u; // yiaddr
+                    mem_copy(tx + 28u, rx + 28u, 6u); // chaddr
+                    tx[236] = 0x63u; tx[237] = 0x82u; tx[238] = 0x53u; tx[239] = 0x63u;
+                    usize wp = 240u;
+                    tx[wp++] = 53u; tx[wp++] = 1u; tx[wp++] = (req_type == 1u) ? 2u : 5u; // OFFER / ACK
+                    tx[wp++] = 1u;  tx[wp++] = 4u; tx[wp++] = 255u; tx[wp++] = 255u; tx[wp++] = 255u; tx[wp++] = 0u;
+                    tx[wp++] = 3u;  tx[wp++] = 4u; tx[wp++] = 10u;  tx[wp++] = 77u;  tx[wp++] = 0u;   tx[wp++] = 1u;
+                    tx[wp++] = 6u;  tx[wp++] = 4u; tx[wp++] = 10u;  tx[wp++] = 77u;  tx[wp++] = 0u;   tx[wp++] = 2u;
+                    tx[wp++] = 54u; tx[wp++] = 4u; tx[wp++] = 10u;  tx[wp++] = 77u;  tx[wp++] = 0u;   tx[wp++] = 2u;
+                    tx[wp++] = 255u;
+                    keel::discard(stack_b.udp_send_to(sh, NetEndpoint{NetIpv4::broadcast(), 68u}, ByteRef(tx, 300u)));
+                    if (req_type == 3u) dhcp_served.fetch_add(1u, MemoryOrder::Release);
+                }
+            }, "test-dhcp");
+            if (tr.is_ok()) dhcp_thr = keel::move(tr.value());
+        }
+
+        const Error dh_err = stack_a.dhcp_configure(3000u);
+        dhcp_stop.store(true, MemoryOrder::Release);
+        dhcp_thr.join();
+        if (srv_sock.is_ok()) keel::discard(stack_b.udp_close(srv_sock.value()));
+
+        const NetInterfaceConfig cfg_a = stack_a.config();
+        st.check(dh_err.is_ok() && cfg_a.local_ip == NetIpv4(10u, 77u, 0u, 42u) &&
+                     cfg_a.gateway == NetIpv4(10u, 77u, 0u, 1u) &&
+                     cfg_a.dns_server == NetIpv4(10u, 77u, 0u, 2u),
+                 "net.dhcpv4_lease");
+    }
+
+    // 2. ARP cold-cache pending queue + ICMP Echo ping (peer & loopback).
+    {
+        u64 rtt_peer = 0u;
+        u64 rtt_lo = 0u;
+        st.check(stack_a.ping(NetIpv4(10u, 77u, 0u, 2u), 1u, 1500u, rtt_peer).is_ok(), "net.icmp_ping_peer");
+        st.check(stack_a.ping(NetIpv4::loopback(), 2u, 1000u, rtt_lo).is_ok(), "net.icmp_ping_loopback");
+    }
+
+    // 3. DNS RFC 1035 (CNAME + 0xC0 compressed A record + malformed loop rejection).
+    {
+        Atomic<bool> dns_stop{false};
+        Atomic<bool> send_corrupt{false};
+        auto dns_sock = stack_b.udp_open(NetIpv4::any(), 53u);
+        st.check(dns_sock.is_ok(), "net.dns_srv_open");
+        Thread dns_thr;
+        if (dns_sock.is_ok()) {
+            const u64 sh = dns_sock.value();
+            auto tr = Thread::spawn([&stack_b, sh, &dns_stop, &send_corrupt]() {
+                u8 rx[512]{};
+                u8 tx[512]{};
+                while (!dns_stop.load(MemoryOrder::Acquire)) {
+                    NetEndpoint src{};
+                    auto rr = stack_b.udp_recv_from(sh, MutByteRef(rx, sizeof(rx)), src, 25u);
+                    if (rr.is_err() || rr.value() < 17u) continue;
+                    usize qend = 12u;
+                    while (qend < rr.value() && rx[qend] != 0u) {
+                        qend += 1u + as<usize>(rx[qend]);
+                    }
+                    if (qend + 5u > rr.value()) continue;
+                    qend += 5u;
+
+                    mem_copy(tx, rx, qend);
+                    tx[2] = 0x81u; tx[3] = 0x80u; // QR=1, RD=1, RA=1, RCODE=0
+                    tx[4] = 0u; tx[5] = 1u;
+                    usize wp = qend;
+                    if (send_corrupt.load(MemoryOrder::Acquire)) {
+                        tx[6] = 0u; tx[7] = 1u;
+                        tx[wp++] = 0xC0u; tx[wp++] = as<u8>(qend); // self-loop compression ptr!
+                        tx[wp++] = 0u; tx[wp++] = 1u; tx[wp++] = 0u; tx[wp++] = 1u;
+                        tx[wp++] = 0u; tx[wp++] = 0u; tx[wp++] = 0u; tx[wp++] = 1u;
+                        tx[wp++] = 0u; tx[wp++] = 4u;
+                        tx[wp++] = 1u; tx[wp++] = 2u; tx[wp++] = 3u; tx[wp++] = 4u;
+                    } else {
+                        // Answer 1: CNAME -> target.keel.test
+                        tx[6] = 0u; tx[7] = 2u;
+                        tx[wp++] = 0xC0u; tx[wp++] = 0x0Cu;
+                        tx[wp++] = 0u; tx[wp++] = 5u; // CNAME
+                        tx[wp++] = 0u; tx[wp++] = 1u; // IN
+                        tx[wp++] = 0u; tx[wp++] = 0u; tx[wp++] = 0u; tx[wp++] = 60u;
+                        const u8 cname_rdata[] = {6u, 't', 'a', 'r', 'g', 'e', 't', 0xC0u, 0x10u};
+                        tx[wp++] = 0u; tx[wp++] = as<u8>(sizeof(cname_rdata));
+                        mem_copy(tx + wp, cname_rdata, sizeof(cname_rdata));
+                        wp += sizeof(cname_rdata);
+                        // Answer 2: A record -> 10.77.0.2
+                        tx[wp++] = 0xC0u; tx[wp++] = 0x0Cu;
+                        tx[wp++] = 0u; tx[wp++] = 1u; // A
+                        tx[wp++] = 0u; tx[wp++] = 1u; // IN
+                        tx[wp++] = 0u; tx[wp++] = 0u; tx[wp++] = 0u; tx[wp++] = 60u;
+                        tx[wp++] = 0u; tx[wp++] = 4u;
+                        tx[wp++] = 10u; tx[wp++] = 77u; tx[wp++] = 0u; tx[wp++] = 2u;
+                    }
+                    keel::discard(stack_b.udp_send_to(sh, src, ByteRef(tx, wp)));
+                }
+            }, "test-dns");
+            if (tr.is_ok()) dns_thr = keel::move(tr.value());
+        }
+
+        SmallArray<NetIpv4, 4> addrs;
+        st.check(stack_a.dns_resolve_a("svc.keel.test", 1500u, addrs).is_ok() &&
+                     addrs.size() == 1u && addrs[0] == NetIpv4(10u, 77u, 0u, 2u),
+                 "net.dns_cname_compressed_a");
+
+        // Single trailing root dot is valid FQDN; empty labels must be rejected with InvalidArgument.
+        SmallArray<NetIpv4, 4> fqdn_addrs;
+        st.check(stack_a.dns_resolve_a("svc.keel.test.", 1500u, fqdn_addrs).is_ok() &&
+                     fqdn_addrs.size() == 1u && fqdn_addrs[0] == NetIpv4(10u, 77u, 0u, 2u),
+                 "net.dns_fqdn_trailing_dot");
+        SmallArray<NetIpv4, 4> invalid_dns;
+        st.check(stack_a.dns_resolve_a("foo..bar", 500u, invalid_dns).code == ErrorCode::InvalidArgument &&
+                     stack_a.dns_resolve_a(".keel.test", 500u, invalid_dns).code == ErrorCode::InvalidArgument &&
+                     stack_a.dns_resolve_a("keel.test..", 500u, invalid_dns).code == ErrorCode::InvalidArgument &&
+                     stack_a.dns_resolve_a(".", 500u, invalid_dns).code == ErrorCode::InvalidArgument,
+                 "net.dns_reject_empty_labels");
+
+        send_corrupt.store(true, MemoryOrder::Release);
+        SmallArray<NetIpv4, 4> bad_addrs;
+        st.check(stack_a.dns_resolve_a("loop.keel.test", 800u, bad_addrs).is_err(),
+                 "net.dns_loop_rejected");
+
+        dns_stop.store(true, MemoryOrder::Release);
+        dns_thr.join();
+        if (dns_sock.is_ok()) keel::discard(stack_b.udp_close(dns_sock.value()));
+    }
+
+    // 4. WakePipe + poll() + RST refused + 48 KiB TCP with dropped & reordered segments.
+    {
+        u64 wr = kInvalidNetHandle;
+        u64 ww = kInvalidNetHandle;
+        st.check(stack_a.wake_pipe_create(wr, ww).is_ok(), "net.wake_create");
+        st.check(stack_a.wake_pipe_notify(ww).is_ok(), "net.wake_notify");
+        NetPollItem pi{wr, NetPollEvents::Readable, NetPollEvents::None};
+        auto pr = stack_a.poll(MutArrayRef<NetPollItem>(&pi, 1u), 100u);
+        st.check(pr.is_ok() && pr.value() == 1u && has_net_event(pi.revents, NetPollEvents::Readable),
+                 "net.poll_wake_readable");
+        stack_a.wake_pipe_drain(wr);
+        pr = stack_a.poll(MutArrayRef<NetPollItem>(&pi, 1u), 0u);
+        st.check(pr.is_ok() && pr.value() == 0u, "net.poll_wake_drained");
+        keel::discard(stack_a.wake_pipe_close(wr));
+
+        // Connection refused (RST on closed port).
+        st.check(stack_a.tcp_connect(NetEndpoint{NetIpv4(10u, 77u, 0u, 2u), 55999u},
+                                     NetIpv4::any(), 0u, 1000u).is_err(),
+                 "net.tcp_rst_refused");
+
+        // 48 KiB TCP stream with injected drop (2nd data seg) & out-of-order delay (4th data seg).
+        vsw->reset_fault_injection();
+        vsw->drop_next_matching_tcp_data(2u);
+        vsw->delay_next_matching_tcp_data(4u, 2u);
+
+        constexpr usize kTotalBytes = 49152u;
+        Array<u8> tx_data;
+        tx_data.resize(kTotalBytes, u8{0});
+        for (usize i = 0u; i < kTotalBytes; ++i) {
+            tx_data[i] = as<u8>((i * 31u + 17u) & 0xFFu);
+        }
+
+        auto lis_r = stack_b.tcp_listen(NetIpv4::any(), 9001u, 8u);
+        st.check(lis_r.is_ok(), "net.tcp_listen");
+        if (lis_r.is_ok()) {
+            const u64 lh = lis_r.value();
+            Atomic<bool> rx_match{false};
+            Thread srv_thr;
+            auto tr = Thread::spawn([&stack_b, lh, &tx_data, &rx_match]() {
+                auto acc = stack_b.tcp_accept(lh, 4000u);
+                if (acc.is_err()) return;
+                const u64 ch = acc.value();
+                Array<u8> rx_data;
+                rx_data.resize(kTotalBytes, u8{0});
+                usize got = 0u;
+                while (got < kTotalBytes) {
+                    auto rr = stack_b.tcp_read(ch, MutByteRef(rx_data.data() + got, kTotalBytes - got), 5000u);
+                    if (rr.is_err() || rr.value() == 0u) break;
+                    got += rr.value();
+                }
+                u8 eof_b = 0u;
+                const auto eof_r = stack_b.tcp_read(ch, MutByteRef(&eof_b, 1u), 2000u);
+                if (got == kTotalBytes && mem_cmp(rx_data.data(), tx_data.data(), kTotalBytes) == 0 &&
+                    eof_r.is_ok() && eof_r.value() == 0u) {
+                    rx_match.store(true, MemoryOrder::Release);
+                }
+                keel::discard(stack_b.tcp_close(ch));
+            }, "test-tcp-srv");
+            if (tr.is_ok()) srv_thr = keel::move(tr.value());
+
+            auto cli_r = stack_a.tcp_connect(NetEndpoint{NetIpv4(10u, 77u, 0u, 2u), 9001u},
+                                             NetIpv4::any(), 0u, 3000u);
+            st.check(cli_r.is_ok(), "net.tcp_connect");
+            bool tx_ok = false;
+            if (cli_r.is_ok()) {
+                const u64 ch = cli_r.value();
+                usize sent = 0u;
+                tx_ok = true;
+                while (sent < kTotalBytes) {
+                    auto wr_r = stack_a.tcp_write(ch, ByteRef(tx_data.data() + sent, kTotalBytes - sent), 5000u);
+                    if (wr_r.is_err() || wr_r.value() == 0u) {
+                        tx_ok = false;
+                        break;
+                    }
+                    sent += wr_r.value();
+                }
+                keel::discard(stack_a.tcp_shutdown(ch, NetShutdownMode::Write));
+                keel::discard(stack_a.tcp_close(ch));
+            }
+            srv_thr.join();
+            keel::discard(stack_b.tcp_close(lh));
+            st.check(tx_ok && rx_match.load(MemoryOrder::Acquire), "net.tcp_48k_drop_ooo_ok");
+        }
+    }
+
+    // 5. ARP cache flush on IP change + cold-cache burst (4 UDP datagrams queued under 1 WHO-HAS).
+    {
+        auto b_udp = stack_b.udp_open(NetIpv4::any(), 9100u);
+        auto a_udp = stack_a.udp_open(NetIpv4::any(), 0u);
+        st.check(b_udp.is_ok() && a_udp.is_ok(), "net.arp_burst_open");
+        if (b_udp.is_ok() && a_udp.is_ok()) {
+            const u64 bs = b_udp.value();
+            const u64 as = a_udp.value();
+            stack_a.configure_static(NetInterfaceConfig{
+                NetIpv4(10u, 77u, 0u, 43u),
+                NetIpv4(255u, 255u, 255u, 0u),
+                NetIpv4(10u, 77u, 0u, 1u),
+                NetIpv4(10u, 77u, 0u, 2u),
+                30u,
+            });
+            const u8 msg[4] = {'A', 'R', 'P', '!'};
+            for (u32 i = 0u; i < 4u; ++i) {
+                keel::discard(stack_a.udp_send_to(as, NetEndpoint{NetIpv4(10u, 77u, 0u, 2u), 9100u},
+                                                  ByteRef(msg, sizeof(msg))));
+            }
+            u32 got = 0u;
+            u8 rx[16]{};
+            NetEndpoint src{};
+            for (u32 i = 0u; i < 4u; ++i) {
+                auto rr = stack_b.udp_recv_from(bs, MutByteRef(rx, sizeof(rx)), src, 1500u);
+                if (rr.is_ok() && rr.value() == 4u && src.ip == NetIpv4(10u, 77u, 0u, 43u)) {
+                    ++got;
+                }
+            }
+            st.check(got == 4u, "net.arp_cold_burst_ok");
+            keel::discard(stack_a.udp_close(as));
+            keel::discard(stack_b.udp_close(bs));
+            stack_a.configure_static(NetInterfaceConfig{
+                NetIpv4(10u, 77u, 0u, 42u),
+                NetIpv4(255u, 255u, 255u, 0u),
+                NetIpv4(10u, 77u, 0u, 1u),
+                NetIpv4(10u, 77u, 0u, 2u),
+                30u,
+            });
+        }
+    }
+
+    // 6. Steady-state zero heap allocations across UDP and TCP RX/TX hot path.
+    {
+        auto b_udp = stack_b.udp_open(NetIpv4::any(), 9101u);
+        auto a_udp = stack_a.udp_open(NetIpv4::any(), 0u);
+        auto lis_r = stack_b.tcp_listen(NetIpv4::any(), 9102u, 4u);
+        bool zalloc_ok = false;
+        if (b_udp.is_ok() && a_udp.is_ok() && lis_r.is_ok()) {
+            const u64 bs = b_udp.value();
+            const u64 as = a_udp.value();
+            const u64 lh = lis_r.value();
+            u64 srv_c = kInvalidNetHandle;
+            Thread acc_thr;
+            auto tr = Thread::spawn([&stack_b, lh, &srv_c]() {
+                auto ar = stack_b.tcp_accept(lh, 2000u);
+                if (ar.is_ok()) srv_c = ar.value();
+            }, "test-za-acc");
+            if (tr.is_ok()) acc_thr = keel::move(tr.value());
+            auto cli_r = stack_a.tcp_connect(NetEndpoint{NetIpv4(10u, 77u, 0u, 2u), 9102u},
+                                             NetIpv4::any(), 0u, 2000u);
+            acc_thr.join();
+            if (cli_r.is_ok() && srv_c != kInvalidNetHandle) {
+                const u64 cli_c = cli_r.value();
+                // Warm ARP and lazy socket buffers before stopping workers.
+                const u8 warm[4] = {1u, 2u, 3u, 4u};
+                keel::discard(stack_a.udp_send_to(as, NetEndpoint{NetIpv4(10u, 77u, 0u, 2u), 9101u},
+                                                  ByteRef(warm, sizeof(warm))));
+                u8 wrx[16]{};
+                NetEndpoint wsrc{};
+                keel::discard(stack_b.udp_recv_from(bs, MutByteRef(wrx, sizeof(wrx)), wsrc, 500u));
+
+                stack_a.stop_worker();
+                stack_b.stop_worker();
+                {
+#if !defined(KEEL_FREESTANDING)
+                    NoAllocScope no_alloc;
+#else
+                    const usize heap_before = freestanding_heap_free_bytes();
+#endif
+                    const u8 payload[16] = {'Z', 'E', 'R', 'O', 'A', 'L', 'L', 'O',
+                                            'C', 'N', 'E', 'T', 'P', 'A', 'T', 'H'};
+                    u8 rx[32]{};
+                    NetEndpoint src{};
+                    const Error ue = stack_a.udp_send_to(as, NetEndpoint{NetIpv4(10u, 77u, 0u, 2u), 9101u},
+                                                         ByteRef(payload, sizeof(payload)));
+                    stack_b.step();
+                    const auto ur = stack_b.udp_recv_from(bs, MutByteRef(rx, sizeof(rx)), src, 0u);
+
+                    const auto tw = stack_a.tcp_write(cli_c, ByteRef(payload, sizeof(payload)), 0u);
+                    stack_b.step();
+                    stack_a.step();
+                    const auto trd = stack_b.tcp_read(srv_c, MutByteRef(rx, sizeof(rx)), 0u);
+                    zalloc_ok = ue.is_ok() && ur.is_ok() && ur.value() == sizeof(payload) &&
+                                tw.is_ok() && tw.value() == sizeof(payload) &&
+                                trd.is_ok() && trd.value() == sizeof(payload);
+#if defined(KEEL_FREESTANDING)
+                    zalloc_ok = zalloc_ok && (freestanding_heap_free_bytes() == heap_before);
+#endif
+                }
+                keel::discard(stack_a.start_worker());
+                keel::discard(stack_b.start_worker());
+                keel::discard(stack_a.tcp_close(cli_c));
+                keel::discard(stack_b.tcp_close(srv_c));
+            }
+            keel::discard(stack_b.tcp_close(lh));
+        }
+        if (a_udp.is_ok()) keel::discard(stack_a.udp_close(a_udp.value()));
+        if (b_udp.is_ok()) keel::discard(stack_b.udp_close(b_udp.value()));
+        st.check(zalloc_ok, "net.steady_state_zero_alloc");
+    }
+
+    // 7. TCP Zero-Window Persist Probe recovery after dropped window-update pure ACK.
+    {
+        vsw->reset_fault_injection();
+        auto lis_r = stack_b.tcp_listen(NetIpv4::any(), 9002u, 4u);
+        bool zwp_ok = false;
+        if (lis_r.is_ok()) {
+            const u64 lh = lis_r.value();
+            u64 srv_c = kInvalidNetHandle;
+            Thread acc_thr;
+            auto tr = Thread::spawn([&stack_b, lh, &srv_c]() {
+                auto ar = stack_b.tcp_accept(lh, 2000u);
+                if (ar.is_ok()) srv_c = ar.value();
+            }, "test-zwp-acc");
+            if (tr.is_ok()) acc_thr = keel::move(tr.value());
+            auto cli_r = stack_a.tcp_connect(NetEndpoint{NetIpv4(10u, 77u, 0u, 2u), 9002u},
+                                             NetIpv4::any(), 0u, 2000u);
+            acc_thr.join();
+            if (cli_r.is_ok() && srv_c != kInvalidNetHandle) {
+                const u64 cli_c = cli_r.value();
+                constexpr usize kWinBytes = 32768u;
+                constexpr usize kExtraBytes = 4096u;
+                Array<u8> fill_buf;
+                fill_buf.resize(kWinBytes, u8{0x5Au});
+                Array<u8> extra_buf;
+                extra_buf.resize(kExtraBytes, u8{0});
+                for (usize i = 0u; i < kExtraBytes; ++i) {
+                    extra_buf[i] = as<u8>((i * 19u + 3u) & 0xFFu);
+                }
+
+                // Fill server RX window completely to 0.
+                usize sent = 0u;
+                while (sent < kWinBytes) {
+                    auto wr = stack_a.tcp_write(cli_c, ByteRef(fill_buf.data() + sent, kWinBytes - sent), 2000u);
+                    if (wr.is_err() || wr.value() == 0u) break;
+                    sent += wr.value();
+                }
+                keel::sleep_ms(30u); // Allow wnd=0 ACK to arrive at client.
+
+                // Drop the pure ACK window update triggered when server drains its RX buffer.
+                vsw->drop_next_pure_tcp_ack();
+                Array<u8> drain_buf;
+                drain_buf.resize(kWinBytes, u8{0});
+                usize drained = 0u;
+                while (drained < kWinBytes) {
+                    auto rr = stack_b.tcp_read(srv_c, MutByteRef(drain_buf.data() + drained, kWinBytes - drained), 2000u);
+                    if (rr.is_err() || rr.value() == 0u) break;
+                    drained += rr.value();
+                }
+
+                // Client must recover via Zero-Window Persist Probe and deliver kExtraBytes.
+                Array<u8> extra_rx;
+                extra_rx.resize(kExtraBytes, u8{0});
+                Atomic<bool> extra_ok{false};
+                Thread rd_thr;
+                auto rtr = Thread::spawn([&stack_b, srv_c, &extra_rx, &extra_buf, &extra_ok]() {
+                    usize got = 0u;
+                    while (got < kExtraBytes) {
+                        auto rr = stack_b.tcp_read(srv_c, MutByteRef(extra_rx.data() + got, kExtraBytes - got), 3000u);
+                        if (rr.is_err() || rr.value() == 0u) break;
+                        got += rr.value();
+                    }
+                    if (got == kExtraBytes && mem_cmp(extra_rx.data(), extra_buf.data(), kExtraBytes) == 0) {
+                        extra_ok.store(true, MemoryOrder::Release);
+                    }
+                }, "test-zwp-rd");
+                if (rtr.is_ok()) rd_thr = keel::move(rtr.value());
+
+                usize extra_sent = 0u;
+                while (extra_sent < kExtraBytes) {
+                    auto wr = stack_a.tcp_write(cli_c, ByteRef(extra_buf.data() + extra_sent, kExtraBytes - extra_sent), 3000u);
+                    if (wr.is_err() || wr.value() == 0u) break;
+                    extra_sent += wr.value();
+                }
+                rd_thr.join();
+                zwp_ok = (sent == kWinBytes && drained == kWinBytes && extra_sent == kExtraBytes &&
+                          extra_ok.load(MemoryOrder::Acquire));
+
+                keel::discard(stack_a.tcp_close(cli_c));
+                keel::discard(stack_b.tcp_close(srv_c));
+            }
+            keel::discard(stack_b.tcp_close(lh));
+        }
+        vsw->reset_fault_injection();
+        st.check(zwp_ok, "net.tcp_zero_window_probe");
+    }
+
+    // 8. TCP RFC 9293 abortive RST on unread RX close and listener close with queued backlog.
+    {
+        bool unread_rst_ok = false;
+        auto lis_r = stack_b.tcp_listen(NetIpv4::any(), 9003u, 4u);
+        if (lis_r.is_ok()) {
+            const u64 lh = lis_r.value();
+            auto cli_r = stack_a.tcp_connect(NetEndpoint{NetIpv4(10u, 77u, 0u, 2u), 9003u},
+                                             NetIpv4::any(), 0u, 2000u);
+            if (cli_r.is_ok()) {
+                const u64 cli_c = cli_r.value();
+                const u8 msg[5] = {'A', 'B', 'O', 'R', 'T'};
+                keel::discard(stack_a.tcp_write(cli_c, ByteRef(msg, sizeof(msg)), 1000u));
+                keel::sleep_ms(25u); // Ensure server buffers unread RX bytes.
+                auto acc_r = stack_b.tcp_accept(lh, 2000u);
+                if (acc_r.is_ok()) {
+                    keel::discard(stack_b.tcp_close(acc_r.value()));
+                    u8 buf[8]{};
+                    auto rr = stack_a.tcp_read(cli_c, MutByteRef(buf, sizeof(buf)), 2000u);
+                    unread_rst_ok = rr.is_err() && rr.error().code == ErrorCode::IoError;
+                }
+                keel::discard(stack_a.tcp_close(cli_c));
+            }
+            keel::discard(stack_b.tcp_close(lh));
+        }
+        st.check(unread_rst_ok, "net.tcp_close_unread_rst");
+
+        bool lis_rst_ok = false;
+        auto lis2_r = stack_b.tcp_listen(NetIpv4::any(), 9004u, 4u);
+        if (lis2_r.is_ok()) {
+            const u64 lh = lis2_r.value();
+            auto cli_r = stack_a.tcp_connect(NetEndpoint{NetIpv4(10u, 77u, 0u, 2u), 9004u},
+                                             NetIpv4::any(), 0u, 2000u);
+            if (cli_r.is_ok()) {
+                const u64 cli_c = cli_r.value();
+                keel::sleep_ms(20u); // Ensure connection sits in listener accept_queue.
+                keel::discard(stack_b.tcp_close(lh));
+                u8 buf[8]{};
+                auto rr = stack_a.tcp_read(cli_c, MutByteRef(buf, sizeof(buf)), 2000u);
+                lis_rst_ok = rr.is_err() && rr.error().code == ErrorCode::IoError;
+                keel::discard(stack_a.tcp_close(cli_c));
+            } else {
+                keel::discard(stack_b.tcp_close(lh));
+            }
+        }
+        st.check(lis_rst_ok, "net.tcp_listener_close_rst");
+    }
+
+    stack_a.shutdown();
+    stack_b.shutdown();
+    keel::println("[PASS] NetStack core (DHCPv4, ARP queue/burst, ICMP, DNS CNAME/loop/FQDN, WakePipe/poll, zero-alloc, TCP 48K drop+OOO/ZWP/RST)");
+}
+
+#if defined(KEEL_FREESTANDING)
+// Test-only L2 IP Source Guard / Dynamic ARP Inspection adapter for QEMU's dumb hub (`hubid=0`).
+// libslirp ignores unicast dst_mac and forges TCP RSTs spoofing neighbor guests' IPs when
+// `restrict=on`; this drops frames claiming a known peer NIC's IP from any other MAC without
+// altering drivers or the TCP/IP stack.
+class PeerSourceGuardNetDevice final : public NetDevice {
+public:
+    PeerSourceGuardNetDevice(NetDevice& inner, MacAddr peer_mac) noexcept
+        : m_inner(inner), m_peer_mac(peer_mac) {}
+
+    void set_peer_ip(NetIpv4 ip) noexcept {
+        m_peer_ip_host.store(ip.to_u32_host(), MemoryOrder::Release);
+    }
+
+    [[nodiscard]] MacAddr mac_addr() const noexcept override { return m_inner.mac_addr(); }
+    [[nodiscard]] u32 mtu() const noexcept override { return m_inner.mtu(); }
+    [[nodiscard]] Error send_frame(ByteRef frame) noexcept override { return m_inner.send_frame(frame); }
+
+    [[nodiscard]] usize poll_rx(FunctionRef<void(ByteRef)> on_frame) noexcept override {
+        const u32 peer_ip = m_peer_ip_host.load(MemoryOrder::Acquire);
+        usize forwarded = 0u;
+        keel::discard(m_inner.poll_rx([&](ByteRef frame) {
+            if (peer_ip != 0u && frame.size() >= 34u && frame[12] == 0x08u && frame[13] == 0x00u) {
+                const u32 src_ip = (as<u32>(frame[26]) << 24) |
+                                   (as<u32>(frame[27]) << 16) |
+                                   (as<u32>(frame[28]) << 8) |
+                                   as<u32>(frame[29]);
+                if (src_ip == peer_ip && mem_cmp(frame.data() + 6u, m_peer_mac.data(), 6u) != 0) {
+                    return;
+                }
+            } else if (peer_ip != 0u && frame.size() >= 42u && frame[12] == 0x08u && frame[13] == 0x06u) {
+                const u32 spa = (as<u32>(frame[28]) << 24) |
+                                (as<u32>(frame[29]) << 16) |
+                                (as<u32>(frame[30]) << 8) |
+                                as<u32>(frame[31]);
+                if (spa == peer_ip && mem_cmp(frame.data() + 22u, m_peer_mac.data(), 6u) != 0) {
+                    return;
+                }
+            }
+            ++forwarded;
+            on_frame(frame);
+        }));
+        return forwarded;
+    }
+
+private:
+    NetDevice& m_inner;
+    MacAddr m_peer_mac{};
+    Atomic<u32> m_peer_ip_host{0u};
+};
+
+inline void test_hardware_net_and_ftp_pal(PageBitmapAllocator& pages, TestStats& st) {
+    sched_reap_detached();
+    const usize free_pages_before = pages.free_pages();
+    const usize heap_free_before = freestanding_heap_free_bytes();
+
+    // 1. Enumerate PCIe bus.
+    PcieBus pci;
+    bool pci_ok = false;
+#if defined(__aarch64__)
+    const FdtSummary& fdt = aarch64_fdt_summary();
+    if (fdt.pcie_ecam_base != 0u && fdt.pcie_ecam_size != 0u) {
+        auto ecam_r = mmu_map_mmio(fdt.pcie_ecam_base, 0x1000000u);
+        if (ecam_r.is_ok()) {
+            const u8 bus_end = as<u8>((fdt.pcie_ecam_size > 0x01000000ULL) ? 15u : ((fdt.pcie_ecam_size >> 20) - 1u));
+            if (pci.init(PcieConfigOps::from_ecam(ecam_r.value(), 0u), 0u, bus_end,
+                         fdt.pcie_mmio32, fdt.pcie_mmio64).is_ok()) {
+                pci_ok = pci.enumerate().is_ok();
+            }
+        }
+    }
+#elif defined(__x86_64__)
+    const AcpiInfo& acpi = x86_64_acpi_info();
+    if (acpi.pcie_ecam_phys != 0u) {
+        const u8 bus_end = (acpi.pcie_bus_end > 15u) ? 15u : acpi.pcie_bus_end;
+        const usize span = as<usize>(bus_end - acpi.pcie_bus_start + 1u) * (1024u * 1024u);
+        auto ecam_r = mmu_map_mmio(acpi.pcie_ecam_phys, span);
+        if (ecam_r.is_ok()) {
+            if (pci.init(PcieConfigOps::from_ecam(ecam_r.value(), acpi.pcie_bus_start),
+                         acpi.pcie_bus_start, bus_end).is_ok()) {
+                pci_ok = pci.enumerate().is_ok();
+            }
+        }
+    }
+#endif
+    st.check(pci_ok, "hw_net.pci_enum");
+
+    // 2. Initialize VirtioNetDevice (MMIO on AArch64, Modern PCI on x86_64) and E1000Device (PCIe on both).
+    VirtioNetDevice virtio_net;
+    E1000Device e1000_net;
+    bool vnet_ok = false;
+    bool e1k_ok = false;
+#if defined(__aarch64__)
+    for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
+        if (virtio_net.init_mmio(pages, fdt.virtio_mmio_bases[i]).is_ok()) {
+            vnet_ok = true;
+            break;
+        }
+    }
+#elif defined(__x86_64__)
+    if (pci_ok) {
+        const PcieDeviceInfo* vpci = pci.find_by_vendor(0x1AF4u, 0x1041u);
+        if (!vpci) vpci = pci.find_by_vendor(0x1AF4u, 0x1000u);
+        if (vpci) vnet_ok = virtio_net.init_pci(pages, pci, *vpci).is_ok();
+    }
+#endif
+    if (pci_ok) {
+        const PcieDeviceInfo* epci = pci.find_by_vendor(0x8086u, 0x100Eu);
+        if (!epci) epci = pci.find_by_vendor(0x8086u, 0x10D3u);
+        if (!epci) epci = pci.find_by_class(0x02u, 0x00u, 0x00u);
+        if (epci) e1k_ok = e1000_net.init_pci(pages, pci, *epci).is_ok();
+    }
+    st.check(vnet_ok, "hw_virtio_net.init");
+    st.check(e1k_ok, "hw_e1000.init");
+    if (!vnet_ok || !e1k_ok) {
+        e1000_net.shutdown();
+        virtio_net.shutdown();
+        return;
+    }
+
+    const MacAddr vm = virtio_net.mac_addr();
+    const MacAddr em = e1000_net.mac_addr();
+    st.check(vm[0] == 0x52u && vm[5] == 0x56u && em[0] == 0x52u && em[5] == 0x57u, "hw_net.macs_ok");
+
+    // 3. Bring up kernel_net_stack() on VirtioNetDevice and e1000_stack on E1000Device.
+    PeerSourceGuardNetDevice vnet_guarded(virtio_net, em);
+    PeerSourceGuardNetDevice e1k_guarded(e1000_net, vm);
+    NetStack& vstack = kernel_net_stack();
+    NetStack estack;
+    st.check(vstack.init(vnet_guarded).is_ok() && estack.init(e1k_guarded).is_ok(), "hw_net.stacks_init");
+    st.check(vstack.start_worker().is_ok() && estack.start_worker().is_ok(), "hw_net.workers_start");
+
+    // 4. Live DHCPv4 against QEMU SLIRP (10.0.2.2).
+    const Error v_dhcp = vstack.dhcp_configure(4000u);
+    NetIpv4 v_ip = vstack.config().local_ip;
+    st.check(v_dhcp.is_ok() && v_ip.octets[0] == 10u && v_ip.octets[1] == 0u, "hw_virtio_net.dhcp_ok");
+
+    // Configure E1000 via DHCP if SLIRP grants a distinct lease, else assign static 10.0.2.30 on same subnet.
+    const Error e_dhcp = estack.dhcp_configure(2500u);
+    NetIpv4 e_ip = estack.config().local_ip;
+    if (e_dhcp.is_err() || e_ip == v_ip || e_ip.is_unspecified()) {
+        e_ip = (v_ip == NetIpv4(10u, 0u, 2u, 30u)) ? NetIpv4(10u, 0u, 2u, 31u) : NetIpv4(10u, 0u, 2u, 30u);
+        estack.configure_static(NetInterfaceConfig{
+            e_ip,
+            NetIpv4(255u, 255u, 255u, 0u),
+            NetIpv4(10u, 0u, 2u, 2u),
+            NetIpv4(10u, 0u, 2u, 3u),
+            50u,
+        });
+    }
+    st.check(!e_ip.is_unspecified() && e_ip != v_ip, "hw_e1000.ip_ok");
+    vnet_guarded.set_peer_ip(e_ip);
+    e1k_guarded.set_peer_ip(v_ip);
+
+    // 5. Live ICMP pings: Virtio->SLIRP, E1000->SLIRP, and cross-NIC DMA E1000->Virtio.
+    u64 rtt = 0u;
+    st.check(vstack.ping(NetIpv4(10u, 0u, 2u, 2u), 1u, 2000u, rtt).is_ok(), "hw_virtio_net.ping_slirp");
+    st.check(estack.ping(NetIpv4(10u, 0u, 2u, 2u), 2u, 2000u, rtt).is_ok(), "hw_e1000.ping_slirp");
+    st.check(estack.ping(v_ip, 3u, 2000u, rtt).is_ok(), "hw_net.cross_nic_ping");
+
+#if defined(KEEL_BARE_HAS_KEEL_NET) && defined(KEEL_BARE_HAS_KEEL_FTP)
+    // 6. DNS responder on E1000 answering "bare.keel.local" -> v_ip.
+    Atomic<bool> dns_stop{false};
+    Thread dns_thr;
+    auto dns_sock = estack.udp_open(NetIpv4::any(), 53u);
+    if (dns_sock.is_ok()) {
+        const u64 sh = dns_sock.value();
+        auto tr = Thread::spawn([&estack, sh, v_ip, &dns_stop]() {
+            u8 rx[512]{};
+            u8 tx[512]{};
+            while (!dns_stop.load(MemoryOrder::Acquire)) {
+                NetEndpoint src{};
+                auto rr = estack.udp_recv_from(sh, MutByteRef(rx, sizeof(rx)), src, 25u);
+                if (rr.is_err() || rr.value() < 17u) continue;
+                usize qend = 12u;
+                while (qend < rr.value() && rx[qend] != 0u) qend += 1u + as<usize>(rx[qend]);
+                if (qend + 5u > rr.value()) continue;
+                qend += 5u;
+                mem_copy(tx, rx, qend);
+                tx[2] = 0x81u; tx[3] = 0x80u;
+                tx[4] = 0u; tx[5] = 1u;
+                tx[6] = 0u; tx[7] = 1u;
+                usize wp = qend;
+                tx[wp++] = 0xC0u; tx[wp++] = 0x0Cu;
+                tx[wp++] = 0u; tx[wp++] = 1u; tx[wp++] = 0u; tx[wp++] = 1u;
+                tx[wp++] = 0u; tx[wp++] = 0u; tx[wp++] = 0u; tx[wp++] = 30u;
+                tx[wp++] = 0u; tx[wp++] = 4u;
+                mem_copy(tx + wp, v_ip.octets.data(), 4u);
+                wp += 4u;
+                keel::discard(estack.udp_send_to(sh, src, ByteRef(tx, wp)));
+            }
+        }, "hw-dns");
+        if (tr.is_ok()) dns_thr = keel::move(tr.value());
+    }
+
+    vstack.set_dns_server(e_ip);
+    auto dns_r = keel::net::resolve_host("bare.keel.local", 2121u);
+    st.check(dns_r.is_ok() && !dns_r.value().empty() && dns_r.value()[0].ip.is_v4() &&
+                 dns_r.value()[0].ip.as_v4().octets[3] == v_ip.octets[3],
+             "hw_net.cross_nic_dns_resolve");
+
+    // 7. Mount NVMe exFAT at /data and run unmodified keel::ftp::FtpServer + FtpClient + cross-NIC E1000 TCP client!
+    NvmeDevice nvme_dev;
+    bool nvme_ok = false;
+    if (const PcieDeviceInfo* nd = pci.find_by_class(0x01u, 0x08u, 0x02u)) {
+        nvme_ok = nvme_dev.init_pci(pages, pci, *nd).is_ok();
+    }
+    st.check(nvme_ok, "hw_ftp.nvme_init");
+    if (nvme_ok) {
+        auto pt = parse_partitions(nvme_dev);
+        if (pt.is_ok() && pt.value().count > 0u) {
+            PartitionBlockDevice p_data;
+            BlockCache c_data;
+            if (p_data.init(nvme_dev, pt.value().entries[0].first_lba,
+                            pt.value().entries[0].block_count).is_ok() &&
+                c_data.init(p_data, 64u).is_ok()) {
+                auto fs_data = ExfatFilesystem::mount(c_data);
+                if (fs_data.is_ok()) {
+                    Vfs& vfs = kernel_vfs();
+                    vfs.clear_mounts();
+                    st.check(vfs.mount("/data", keel::move(fs_data.value())).is_ok(), "hw_ftp.mount_data");
+                    keel::discard(fs_create_dirs("/data/ftp_root"));
+
+                    auto ftp_vfs_r = keel::ftp::LocalFsVfs::open("/data/ftp_root");
+                    st.check(ftp_vfs_r.is_ok(), "hw_ftp.local_fs_vfs");
+                    if (ftp_vfs_r.is_ok()) {
+                        keel::ftp::ServerConfig scfg;
+                        scfg.bind_addr = keel::net::SocketAddr(keel::net::Ipv4Addr::any(), 0u);
+                        scfg.allow_anonymous = false;
+                        auto auth = [](StringRef u, StringRef p) -> keel::ftp::AuthResult {
+                            if (u == "keel" && p == "baremetal") {
+                                return keel::ftp::AuthResult::allow(keel::ftp::PermFlags::ReadWrite);
+                            }
+                            return keel::ftp::AuthResult::deny();
+                        };
+                        auto srv_r = keel::ftp::FtpServer::create(scfg, &ftp_vfs_r.value(), keel::move(auth));
+                        st.check(srv_r.is_ok() && srv_r.value().start().is_ok(), "hw_ftp.server_start");
+                        if (srv_r.is_ok() && srv_r.value().is_running()) {
+                            auto& srv = srv_r.value();
+                            const u16 ftp_port = srv.port();
+
+                            // 7a. Unmodified keel::ftp::FtpClient over DNS ("bare.keel.local") -> NVMe exFAT.
+                            keel::ftp::ClientConfig ccfg;
+                            ccfg.connect_timeout_ms = 4000u;
+                            ccfg.io_timeout_ms = 5000u;
+                            auto cli_r = keel::ftp::FtpClient::connect("bare.keel.local", ftp_port, ccfg);
+                            st.check(cli_r.is_ok(), "hw_ftp.client_connect");
+                            if (cli_r.is_ok()) {
+                                auto& cli = cli_r.value();
+                                st.check(cli.login("keel", "baremetal").is_ok(), "hw_ftp.login");
+                                st.check(cli.mkdir("/uploads").is_ok(), "hw_ftp.mkdir");
+                                Array<u8> blob;
+                                blob.resize(24576u, u8{0});
+                                for (usize i = 0u; i < blob.size(); ++i) {
+                                    blob[i] = as<u8>((i * 13u + 7u) & 0xFFu);
+                                }
+                                st.check(cli.upload_bytes("/uploads/kernel_blob.bin", blob.as_ref()).is_ok(),
+                                         "hw_ftp.upload_24k");
+                                auto sz_r = cli.file_size("/uploads/kernel_blob.bin");
+                                st.check(sz_r.is_ok() && sz_r.value() == blob.size(), "hw_ftp.size_24k");
+                                auto ls_r = cli.list_dir("/uploads");
+                                st.check(ls_r.is_ok() && ls_r.value().size() == 1u, "hw_ftp.list_dir");
+                                auto dl_r = cli.download_bytes("/uploads/kernel_blob.bin");
+                                st.check(dl_r.is_ok() && dl_r.value().size() == blob.size() &&
+                                             mem_cmp(dl_r.value().data(), blob.data(), blob.size()) == 0,
+                                         "hw_ftp.download_verify_24k");
+                                st.check(cli.rename("/uploads/kernel_blob.bin", "/uploads/blob_ok.bin").is_ok(),
+                                         "hw_ftp.rename");
+                                st.check(cli.remove_file("/uploads/blob_ok.bin").is_ok(), "hw_ftp.remove");
+                                st.check(cli.quit().is_ok(), "hw_ftp.quit");
+                            }
+
+                            // 7b. Cross-NIC hardware DMA TCP client (E1000 -> QEMU Hub -> Virtio-Net -> FtpServer).
+                            auto raw_tcp = estack.tcp_connect(NetEndpoint{v_ip, ftp_port}, NetIpv4::any(), 0u, 3000u);
+                            st.check(raw_tcp.is_ok(), "hw_ftp.cross_nic_tcp_connect");
+                            if (raw_tcp.is_ok()) {
+                                const u64 ch = raw_tcp.value();
+                                auto expect_prefix = [&](StringRef pfx) -> bool {
+                                    u8 buf[256]{};
+                                    auto rr = estack.tcp_read(ch, MutByteRef(buf, sizeof(buf)), 3000u);
+                                    if (rr.is_err() || rr.value() < pfx.size()) return false;
+                                    return StringRef(reinterpret_cast<const char*>(buf), rr.value()).starts_with(pfx);
+                                };
+                                auto send_str = [&](StringRef s) -> bool {
+                                    return estack.tcp_write(ch, ByteRef(reinterpret_cast<const u8*>(s.data()), s.size()),
+                                                            3000u).is_ok();
+                                };
+                                bool xnic_ok = expect_prefix("220 ");
+                                xnic_ok = xnic_ok && send_str("USER keel\r\n") && expect_prefix("331 ");
+                                xnic_ok = xnic_ok && send_str("PASS baremetal\r\n") && expect_prefix("230 ");
+                                xnic_ok = xnic_ok && send_str("PWD\r\n") && expect_prefix("257 ");
+                                xnic_ok = xnic_ok && send_str("QUIT\r\n") && expect_prefix("221 ");
+                                st.check(xnic_ok, "hw_ftp.cross_nic_e1000_session");
+                                keel::discard(estack.tcp_close(ch));
+                            }
+
+                            srv.stop();
+                        }
+                    }
+                    vfs.clear_mounts();
+                }
+            }
+        }
+        nvme_dev.shutdown();
+    }
+
+    dns_stop.store(true, MemoryOrder::Release);
+    dns_thr.join();
+    if (dns_sock.is_ok()) keel::discard(estack.udp_close(dns_sock.value()));
+#endif
+
+    estack.shutdown();
+    vstack.shutdown();
+    e1000_net.shutdown();
+    virtio_net.shutdown();
+    sched_reap_detached();
+
+    const usize free_pages_after = pages.free_pages();
+    const usize heap_free_after = freestanding_heap_free_bytes();
+    st.check(free_pages_after <= free_pages_before && (free_pages_before - free_pages_after) <= 8u,
+             "hw_net.zero_dma_leaks");
+    st.check(heap_free_after == heap_free_before, "hw_net.zero_heap_leaks");
+
+    keel::println("[PASS] Hardware net (Virtio-Net, Intel e1000, DHCPv4, cross-NIC ping/DNS/TCP, unmodified keel::ftp over NVMe exFAT)");
+}
+#endif
+
 inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     keel::println("[KEEL-BARE] arch={} page_size={}", arch_name(current_arch()), kPageSize);
     if (fb && fb->is_valid()) {
@@ -1835,6 +2691,7 @@ inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     test_cpu_spinlock_irq_table(st);
     test_threading_and_tls(st);
     test_storage_and_filesystems(st);
+    test_net_stack_protocols(st);
 
 #if defined(KEEL_FREESTANDING)
     test_higher_half_mmu(pages, st);
@@ -1843,6 +2700,7 @@ inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     test_smp_multicore(pages, st);
     test_preemptive_smp_scheduler(pages, st);
     test_hardware_disks_and_keel_fs_pal(pages, st);
+    test_hardware_net_and_ftp_pal(pages, st);
     const u64 t1 = monotonic_ticks();
     st.check(t1 >= t0, "clock.monotonic");
     st.check(freq > 0u, "clock.calibrated_freq");

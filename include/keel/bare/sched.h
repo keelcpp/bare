@@ -55,7 +55,7 @@ void set_current_thread_name(StringRef name) noexcept;
 [[nodiscard]] Result<u64> sched_spawn_thread(ThreadStartFn fn,
                                              void* arg,
                                              StringRef name = {},
-                                             usize stack_pages = 16u) noexcept;
+                                             usize stack_pages = 32u) noexcept;
 [[nodiscard]] Error sched_join_thread(u64 handle) noexcept;
 [[nodiscard]] Error sched_detach_thread(u64 handle) noexcept;
 

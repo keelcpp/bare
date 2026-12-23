@@ -21,11 +21,16 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/kernel/sched.cpp
     src/kernel/smp.cpp
     src/kernel/tls.cpp
+    src/drivers/e1000.cpp
     src/drivers/nvme.cpp
     src/drivers/pcie.cpp
     src/drivers/ram_block_device.cpp
     src/drivers/loopback_net_device.cpp
     src/drivers/virtio_blk.cpp
+    src/drivers/virtio_net.cpp
+    src/net_stack/net_core.cpp
+    src/net_stack/tcp.cpp
+    src/net_stack/udp_dhcp_dns.cpp
     src/fs/block_cache.cpp
     src/fs/exfat.cpp
     src/fs/fat32.cpp
@@ -96,6 +101,7 @@ if(NOT KEEL_BARE_FREESTANDING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/kernel"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/fs"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/net_stack"
             STANDALONE_HEADERS ${KEEL_BARE_BUILD_TESTS}
             TEST_NAME test_guidelines_headers
             WARNINGS ON
@@ -243,6 +249,56 @@ else()
         target_compile_options(keel_bare PRIVATE -Werror)
     endif()
 
+    set(KEEL_NET_ROOT_DIR "")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/net/include/keel/net.h")
+        set(KEEL_NET_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/net")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../net/include/keel/net.h")
+        set(KEEL_NET_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../net")
+    endif()
+
+    set(KEEL_FTP_ROOT_DIR "")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ftp/include/keel/ftp.h")
+        set(KEEL_FTP_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ftp")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../ftp/include/keel/ftp.h")
+        set(KEEL_FTP_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ftp")
+    endif()
+
+    set(_KEEL_BARE_EXTRA_LIBS "")
+    if(KEEL_NET_ROOT_DIR)
+        set(_ECO_SOURCES
+            src/pal/keel_net_pal.cpp
+            "${KEEL_NET_ROOT_DIR}/src/uri.cpp"
+            "${KEEL_NET_ROOT_DIR}/src/tls_common.cpp"
+        )
+        set(_ECO_INCS
+            "${KEEL_NET_ROOT_DIR}/include"
+            "${KEEL_NET_ROOT_DIR}/src"
+        )
+        if(KEEL_FTP_ROOT_DIR)
+            list(APPEND _ECO_SOURCES
+                "${KEEL_FTP_ROOT_DIR}/src/protocol.cpp"
+                "${KEEL_FTP_ROOT_DIR}/src/vfs.cpp"
+                "${KEEL_FTP_ROOT_DIR}/src/client.cpp"
+                "${KEEL_FTP_ROOT_DIR}/src/server.cpp"
+                "${KEEL_FTP_ROOT_DIR}/src/server_session.cpp"
+            )
+            list(APPEND _ECO_INCS
+                "${KEEL_FTP_ROOT_DIR}/include"
+                "${KEEL_FTP_ROOT_DIR}/src"
+            )
+        endif()
+        add_library(keel_bare_ecosystem STATIC ${_ECO_SOURCES})
+        target_compile_features(keel_bare_ecosystem PUBLIC cxx_std_20)
+        target_include_directories(keel_bare_ecosystem PUBLIC ${_ECO_INCS})
+        target_link_libraries(keel_bare_ecosystem PUBLIC keel_bare)
+        target_compile_options(keel_bare_ecosystem PRIVATE -Wall -Wextra)
+        target_compile_definitions(keel_bare_ecosystem PUBLIC KEEL_BARE_HAS_KEEL_NET=1)
+        if(KEEL_FTP_ROOT_DIR)
+            target_compile_definitions(keel_bare_ecosystem PUBLIC KEEL_BARE_HAS_KEEL_FTP=1)
+        endif()
+        set(_KEEL_BARE_EXTRA_LIBS keel_bare_ecosystem)
+    endif()
+
     if(KEEL_BARE_BUILD_TESTS)
         enable_testing()
 
@@ -259,7 +315,7 @@ else()
             )
             set_target_properties(bare_boot_test PROPERTIES SUFFIX ".elf")
             target_include_directories(bare_boot_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
-            target_link_libraries(bare_boot_test PRIVATE keel_bare keel_bare_runtime)
+            target_link_libraries(bare_boot_test PRIVATE ${_KEEL_BARE_EXTRA_LIBS} keel_bare keel_bare_runtime)
             target_compile_options(bare_boot_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
             if(KEEL_BARE_WARNINGS_AS_ERRORS)
                 target_compile_options(bare_boot_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Werror>)
@@ -281,7 +337,7 @@ else()
             if(QEMU_AARCH64_EXE)
                 set(_AARCH64_VIRTIO_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_virtio.img")
                 set(_AARCH64_NVME_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_nvme.img")
-                set(_QEMU_ARGS "-M|virt|-cpu|cortex-a72|-smp|4|-m|1G|-nographic|-no-reboot|-device|virtio-rng-device|-drive|if=none,id=vdisk0,format=raw,file=${_AARCH64_VIRTIO_IMG}|-device|virtio-blk-device,drive=vdisk0|-drive|if=none,id=nvmedisk0,format=raw,file=${_AARCH64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-semihosting-config|enable=on,target=native|-kernel|${_KERNEL_IMG}")
+                set(_QEMU_ARGS "-M|virt|-cpu|cortex-a72|-smp|4|-m|1G|-nographic|-no-reboot|-device|virtio-rng-device|-drive|if=none,id=vdisk0,format=raw,file=${_AARCH64_VIRTIO_IMG}|-device|virtio-blk-device,drive=vdisk0|-drive|if=none,id=nvmedisk0,format=raw,file=${_AARCH64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-netdev|user,id=slirp0,restrict=on|-netdev|hubport,id=hp_slirp,hubid=0,netdev=slirp0|-netdev|hubport,id=hp0,hubid=0|-device|virtio-net-device,netdev=hp0,mac=52:54:00:12:34:56|-netdev|hubport,id=hp1,hubid=0|-device|e1000,netdev=hp1,mac=52:54:00:12:34:57|-semihosting-config|enable=on,target=native|-kernel|${_KERNEL_IMG}")
                 add_test(
                     NAME qemu_aarch64_selftest
                     COMMAND "${CMAKE_COMMAND}"
@@ -309,7 +365,7 @@ else()
                 SUFFIX ".efi"
             )
             target_include_directories(bare_boot_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
-            target_link_libraries(bare_boot_test PRIVATE keel_bare keel_bare_runtime)
+            target_link_libraries(bare_boot_test PRIVATE ${_KEEL_BARE_EXTRA_LIBS} keel_bare keel_bare_runtime)
             target_compile_options(bare_boot_test PRIVATE -Wall -Wextra -Wpedantic)
             if(KEEL_BARE_WARNINGS_AS_ERRORS)
                 target_compile_options(bare_boot_test PRIVATE -Werror)
@@ -332,7 +388,7 @@ else()
             if(QEMU_X86_64_EXE AND EXISTS "${_OVMF_CODE}")
                 set(_X64_VIRTIO_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_virtio.img")
                 set(_X64_NVME_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_nvme.img")
-                set(_QEMU_ARGS "-machine|q35|-cpu|max|-smp|4|-m|256M|-net|none|-display|none|-serial|stdio|-no-reboot|-device|isa-debug-exit,iobase=0xf4,iosize=0x04|-drive|if=pflash,format=raw,readonly=on,file=${_OVMF_CODE}|-drive|format=raw,file=fat:rw:${_ESP_DIR}|-drive|if=none,id=vdisk0,format=raw,file=${_X64_VIRTIO_IMG}|-device|virtio-blk-pci,drive=vdisk0,disable-legacy=on|-drive|if=none,id=nvmedisk0,format=raw,file=${_X64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0")
+                set(_QEMU_ARGS "-machine|q35|-cpu|max|-smp|4|-m|256M|-display|none|-serial|stdio|-no-reboot|-device|isa-debug-exit,iobase=0xf4,iosize=0x04|-drive|if=pflash,format=raw,readonly=on,file=${_OVMF_CODE}|-drive|format=raw,file=fat:rw:${_ESP_DIR}|-drive|if=none,id=vdisk0,format=raw,file=${_X64_VIRTIO_IMG}|-device|virtio-blk-pci,drive=vdisk0,disable-legacy=on|-drive|if=none,id=nvmedisk0,format=raw,file=${_X64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-netdev|user,id=slirp0,restrict=on|-netdev|hubport,id=hp_slirp,hubid=0,netdev=slirp0|-netdev|hubport,id=hp0,hubid=0|-device|virtio-net-pci,netdev=hp0,disable-legacy=on,mac=52:54:00:12:34:56|-netdev|hubport,id=hp1,hubid=0|-device|e1000,netdev=hp1,mac=52:54:00:12:34:57")
                 add_test(
                     NAME qemu_x86_64_uefi_selftest
                     COMMAND "${CMAKE_COMMAND}"
