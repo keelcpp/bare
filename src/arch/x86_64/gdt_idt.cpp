@@ -1,6 +1,9 @@
 #include "keel/bare/arch.h"
 #include "keel/bare/cpu.h"
+#include "keel/bare/irq.h"
+#include "keel/bare/mmu.h"
 #include "keel/bare/sched.h"
+#include "keel/bare/syscall_abi.h"
 #include "keel/core.h"
 #include "keel/number.h"
 
@@ -90,40 +93,119 @@ void write_hex_u64(u64 val) noexcept {
     console_write(format_u64_to(val, 16, false, MutStringRef(buf, sizeof(buf))));
 }
 
+struct X86SyscallFrame {
+    u64 rax;         // +0:   syscall num (and return value)
+    u64 rdi;         // +8:   arg0
+    u64 rsi;         // +16:  arg1
+    u64 rdx;         // +24:  arg2
+    u64 r10;         // +32:  arg3
+    u64 r8;          // +40:  arg4
+    u64 r9;          // +48:  arg5
+    u64 rbx;         // +56
+    u64 rbp;         // +64
+    u64 r12;         // +72
+    u64 r13;         // +80
+    u64 r14;         // +88
+    u64 r15;         // +96
+    u64 user_rip;    // +104: saved %rcx
+    u64 user_rflags; // +112: saved %r11
+    u64 user_rsp;    // +120: saved user %rsp
+};
+
+void wrmsr_x64(u32 msr, u64 val) noexcept {
+    const u32 lo = as<u32>(val & 0xFFFFFFFFULL);
+    const u32 hi = as<u32>(val >> 32);
+    asm volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi) : "memory");
+}
+
 } // namespace
 
 extern "C" {
 extern void (*const bare_x86_isr_table[256])();
+void bare_x86_syscall_entry() noexcept;
+i32 bare_x86_64_user_copy(void* dst, const void* src, usize len) noexcept;
+
+void bare_x86_64_handle_syscall(X86SyscallFrame* sf) noexcept {
+    if (!sf || sf->user_rip >= kUserSpaceLimit) {
+        user_process_terminate_from_trap(kUserFaultExitCode, sf ? sf->user_rip : 0u, sf ? sf->user_rip : 0u);
+    }
+    const i64 ret = kernel_dispatch_syscall(sf->rax, sf->rdi, sf->rsi, sf->rdx, sf->r10, sf->r8, sf->r9);
+    sf->rax = as<u64>(ret);
+    user_process_check_pending_kill_on_return();
+}
 
 void bare_x86_64_handle_exception(X86TrapFrame* frame) noexcept {
-    if (frame && frame->vector >= 32u) {
+    if (!frame) {
+        qemu_exit(false);
+    }
+    const bool from_ring3 = (frame->cs & 3u) == 3u;
+    if (frame->vector >= 32u) {
         x86_64_handle_hw_irq(as<u32>(frame->vector));
         if ((frame->rflags & 0x200ULL) != 0u) {
             sched_preempt_from_irq();
         }
+        if (from_ring3) {
+            user_process_check_pending_kill_on_return();
+        }
         return;
     }
-    const u64 cr2 = (frame && frame->vector == 14u) ? read_cr2() : 0u;
-    if (frame && x86_64_try_recover_fault_probe(frame->vector, cr2, frame->rip)) {
+    const u64 cr2 = (frame->vector == 14u) ? read_cr2() : 0u;
+    if (from_ring3) {
+        user_process_terminate_from_trap(kUserFaultExitCode, frame->rip, cr2);
+    }
+    if (x86_64_try_recover_fault_probe(frame->vector, cr2, frame->rip)) {
         return;
+    }
+    if (frame->vector == 14u) {
+        u64 fix_rip = 0u;
+        if (sched_try_recover_user_copy_fault(fix_rip)) {
+            frame->rip = fix_rip;
+            return;
+        }
     }
     char num[32]{};
     console_write("\n[KEEL-BARE] PANIC: x86_64 exception vec=");
-    if (frame) {
-        console_write(format_u64_to(frame->vector, 10, false, MutStringRef(num, sizeof(num))));
-        console_write(" err=");
-        write_hex_u64(frame->error_code);
-        console_write(" rip=");
-        write_hex_u64(frame->rip);
-        if (frame->vector == 14u) {
-            console_write(" cr2=");
-            write_hex_u64(cr2);
-        }
+    console_write(format_u64_to(frame->vector, 10, false, MutStringRef(num, sizeof(num))));
+    console_write(" err=");
+    write_hex_u64(frame->error_code);
+    console_write(" rip=");
+    write_hex_u64(frame->rip);
+    if (frame->vector == 14u) {
+        console_write(" cr2=");
+        write_hex_u64(cr2);
     }
     console_write("\n");
     qemu_exit(false);
 }
 } // extern "C"
+
+Error copy_from_user(void* kernel_dst, u64 user_src_va, usize len) noexcept {
+    if (len == 0u) return Error::ok();
+    if (!kernel_dst || user_src_va < kUserRegionBase || user_src_va >= kUserSpaceLimit) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (as<u64>(len) > kUserSpaceLimit - user_src_va) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const i32 rc = bare_x86_64_user_copy(kernel_dst,
+                                         reinterpret_cast<const void*>(as<usize>(user_src_va)),
+                                         len);
+    return (rc == 0) ? Error::ok() : Error{ErrorCode::InvalidArgument, 0};
+}
+
+Error copy_to_user(u64 user_dst_va, const void* kernel_src, usize len) noexcept {
+    if (len == 0u) return Error::ok();
+    if (!kernel_src || user_dst_va < kUserRegionBase || user_dst_va >= kUserSpaceLimit) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (as<u64>(len) > kUserSpaceLimit - user_dst_va) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const i32 rc = bare_x86_64_user_copy(reinterpret_cast<void*>(as<usize>(user_dst_va)),
+                                         kernel_src,
+                                         len);
+    return (rc == 0) ? Error::ok() : Error{ErrorCode::InvalidArgument, 0};
+}
 
 asm(
     ".text\n"
@@ -209,6 +291,10 @@ asm(
     "    pushq %r13\n"
     "    pushq %r14\n"
     "    pushq %r15\n"
+    "    testb $3, 144(%rsp)\n"
+    "    jz 1f\n"
+    "    swapgs\n"
+    "1:\n"
     "    movq %rsp, %rbx\n"       // Save TrapFrame pointer (callee-saved in ms_abi)
     "    andq $-16, %rsp\n"       // Guarantee 16-byte alignment for fxsave64 & ms_abi call
     "    subq $512, %rsp\n"
@@ -219,6 +305,10 @@ asm(
     "    addq $32, %rsp\n"
     "    fxrstor64 (%rsp)\n"
     "    movq %rbx, %rsp\n"
+    "    testb $3, 144(%rsp)\n"
+    "    jz 2f\n"
+    "    swapgs\n"
+    "2:\n"
     "    popq %r15\n"
     "    popq %r14\n"
     "    popq %r13\n"
@@ -291,6 +381,134 @@ asm(
     "1:\n"
     "    hlt\n"
     "    jmp 1b\n"
+    // x86_64 SYSCALL entry: %rax=num, %rdi/%rsi/%rdx/%r10/%r8/%r9=args, %rcx=user_rip, %r11=user_rflags.
+    ".global bare_x86_syscall_entry\n"
+    ".balign 16\n"
+    "bare_x86_syscall_entry:\n"
+    "    swapgs\n"
+    "    movq %rsp, %gs:120\n"
+    "    movq %gs:104, %rsp\n"
+    "    pushq %gs:120\n"
+    "    pushq %r11\n"
+    "    pushq %rcx\n"
+    "    pushq %r15\n"
+    "    pushq %r14\n"
+    "    pushq %r13\n"
+    "    pushq %r12\n"
+    "    pushq %rbp\n"
+    "    pushq %rbx\n"
+    "    pushq %r9\n"
+    "    pushq %r8\n"
+    "    pushq %r10\n"
+    "    pushq %rdx\n"
+    "    pushq %rsi\n"
+    "    pushq %rdi\n"
+    "    pushq %rax\n"
+    "    movq %rsp, %rbx\n"
+    "    andq $-16, %rsp\n"
+    "    subq $512, %rsp\n"
+    "    fxsave64 (%rsp)\n"
+    "    subq $32, %rsp\n"
+    "    sti\n"
+    "    movq %rbx, %rcx\n"
+    "    callq bare_x86_64_handle_syscall\n"
+    "    cli\n"
+    "    addq $32, %rsp\n"
+    "    fxrstor64 (%rsp)\n"
+    "    movq %rbx, %rsp\n"
+    "    popq %rax\n"
+    "    popq %rdi\n"
+    "    popq %rsi\n"
+    "    popq %rdx\n"
+    "    popq %r10\n"
+    "    popq %r8\n"
+    "    popq %r9\n"
+    "    popq %rbx\n"
+    "    popq %rbp\n"
+    "    popq %r12\n"
+    "    popq %r13\n"
+    "    popq %r14\n"
+    "    popq %r15\n"
+    "    popq %rcx\n"
+    "    popq %r11\n"
+    "    popq %rsp\n"
+    "    swapgs\n"
+    "    sysretq\n"
+    // Enter Ring 3 (ms_abi: %rcx=entry_pc, %rdx=user_sp, %r8=argc, %r9=argv_va).
+    ".global arch_enter_usermode\n"
+    ".balign 16\n"
+    "arch_enter_usermode:\n"
+    "    cli\n"
+    "    movq %rcx, %r10\n"
+    "    movq %rdx, %r11\n"
+    "    movq %r8, %rdi\n"
+    "    movq %r9, %rsi\n"
+    "    movq %gs:104, %rsp\n"
+    "    xorl %eax, %eax\n"
+    "    xorl %edx, %edx\n"
+    "    movl $0xC0000102, %ecx\n"
+    "    wrmsr\n"
+    "    swapgs\n"
+    "    movw $0x1B, %ax\n"
+    "    movw %ax, %ds\n"
+    "    movw %ax, %es\n"
+    "    pushq $0x1B\n"
+    "    pushq %r11\n"
+    "    pushq $0x202\n"
+    "    pushq $0x23\n"
+    "    pushq %r10\n"
+    "    xorl %eax, %eax\n"
+    "    xorl %ebx, %ebx\n"
+    "    xorl %ecx, %ecx\n"
+    "    xorl %edx, %edx\n"
+    "    xorl %ebp, %ebp\n"
+    "    xorl %r8d, %r8d\n"
+    "    xorl %r9d, %r9d\n"
+    "    xorl %r10d, %r10d\n"
+    "    xorl %r11d, %r11d\n"
+    "    xorl %r12d, %r12d\n"
+    "    xorl %r13d, %r13d\n"
+    "    xorl %r14d, %r14d\n"
+    "    xorl %r15d, %r15d\n"
+    "    iretq\n"
+    // Fault-recoverable byte copy (ms_abi: %rcx=dst, %rdx=src, %r8=len -> %eax=0 ok, 1 fault).
+    ".global bare_x86_64_user_copy\n"
+    ".balign 16\n"
+    "bare_x86_64_user_copy:\n"
+    "    testq %r8, %r8\n"
+    "    jz .Lxuc_ok\n"
+    "    pushq %r12\n"
+    "    pushq %r13\n"
+    "    pushq %r14\n"
+    "    movq %rcx, %r12\n"
+    "    movq %rdx, %r13\n"
+    "    movq %r8, %r14\n"
+    "    subq $32, %rsp\n"
+    "    leaq .Lxuc_fault(%rip), %rcx\n"
+    "    callq bare_sched_arm_user_copy_fixup\n"
+    "    addq $32, %rsp\n"
+    ".Lxuc_loop:\n"
+    "    movb (%r13), %al\n"
+    "    movb %al, (%r12)\n"
+    "    incq %r13\n"
+    "    incq %r12\n"
+    "    decq %r14\n"
+    "    jnz .Lxuc_loop\n"
+    "    subq $32, %rsp\n"
+    "    callq bare_sched_clear_user_copy_fixup\n"
+    "    addq $32, %rsp\n"
+    "    popq %r14\n"
+    "    popq %r13\n"
+    "    popq %r12\n"
+    ".Lxuc_ok:\n"
+    "    xorl %eax, %eax\n"
+    "    retq\n"
+    ".Lxuc_fault:\n"
+    "    popq %r14\n"
+    "    popq %r13\n"
+    "    popq %r12\n"
+    "    movl $1, %eax\n"
+    "    retq\n"
     ".section .rdata,\"dr\"\n"
     ".balign 8\n"
     ".global bare_x86_isr_table\n"
@@ -396,6 +614,14 @@ void x86_64_set_kernel_stack_top(u64 rsp0) noexcept {
     }
 }
 
+void x86_64_init_syscall_msrs() noexcept {
+    // STAR[47:32] = Kernel CS (0x08), SS = 0x10; STAR[63:48] = 0x10 -> User SS = 0x1B, User CS = 0x23.
+    const u64 star = (u64{0x0010} << 48) | (u64{0x0008} << 32);
+    wrmsr_x64(0xC0000081u, star);                                      // IA32_STAR
+    wrmsr_x64(0xC0000082u, reinterpret_cast<u64>(&bare_x86_syscall_entry)); // IA32_LSTAR
+    wrmsr_x64(0xC0000084u, 0x47700ULL);                                // IA32_FMASK (clear IF/DF/TF/AC/IOPL)
+}
+
 void x86_64_load_idt() noexcept {
     const Idtr idtr{as<u16>(sizeof(g_idt) - 1u), reinterpret_cast<u64>(g_idt)};
     asm volatile("lidt (%0)" : : "r"(&idtr) : "memory");
@@ -419,6 +645,7 @@ void x86_64_init_gdt_idt() noexcept {
     }
 
     x86_64_load_idt();
+    x86_64_init_syscall_msrs();
 }
 
 } // namespace keel::bare

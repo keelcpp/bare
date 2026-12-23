@@ -244,10 +244,10 @@ bare_aarch64_secondary_entry:
     wfe
     b .Lap_park
 
-/* Exception vector entry: allocates 816-byte TrapFrame (GPRs + sysregs + FPCR/FPSR + Q0..Q31). */
+/* Exception vector entry: allocates 832-byte TrapFrame (GPRs + sysregs + FPCR/FPSR + Q0..Q31 + SP_EL0/TPIDR_EL0). */
 .macro VEC_ENTRY id
     .balign 128
-    sub sp, sp, #816
+    sub sp, sp, #832
     stp x0, x1, [sp, #0]
     mov x0, #\id
     b .Lvec_common
@@ -275,13 +275,14 @@ bare_aarch64_vectors:
     VEC_ENTRY 15
 
 .Lvec_common:
-    /* TrapFrame layout (816 bytes, 16-byte aligned):
+    /* TrapFrame layout (832 bytes, 16-byte aligned):
      *   [0..239]:   x0..x29
      *   [240..255]: x30, elr_el1
      *   [256..271]: spsr_el1, esr_el1
      *   [272..287]: far_el1, vec_id
      *   [288..303]: fpcr, fpsr
      *   [304..815]: q0..q31 (32 * 16 = 512 bytes)
+     *   [816..831]: sp_el0, tpidr_el0
      */
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -307,6 +308,19 @@ bare_aarch64_vectors:
     mrs x2, fpcr
     mrs x3, fpsr
     stp x2, x3, [sp, #288]
+    mrs x2, sp_el0
+    mrs x4, tpidr_el0
+    str x2, [sp, #816]
+    str x4, [sp, #824]
+    ldr x3, [sp, #256]
+    tst x3, #0xF
+    b.ne .Lskip_ktls_restore
+    mrs x4, tpidr_el1
+    cbz x4, .Lskip_ktls_restore
+    ldr x5, [x4, #112]
+    msr tpidr_el0, x5
+    isb
+.Lskip_ktls_restore:
 
     stp q0,  q1,  [sp, #304]
     stp q2,  q3,  [sp, #336]
@@ -348,6 +362,15 @@ bare_aarch64_vectors:
     ldp x2, x3, [sp, #288]
     msr fpcr, x2
     msr fpsr, x3
+    ldr x3, [sp, #256]
+    tst x3, #0xF
+    b.ne .Lskip_utls_restore
+    ldr x4, [sp, #816]
+    ldr x5, [sp, #824]
+    msr sp_el0, x4
+    msr tpidr_el0, x5
+    isb
+.Lskip_utls_restore:
     ldp x30, x2, [sp, #240]
     msr elr_el1, x2
     ldr x3, [sp, #256]
@@ -367,7 +390,7 @@ bare_aarch64_vectors:
     ldp x4, x5, [sp, #32]
     ldp x2, x3, [sp, #16]
     ldp x0, x1, [sp, #0]
-    add sp, sp, #816
+    add sp, sp, #832
     eret
 
 /* Callee-saved context switch: x0 = ArchThreadContext* prev, x1 = const ArchThreadContext* next.
@@ -420,3 +443,82 @@ bare_aarch64_thread_start:
 1:
     wfe
     b 1b
+
+/* Enter EL0t user mode: x0=entry_pc, x1=user_sp, x2=argc, x3=argv_va. */
+.global arch_enter_usermode
+.balign 16
+arch_enter_usermode:
+    msr daifset, #0xF
+    mrs x4, tpidr_el1
+    cbz x4, 1f
+    ldr x5, [x4, #104]      /* CpuLocal::kernel_sp_top */
+    cbz x5, 1f
+    mov sp, x5
+1:
+    msr sp_el0, x1
+    msr tpidr_el0, xzr
+    msr elr_el1, x0
+    msr spsr_el1, xzr       /* EL0t with IRQs enabled */
+    mov x0, x2              /* argc */
+    mov x1, x3              /* argv */
+    mov x2, #0
+    mov x3, #0
+    mov x4, #0
+    mov x5, #0
+    mov x6, #0
+    mov x7, #0
+    mov x8, #0
+    mov x9, #0
+    mov x10, #0
+    mov x11, #0
+    mov x12, #0
+    mov x13, #0
+    mov x14, #0
+    mov x15, #0
+    mov x16, #0
+    mov x17, #0
+    mov x18, #0
+    mov x19, #0
+    mov x20, #0
+    mov x21, #0
+    mov x22, #0
+    mov x23, #0
+    mov x24, #0
+    mov x25, #0
+    mov x26, #0
+    mov x27, #0
+    mov x28, #0
+    mov x29, #0
+    mov x30, #0
+    isb
+    eret
+
+/* Fault-recoverable byte copy for copy_from_user / copy_to_user.
+ * x0=dst, x1=src, x2=len. Returns x0=0 on success or 1 on recovered Data Abort. */
+.global bare_aarch64_user_copy
+.balign 16
+bare_aarch64_user_copy:
+    cbz x2, .Luc_ok
+    stp x19, x20, [sp, #-32]!
+    stp x21, x30, [sp, #16]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    adr x0, .Luc_fault
+    bl bare_sched_arm_user_copy_fixup
+.Luc_loop:
+    ldrb w3, [x20], #1
+    strb w3, [x19], #1
+    subs x21, x21, #1
+    b.ne .Luc_loop
+    bl bare_sched_clear_user_copy_fixup
+    ldp x21, x30, [sp, #16]
+    ldp x19, x20, [sp], #32
+.Luc_ok:
+    mov x0, #0
+    ret
+.Luc_fault:
+    ldp x21, x30, [sp, #16]
+    ldp x19, x20, [sp], #32
+    mov x0, #1
+    ret

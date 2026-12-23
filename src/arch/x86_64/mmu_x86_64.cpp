@@ -1,3 +1,4 @@
+#include "keel/atomic.h"
 #include "keel/bare/cpu.h"
 #include "keel/bare/framebuffer.h"
 #include "keel/bare/mmu.h"
@@ -28,6 +29,7 @@ constexpr u32 kMsrPat  = 0x00000277u;
 constinit bool g_mmu_ready = false;
 constinit u64 g_pml4_phys = 0u;
 constinit PageBitmapAllocator* g_pt_pool = nullptr;
+constinit Atomic<u64> g_cpu_active_user_root[kMaxCpus]{};
 constinit IrqSpinLock g_mmu_lock{};
 constinit IrqSpinLock g_probe_lock{};
 
@@ -355,8 +357,18 @@ Error x86_64_init_mmu(PageBitmapAllocator& pages,
                       const X86EfiMemMapView& mem_map,
                       const X86PeImageRange& kernel_pe,
                       const FramebufferInfo* fb) noexcept {
-    // 1. Enable IA32_EFER.NXE before loading CR3 with any NX bits set.
-    wrmsr(kMsrEfer, rdmsr(kMsrEfer) | (1ULL << 11));
+    // 1. Enable IA32_EFER.SCE (bit 0) and IA32_EFER.NXE (bit 11) before loading CR3.
+    wrmsr(kMsrEfer, rdmsr(kMsrEfer) | (1ULL << 0) | (1ULL << 11));
+
+    // Enable CR4.SMEP (bit 20) when supported so Ring 0 never executes Ring 3 pages.
+    {
+        u32 eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+        asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
+        if ((ebx & (1u << 7)) != 0u) {
+            u64 cr4 = 0u;
+            asm volatile("mov %%cr4, %0\nor $(1 << 20), %0\nmov %0, %%cr4" : "=&r"(cr4) : : "memory");
+        }
+    }
 
     // 2. Program IA32_PAT: keep PA0=WB(6), PA1=WT(4), PA2=UC-(7), PA3=UC(0); set PA4=WC(1).
     u64 pat = rdmsr(kMsrPat);
@@ -473,6 +485,17 @@ Error x86_64_init_mmu(PageBitmapAllocator& pages,
         for (u64 pa = fb_start; pa < fb_end; pa += kBlock2M) {
             const Error e = map_2m_page(kHhdmOffset + pa, pa, PagePerms::kernel_rw(CacheMode::WriteCombining));
             if (e.is_err()) return e;
+        }
+    }
+
+    // Pre-allocate KernelVM PDPT slot so every cloned user PML4 shares future KernelVM mappings.
+    {
+        u64* pml4 = table_virt(g_pml4_phys);
+        const usize kvm_idx = pt_index(kKernelVmBase, 0u);
+        if ((pml4[kvm_idx] & kPtePresent) == 0u) {
+            const u64 pdpt_pa = alloc_zero_table();
+            if (pdpt_pa == 0u) return Error{ErrorCode::OutOfRange, 0};
+            pml4[kvm_idx] = pdpt_pa | kPtePresent | kPteWrite;
         }
     }
 
@@ -621,7 +644,13 @@ bool mmu_is_active() noexcept { return g_mmu_ready; }
 u64 x86_64_pml4_phys() noexcept { return g_pml4_phys; }
 
 void x86_64_init_ap_efer_pat() noexcept {
-    wrmsr(kMsrEfer, rdmsr(kMsrEfer) | (1ULL << 11));
+    wrmsr(kMsrEfer, rdmsr(kMsrEfer) | (1ULL << 0) | (1ULL << 11));
+    u32 eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
+    if ((ebx & (1u << 7)) != 0u) {
+        u64 cr4 = 0u;
+        asm volatile("mov %%cr4, %0\nor $(1 << 20), %0\nmov %0, %%cr4" : "=&r"(cr4) : : "memory");
+    }
     u64 pat = rdmsr(kMsrPat);
     pat &= ~(0xFFULL << 32);
     pat |= (0x01ULL << 32);
@@ -799,6 +828,243 @@ FaultProbeResult mmu_probe_write_u8(u64 virt_addr, u8 val) noexcept {
         : "memory"
     );
     return FaultProbeResult{g_probe_faulted, g_probe_far, 0u};
+}
+
+namespace {
+
+[[nodiscard]] bool is_valid_user_va_x64(u64 va) noexcept {
+    return va >= kUserRegionBase && va < kUserSpaceLimit && (va & as<u64>(kPageMask)) == 0u;
+}
+
+[[nodiscard]] bool is_user_root_active_local(u64 user_root_phys) noexcept {
+    const u32 cid = current_cpu_id();
+    return cid < kMaxCpus && g_cpu_active_user_root[cid].load(MemoryOrder::Relaxed) == user_root_phys;
+}
+
+[[nodiscard]] bool is_user_root_active_remote(u64 user_root_phys) noexcept {
+    const u32 self_cid = current_cpu_id();
+    const u32 n = online_cpu_count();
+    for (u32 c = 0u; c < n && c < kMaxCpus; ++c) {
+        if (c != self_cid && g_cpu_active_user_root[c].load(MemoryOrder::Acquire) == user_root_phys) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] u64 alloc_zero_user_table(PageBitmapAllocator& pages) noexcept {
+    const u64 pa = pages.alloc_page();
+    if (pa == 0u) return 0u;
+    mem_zero(table_virt(pa), kPageSize);
+    return pa;
+}
+
+void free_x64_user_subtree(PageBitmapAllocator& pages, u64 table_phys, u32 level) noexcept {
+    if (table_phys == 0u) return;
+    u64* tbl = table_virt(table_phys);
+    if (level < 3u) {
+        for (usize i = 0u; i < 512u; ++i) {
+            const u64 entry = tbl[i];
+            if ((entry & kPtePresent) != 0u && !(level == 2u && (entry & kPtePs) != 0u)) {
+                free_x64_user_subtree(pages, entry & kPteAddrMask, level + 1u);
+            }
+        }
+    }
+    keel::discard(pages.free_pages(table_phys, 1u));
+}
+
+} // namespace
+
+Result<u64> mmu_create_user_root(PageBitmapAllocator& pages) noexcept {
+    if (!g_mmu_ready) return Error{ErrorCode::InvalidArgument, 0};
+    const u64 root_pa = alloc_zero_user_table(pages);
+    if (root_pa == 0u) return Error{ErrorCode::OutOfRange, 0};
+    IrqSpinLockGuard guard(g_mmu_lock);
+    u64* k_pml4 = table_virt(g_pml4_phys);
+    u64* u_pml4 = table_virt(root_pa);
+    // Keep PML4[0] (lower identity/kernel) strictly supervisor-only.
+    u_pml4[0] = k_pml4[0] & ~kPteUser;
+    // Share upper kernel half PML4[256..511] strictly supervisor-only.
+    for (usize i = 256u; i < 512u; ++i) {
+        u_pml4[i] = k_pml4[i] & ~kPteUser;
+    }
+    return root_pa;
+}
+
+Error mmu_destroy_user_root(PageBitmapAllocator& pages, u64 user_root_phys) noexcept {
+    if (!g_mmu_ready || user_root_phys == 0u || user_root_phys == g_pml4_phys) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (mmu_active_user_root() == user_root_phys) {
+        mmu_switch_user_root(0u);
+    }
+    u64* u_pml4 = table_virt(user_root_phys);
+    // Walk strictly PML4[1..255]; NEVER touch shared [0] or [256..511].
+    for (usize i = 1u; i < 256u; ++i) {
+        const u64 entry = u_pml4[i];
+        if ((entry & kPtePresent) != 0u) {
+            free_x64_user_subtree(pages, entry & kPteAddrMask, 1u);
+            u_pml4[i] = 0u;
+        }
+    }
+    return pages.free_pages(user_root_phys, 1u);
+}
+
+Error mmu_user_map_page(PageBitmapAllocator& pages,
+                        u64 user_root_phys,
+                        u64 user_va,
+                        u64 phys_addr,
+                        PagePerms perms) noexcept {
+    if (!g_mmu_ready || user_root_phys == 0u || !perms.user || !perms.is_wx_valid()) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (!is_valid_user_va_x64(user_va) || (phys_addr & as<u64>(kPageMask)) != 0u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    bool need_flush = false;
+    {
+        IrqSpinLockGuard guard(g_mmu_lock);
+        u64 cur_phys = user_root_phys;
+        for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+            u64* tbl = table_virt(cur_phys);
+            const usize idx = pt_index(user_va, lvl);
+            const u64 entry = tbl[idx];
+            if ((entry & kPtePresent) == 0u) {
+                const u64 next = alloc_zero_user_table(pages);
+                if (next == 0u) return Error{ErrorCode::OutOfRange, 0};
+                tbl[idx] = next | kPtePresent | kPteWrite | kPteUser;
+                cur_phys = next;
+            } else {
+                cur_phys = entry & kPteAddrMask;
+            }
+        }
+        u64* pt = table_virt(cur_phys);
+        const usize idx = pt_index(user_va, 3u);
+        need_flush = (pt[idx] & kPtePresent) != 0u;
+        pt[idx] = (phys_addr & kPteAddrMask) | encode_4k_flags(perms);
+        if (is_user_root_active_local(user_root_phys)) {
+            invlpg(user_va);
+        }
+    }
+    if (need_flush && is_user_root_active_remote(user_root_phys)) {
+        broadcast_tlb_shootdown(user_va);
+    }
+    return Error::ok();
+}
+
+Optional<u64> mmu_user_unmap_page(u64 user_root_phys, u64 user_va) noexcept {
+    if (!g_mmu_ready || user_root_phys == 0u || !is_valid_user_va_x64(user_va)) {
+        return kNullOpt;
+    }
+    Optional<u64> unmapped = kNullOpt;
+    {
+        IrqSpinLockGuard guard(g_mmu_lock);
+        u64 cur_phys = user_root_phys;
+        for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+            const u64 entry = table_virt(cur_phys)[pt_index(user_va, lvl)];
+            if ((entry & kPtePresent) == 0u) return kNullOpt;
+            cur_phys = entry & kPteAddrMask;
+        }
+        u64* pt = table_virt(cur_phys);
+        const usize idx = pt_index(user_va, 3u);
+        const u64 leaf = pt[idx];
+        if ((leaf & kPtePresent) == 0u) return kNullOpt;
+        pt[idx] = 0u;
+        unmapped = leaf & kPteAddrMask;
+        if (is_user_root_active_local(user_root_phys)) {
+            invlpg(user_va);
+        }
+    }
+    if (unmapped.has_value() && is_user_root_active_remote(user_root_phys)) {
+        broadcast_tlb_shootdown(user_va);
+    }
+    return unmapped;
+}
+
+Error mmu_user_protect_page(u64 user_root_phys, u64 user_va, PagePerms perms) noexcept {
+    if (!g_mmu_ready || user_root_phys == 0u || !perms.user || !perms.is_wx_valid() || !is_valid_user_va_x64(user_va)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    {
+        IrqSpinLockGuard guard(g_mmu_lock);
+        u64 cur_phys = user_root_phys;
+        for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+            const u64 entry = table_virt(cur_phys)[pt_index(user_va, lvl)];
+            if ((entry & kPtePresent) == 0u) return Error{ErrorCode::NotFound, 0};
+            cur_phys = entry & kPteAddrMask;
+        }
+        u64* pt = table_virt(cur_phys);
+        const usize idx = pt_index(user_va, 3u);
+        if ((pt[idx] & kPtePresent) == 0u) return Error{ErrorCode::NotFound, 0};
+        pt[idx] = (pt[idx] & kPteAddrMask) | encode_4k_flags(perms);
+        if (is_user_root_active_local(user_root_phys)) {
+            invlpg(user_va);
+        }
+    }
+    if (is_user_root_active_remote(user_root_phys)) {
+        broadcast_tlb_shootdown(user_va);
+    }
+    return Error::ok();
+}
+
+Optional<u64> mmu_user_translate(u64 user_root_phys, u64 user_va) noexcept {
+    if (!g_mmu_ready || user_root_phys == 0u || user_va < kUserRegionBase || user_va >= kUserSpaceLimit) {
+        return kNullOpt;
+    }
+    IrqSpinLockGuard guard(g_mmu_lock);
+    u64 cur_phys = user_root_phys;
+    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+        const u64 entry = table_virt(cur_phys)[pt_index(user_va, lvl)];
+        if ((entry & kPtePresent) == 0u) return kNullOpt;
+        cur_phys = entry & kPteAddrMask;
+    }
+    const u64 leaf = table_virt(cur_phys)[pt_index(user_va, 3u)];
+    if ((leaf & kPtePresent) == 0u) return kNullOpt;
+    return (leaf & kPteAddrMask) | (user_va & as<u64>(kPageMask));
+}
+
+Optional<PagePerms> mmu_user_query_perms(u64 user_root_phys, u64 user_va) noexcept {
+    if (!g_mmu_ready || user_root_phys == 0u || user_va < kUserRegionBase || user_va >= kUserSpaceLimit) {
+        return kNullOpt;
+    }
+    IrqSpinLockGuard guard(g_mmu_lock);
+    u64 cur_phys = user_root_phys;
+    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+        const u64 entry = table_virt(cur_phys)[pt_index(user_va, lvl)];
+        if ((entry & kPtePresent) == 0u) return kNullOpt;
+        cur_phys = entry & kPteAddrMask;
+    }
+    const u64 leaf = table_virt(cur_phys)[pt_index(user_va, 3u)];
+    if ((leaf & kPtePresent) == 0u) return kNullOpt;
+    return decode_x86_perms(leaf, false);
+}
+
+void mmu_switch_user_root(u64 user_root_phys) noexcept {
+    if (!g_mmu_ready) return;
+    const u32 cid = current_cpu_id();
+    if (cid < kMaxCpus) {
+        g_cpu_active_user_root[cid].store(user_root_phys, MemoryOrder::Release);
+    }
+    const u64 target = (user_root_phys != 0u) ? user_root_phys : g_pml4_phys;
+    u64 cr3 = 0u;
+    asm volatile("mov %%cr3, %0" : "=r"(cr3));
+    if ((cr3 & kPteAddrMask) != target) {
+        asm volatile("mov %0, %%cr3" : : "r"(target) : "memory");
+    }
+}
+
+u64 mmu_active_user_root() noexcept {
+    if (!g_mmu_ready) return 0u;
+    u64 cr3 = 0u;
+    asm volatile("mov %%cr3, %0" : "=r"(cr3));
+    const u64 pa = cr3 & kPteAddrMask;
+    return (pa == g_pml4_phys) ? 0u : pa;
+}
+
+void mmu_sync_icache_range(u64 virt_addr, usize size_bytes) noexcept {
+    keel::discard(virt_addr);
+    keel::discard(size_bytes);
+    asm volatile("mfence" ::: "memory");
 }
 
 } // namespace keel::bare

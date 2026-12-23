@@ -85,6 +85,13 @@ struct alignas(64) KThread {
     void* entry_arg = nullptr;
     Arena* scratch_arenas[2] = {nullptr, nullptr};
 
+    // User process binding & safe user-copy exception fixup state.
+    void* user_process = nullptr;
+    u64 user_pt_root_phys = 0u;
+    u64 user_copy_fixup_pc = 0u;
+    bool user_copy_faulted = false;
+    u64 x86_user_gs_base = 0u;
+
     // Ready queue / reap list link.
     KThread* rq_next = nullptr;
 
@@ -414,11 +421,24 @@ void nudge_cpus(u64 cpu_mask) noexcept {
     g_context_switches.fetch_add(1u, MemoryOrder::Relaxed);
 
     tls_activate(next->tls);
+    cpu.kernel_sp_top = next->stack_top;
 #if defined(__x86_64__)
     if (next->stack_top != 0u) {
         x86_64_set_kernel_stack_top(next->stack_top);
     }
+    if (prev->user_process != nullptr) {
+        u32 lo = 0u, hi = 0u;
+        asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000102u));
+        prev->x86_user_gs_base = as<u64>(lo) | (as<u64>(hi) << 32);
+    }
+    {
+        const u64 next_ugs = (next->user_process != nullptr) ? next->x86_user_gs_base : 0u;
+        const u32 lo = as<u32>(next_ugs & 0xFFFFFFFFULL);
+        const u32 hi = as<u32>(next_ugs >> 32);
+        asm volatile("wrmsr" : : "c"(0xC0000102u), "a"(lo), "d"(hi) : "memory");
+    }
 #endif
+    mmu_switch_user_root(next->user_pt_root_phys);
 
     arch_switch_ctx(&prev->ctx, &next->ctx);
     // NOTE: May resume on a DIFFERENT CPU than the one that called arch_switch_ctx!
@@ -557,6 +577,7 @@ Error sched_init(PageBitmapAllocator& pages) noexcept {
     main_t->state = ThreadState::Running;
     main_t->tls = tls_bsp_block();
     main_t->stack_top = current_sp_page_top();
+    current_cpu().kernel_sp_top = main_t->stack_top;
 #if defined(__x86_64__)
     if (main_t->stack_top != 0u) {
         x86_64_set_kernel_stack_top(main_t->stack_top);
@@ -926,6 +947,41 @@ bool WaitQueue::wait_until_ns(u64 deadline_ns) noexcept {
     return woken;
 }
 
+bool WaitQueue::wait_if_equal(const Atomic<u32>& seq, u32 expected_seq, u64 deadline_ns) noexcept {
+    if (!g_sched_active.load(MemoryOrder::Acquire) || in_irq_context()) {
+        return false;
+    }
+    if (deadline_ns > 0u && monotonic_ns() >= deadline_ns) {
+        return false;
+    }
+    const IrqState saved = local_irq_save();
+    g_sched_lock.lock();
+    if (seq.load(MemoryOrder::Acquire) != expected_seq) {
+        g_sched_lock.unlock();
+        local_irq_restore(saved);
+        return true;
+    }
+    KThread* cur = current_kthread();
+    if (!cur || cur->is_idle) {
+        g_sched_lock.unlock();
+        local_irq_restore(saved);
+        return false;
+    }
+    auto*& head = reinterpret_cast<KThread*&>(m_head);
+    auto*& tail = reinterpret_cast<KThread*&>(m_tail);
+    cur->wake_timed_out = false;
+    enqueue_wq_tail_locked(head, tail, cur);
+    if (deadline_ns > 0u) {
+        insert_sleep_locked(cur, deadline_ns);
+    }
+    cur->state = ThreadState::Blocked;
+    const u64 nudge = schedule_switch_locked(cur);
+    const bool woken = !cur->wake_timed_out;
+    local_irq_restore(saved);
+    nudge_cpus(nudge);
+    return woken;
+}
+
 void WaitQueue::wake_one() noexcept {
     u64 nudge = 0u;
     {
@@ -1211,7 +1267,88 @@ Arena** sched_current_thread_scratch_slots() noexcept {
 
 } // namespace detail
 
+void sched_bind_current_user_process(void* proc, u64 user_pt_root_phys) noexcept {
+    const IrqState saved = local_irq_save();
+    KThread* cur = current_kthread();
+    if (cur) {
+        cur->user_process = proc;
+        cur->user_pt_root_phys = user_pt_root_phys;
+        cur->x86_user_gs_base = 0u;
+    }
+    mmu_switch_user_root(user_pt_root_phys);
+    local_irq_restore(saved);
+}
+
+void* sched_current_user_process() noexcept {
+    const IrqState saved = local_irq_save();
+    KThread* cur = current_kthread();
+    void* p = cur ? cur->user_process : nullptr;
+    local_irq_restore(saved);
+    return p;
+}
+
+u64 sched_current_kernel_stack_top() noexcept {
+    const IrqState saved = local_irq_save();
+    KThread* cur = current_kthread();
+    const u64 top = cur ? cur->stack_top : 0u;
+    local_irq_restore(saved);
+    return top;
+}
+
+void sched_arm_user_copy_fixup(u64 resume_pc) noexcept {
+    KThread* cur = current_kthread();
+    if (!cur) return;
+    cur->user_copy_faulted = false;
+    cur->user_copy_fixup_pc = resume_pc;
+}
+
+void sched_clear_user_copy_fixup() noexcept {
+    KThread* cur = current_kthread();
+    if (!cur) return;
+    cur->user_copy_fixup_pc = 0u;
+}
+
+bool sched_try_recover_user_copy_fault(u64& out_resume_pc) noexcept {
+    KThread* cur = current_kthread();
+    if (!cur || cur->user_copy_fixup_pc == 0u) return false;
+    out_resume_pc = cur->user_copy_fixup_pc;
+    cur->user_copy_fixup_pc = 0u;
+    cur->user_copy_faulted = true;
+    return true;
+}
+
+bool sched_user_copy_faulted() noexcept {
+    KThread* cur = current_kthread();
+    return cur ? cur->user_copy_faulted : false;
+}
+
+[[noreturn]] void sched_exit_current_thread() noexcept {
+    KThread* self = current_kthread();
+    if (!self) halt_forever();
+    self->user_copy_fixup_pc = 0u;
+    self->user_process = nullptr;
+    self->user_pt_root_phys = 0u;
+    local_irq_disable();
+    mmu_switch_user_root(0u);
+    tls_activate(self->tls);
+    g_sched_lock.lock();
+    self->state = ThreadState::Dying;
+    current_cpu().prev_exiting_thread = self;
+    keel::discard(schedule_switch_locked(self));
+    halt_forever();
+}
+
 } // namespace keel::bare
+
+extern "C" {
+void bare_sched_arm_user_copy_fixup(keel::u64 resume_pc) noexcept {
+    keel::bare::sched_arm_user_copy_fixup(resume_pc);
+}
+
+void bare_sched_clear_user_copy_fixup() noexcept {
+    keel::bare::sched_clear_user_copy_fixup();
+}
+} // extern "C"
 
 #else // !KEEL_FREESTANDING
 
@@ -1238,6 +1375,7 @@ Error sched_join_thread(u64) noexcept { return Error{ErrorCode::NotSupported, 0}
 Error sched_detach_thread(u64) noexcept { return Error{ErrorCode::NotSupported, 0}; }
 void WaitQueue::wait() noexcept {}
 bool WaitQueue::wait_until_ns(u64) noexcept { return false; }
+bool WaitQueue::wait_if_equal(const Atomic<u32>&, u32, u64) noexcept { return false; }
 void WaitQueue::wake_one() noexcept {}
 void WaitQueue::wake_all() noexcept {}
 
@@ -1252,6 +1390,15 @@ void bare_futex_wait(const Atomic<u64>&, u64) noexcept {}
 void bare_futex_wake_all(const Atomic<u64>&) noexcept {}
 Arena** sched_current_thread_scratch_slots() noexcept { return nullptr; }
 } // namespace detail
+
+void sched_bind_current_user_process(void*, u64) noexcept {}
+void* sched_current_user_process() noexcept { return nullptr; }
+u64 sched_current_kernel_stack_top() noexcept { return 0u; }
+void sched_arm_user_copy_fixup(u64) noexcept {}
+void sched_clear_user_copy_fixup() noexcept {}
+bool sched_try_recover_user_copy_fault(u64&) noexcept { return false; }
+bool sched_user_copy_faulted() noexcept { return false; }
+[[noreturn]] void sched_exit_current_thread() noexcept { for (;;) {} }
 
 } // namespace keel::bare
 

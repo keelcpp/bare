@@ -1,25 +1,110 @@
 #include "keel/bare/mmu.h"
 #include "keel/atomic.h"
+#include "keel/bare/spinlock.h"
 
 namespace keel::bare {
 
 namespace {
-constinit Atomic<u64> g_kernel_vm_cursor{kKernelVmBase};
+
+constexpr usize kMaxVmFreeRanges = 64u;
+
+struct VmFreeRange {
+    u64 base = 0u;
+    u64 pages = 0u;
+};
+
+constinit IrqSpinLock g_vm_lock{};
+constinit u64 g_kernel_vm_cursor = kKernelVmBase;
+constinit VmFreeRange g_vm_free[kMaxVmFreeRanges]{};
+constinit usize g_vm_free_count = 0u;
+
+void coalesce_vm_free_locked() noexcept {
+    // Keep intervals sorted by base and merge adjacent spans.
+    for (usize i = 0u; i < g_vm_free_count; ++i) {
+        for (usize j = i + 1u; j < g_vm_free_count; ++j) {
+            if (g_vm_free[j].base < g_vm_free[i].base) {
+                const VmFreeRange tmp = g_vm_free[i];
+                g_vm_free[i] = g_vm_free[j];
+                g_vm_free[j] = tmp;
+            }
+        }
+    }
+    usize out = 0u;
+    for (usize i = 0u; i < g_vm_free_count; ++i) {
+        if (g_vm_free[i].pages == 0u) continue;
+        if (out > 0u) {
+            const u64 prev_end = g_vm_free[out - 1u].base + g_vm_free[out - 1u].pages * as<u64>(kPageSize);
+            if (prev_end == g_vm_free[i].base) {
+                g_vm_free[out - 1u].pages += g_vm_free[i].pages;
+                continue;
+            }
+        }
+        g_vm_free[out++] = g_vm_free[i];
+    }
+    g_vm_free_count = out;
+    // Shrink bump cursor if the trailing free interval touches it.
+    while (g_vm_free_count > 0u) {
+        const VmFreeRange& last = g_vm_free[g_vm_free_count - 1u];
+        const u64 end_va = last.base + last.pages * as<u64>(kPageSize);
+        if (end_va == g_kernel_vm_cursor) {
+            g_kernel_vm_cursor = last.base;
+            --g_vm_free_count;
+        } else {
+            break;
+        }
+    }
+}
+
 } // namespace
 
 u64 vm_reserve_range(usize page_count) noexcept {
     if (page_count == 0u) return 0u;
-    const u64 bytes = as<u64>(page_count) * as<u64>(kPageSize);
-    if (bytes / as<u64>(kPageSize) != as<u64>(page_count)) return 0u;
-    u64 cur = g_kernel_vm_cursor.load(MemoryOrder::Relaxed);
-    for (;;) {
-        if (cur >= kKernelVmLimit || bytes > kKernelVmLimit - cur) {
-            return 0u;
+    const u64 need_pages = as<u64>(page_count);
+    const u64 bytes = need_pages * as<u64>(kPageSize);
+    if (bytes / as<u64>(kPageSize) != need_pages) return 0u;
+
+    IrqSpinLockGuard guard(g_vm_lock);
+    for (usize i = 0u; i < g_vm_free_count; ++i) {
+        if (g_vm_free[i].pages >= need_pages) {
+            const u64 base = g_vm_free[i].base;
+            g_vm_free[i].base += bytes;
+            g_vm_free[i].pages -= need_pages;
+            if (g_vm_free[i].pages == 0u) {
+                g_vm_free[i] = g_vm_free[--g_vm_free_count];
+            }
+            return base;
         }
-        if (g_kernel_vm_cursor.compare_exchange_weak(cur, cur + bytes,
-                                                     MemoryOrder::AcqRel,
-                                                     MemoryOrder::Relaxed)) {
-            return cur;
+    }
+    if (g_kernel_vm_cursor >= kKernelVmLimit || bytes > kKernelVmLimit - g_kernel_vm_cursor) {
+        return 0u;
+    }
+    const u64 base = g_kernel_vm_cursor;
+    g_kernel_vm_cursor += bytes;
+    return base;
+}
+
+void vm_release_range(u64 va_base, usize page_count) noexcept {
+    if (va_base == 0u || page_count == 0u) return;
+    if (va_base < kKernelVmBase || va_base >= kKernelVmLimit) return;
+    if ((va_base & as<u64>(kPageMask)) != 0u) return;
+    const u64 rel_pages = as<u64>(page_count);
+    const u64 bytes = rel_pages * as<u64>(kPageSize);
+    if (bytes / as<u64>(kPageSize) != rel_pages || bytes > kKernelVmLimit - va_base) return;
+
+    IrqSpinLockGuard guard(g_vm_lock);
+    if (va_base + bytes == g_kernel_vm_cursor) {
+        g_kernel_vm_cursor = va_base;
+        coalesce_vm_free_locked();
+        return;
+    }
+    if (g_vm_free_count < kMaxVmFreeRanges) {
+        g_vm_free[g_vm_free_count++] = VmFreeRange{va_base, rel_pages};
+        coalesce_vm_free_locked();
+    } else {
+        coalesce_vm_free_locked();
+        if (g_vm_free_count < kMaxVmFreeRanges) {
+            g_vm_free[g_vm_free_count++] = VmFreeRange{va_base, rel_pages};
+            coalesce_vm_free_locked();
         }
     }
 }

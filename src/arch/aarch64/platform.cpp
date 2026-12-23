@@ -3,11 +3,14 @@
 #include "keel/bare/fdt.h"
 #include "keel/bare/framebuffer.h"
 #include "keel/bare/irq.h"
+#include "keel/bare/kmod.h"
 #include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
+#include "keel/bare/process.h"
 #include "keel/bare/random.h"
 #include "keel/bare/sched.h"
 #include "keel/bare/smp.h"
+#include "keel/bare/syscall_abi.h"
 #include "keel/bare/tls.h"
 #include "keel/format.h"
 #include "keel/number.h"
@@ -56,8 +59,10 @@ struct AArch64TrapFrame {
     u64 fpcr;
     u64 fpsr;
     u8 neon[512]; // q0..q31
+    u64 sp_el0;
+    u64 tpidr_el0;
 };
-static_assert(sizeof(AArch64TrapFrame) == 816u, "AArch64TrapFrame layout must match boot.S");
+static_assert(sizeof(AArch64TrapFrame) == 832u, "AArch64TrapFrame layout must match boot.S");
 
 [[nodiscard]] volatile u32* mmio32(u64 phys_addr) noexcept {
     if (mmu_is_active()) {
@@ -329,30 +334,102 @@ Error hw_random_bytes(MutByteRef out) noexcept {
 
 } // namespace keel::bare
 
+extern "C" {
+keel::i32 bare_aarch64_user_copy(void* dst, const void* src, keel::usize len) noexcept;
+}
+
+namespace keel::bare {
+
+Error copy_from_user(void* kernel_dst, u64 user_src_va, usize len) noexcept {
+    if (len == 0u) return Error::ok();
+    if (!kernel_dst || user_src_va < kUserRegionBase || user_src_va >= kUserSpaceLimit) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (as<u64>(len) > kUserSpaceLimit - user_src_va) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const i32 rc = bare_aarch64_user_copy(kernel_dst,
+                                          reinterpret_cast<const void*>(as<usize>(user_src_va)),
+                                          len);
+    return (rc == 0) ? Error::ok() : Error{ErrorCode::InvalidArgument, 0};
+}
+
+Error copy_to_user(u64 user_dst_va, const void* kernel_src, usize len) noexcept {
+    if (len == 0u) return Error::ok();
+    if (!kernel_src || user_dst_va < kUserRegionBase || user_dst_va >= kUserSpaceLimit) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (as<u64>(len) > kUserSpaceLimit - user_dst_va) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const i32 rc = bare_aarch64_user_copy(reinterpret_cast<void*>(as<usize>(user_dst_va)),
+                                          kernel_src,
+                                          len);
+    return (rc == 0) ? Error::ok() : Error{ErrorCode::InvalidArgument, 0};
+}
+
+} // namespace keel::bare
+
 extern "C" void bare_aarch64_handle_exception(keel::bare::AArch64TrapFrame* frame) noexcept {
-    if (frame && (frame->vec_id == 5u || frame->vec_id == 9u)) {
+    if (!frame) {
+        keel::bare::qemu_exit(false);
+    }
+    const bool from_el0 = (frame->spsr & 0xFu) == 0u;
+    if (frame->vec_id == 5u || frame->vec_id == 9u) {
         keel::bare::aarch64_handle_irq();
         if ((frame->spsr & 0x80ULL) == 0u) {
             keel::bare::sched_preempt_from_irq();
         }
+        if (from_el0) {
+            keel::bare::user_process_check_pending_kill_on_return();
+        }
         return;
     }
-    if (frame && keel::bare::aarch64_try_recover_fault_probe(frame->esr, frame->far, frame->elr)) {
+    if (frame->vec_id == 8u && from_el0) {
+        const keel::u64 ec = (frame->esr >> 26) & 0x3Fu;
+        if (ec == 0x15u) { // SVC from AArch64 EL0
+            keel::bare::local_irq_enable();
+            const keel::i64 ret = keel::bare::kernel_dispatch_syscall(
+                frame->regs[8],
+                frame->regs[0], frame->regs[1], frame->regs[2],
+                frame->regs[3], frame->regs[4], frame->regs[5]
+            );
+            keel::bare::local_irq_disable();
+            frame->regs[0] = keel::as<keel::u64>(ret);
+            keel::bare::user_process_check_pending_kill_on_return();
+            return;
+        }
+        keel::bare::user_process_terminate_from_trap(
+            keel::bare::kUserFaultExitCode, frame->elr, frame->far
+        );
+    }
+    if (from_el0 || frame->vec_id >= 8u) {
+        keel::bare::user_process_terminate_from_trap(
+            keel::bare::kUserFaultExitCode, frame->elr, frame->far
+        );
+    }
+    if (keel::bare::aarch64_try_recover_fault_probe(frame->esr, frame->far, frame->elr)) {
         return;
+    }
+    {
+        const keel::u64 ec = (frame->esr >> 26) & 0x3Fu;
+        keel::u64 fix_pc = 0u;
+        if (ec == 0x25u && keel::bare::sched_try_recover_user_copy_fault(fix_pc)) {
+            frame->elr = fix_pc;
+            return;
+        }
     }
     char num[32]{};
     keel::bare::console_write("\n[KEEL-BARE] PANIC: AArch64 exception vec=");
-    if (frame) {
-        keel::bare::console_write(
-            keel::format_u64_to(frame->vec_id, 10, false, keel::MutStringRef(num, sizeof(num)))
-        );
-        keel::bare::console_write(" esr=");
-        keel::bare::write_hex_u64(frame->esr);
-        keel::bare::console_write(" elr=");
-        keel::bare::write_hex_u64(frame->elr);
-        keel::bare::console_write(" far=");
-        keel::bare::write_hex_u64(frame->far);
-    }
+    keel::bare::console_write(
+        keel::format_u64_to(frame->vec_id, 10, false, keel::MutStringRef(num, sizeof(num)))
+    );
+    keel::bare::console_write(" esr=");
+    keel::bare::write_hex_u64(frame->esr);
+    keel::bare::console_write(" elr=");
+    keel::bare::write_hex_u64(frame->elr);
+    keel::bare::console_write(" far=");
+    keel::bare::write_hex_u64(frame->far);
     keel::bare::console_write("\n");
     keel::bare::qemu_exit(false);
 }
@@ -460,6 +537,10 @@ extern "C" void bare_aarch64_entry(keel::u64 dtb_phys) noexcept {
         keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize SMP scheduler\n");
         keel::bare::qemu_exit(false);
     }
+
+    // 9. Initialize kernel module loader (.kmod) and isolated user process subsystem (.kapp).
+    keel::bare::kmod_init(keel::bare::g_boot_pages);
+    keel::bare::process_subsystem_init(keel::bare::g_boot_pages);
 
     keel::println("[KEEL-BARE] FDT: ram={}MiB cpus={} online_cpus={} pl011=0x{:x} gicd=0x{:x} pcie_ecam=0x{:x} virtio_mmio={}",
                   total_ram_bytes / (1024ULL * 1024ULL),

@@ -1,6 +1,9 @@
 #include "keel/memory_diag.h"
 #include "keel/bare/acpi.h"
+#include "keel/bare/elf.h"
 #include "keel/bare/fdt.h"
+#include "keel/bare/ipc_kernel.h"
+#include "keel/bare/kmod.h"
 #include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
 #include "test_bare_common.h"
@@ -399,6 +402,347 @@ void test_synthetic_acpi(keel::bare::tests::TestStats& st) {
     keel::println("[PASS] ACPI parser (synthetic RSDP/XSDT/MADT/MCFG/HPET + checksum)");
 }
 
+void write_le16_at(keel::u8* p, keel::u16 v) {
+    p[0] = keel::as<keel::u8>(v & 0xFFu);
+    p[1] = keel::as<keel::u8>((v >> 8u) & 0xFFu);
+}
+
+void write_le32_at(keel::u8* p, keel::u32 v) {
+    p[0] = keel::as<keel::u8>(v & 0xFFu);
+    p[1] = keel::as<keel::u8>((v >> 8u) & 0xFFu);
+    p[2] = keel::as<keel::u8>((v >> 16u) & 0xFFu);
+    p[3] = keel::as<keel::u8>((v >> 24u) & 0xFFu);
+}
+
+void write_le64_at(keel::u8* p, keel::u64 v) {
+    write_le32_at(p, keel::as<keel::u32>(v & 0xFFFFFFFFULL));
+    write_le32_at(p + 4u, keel::as<keel::u32>(v >> 32u));
+}
+
+keel::Array<keel::u8> build_synthetic_elf64(keel::u16 machine,
+                                            bool wx_seg = false,
+                                            bool overlap_wx_page = false,
+                                            bool exec_stack = false,
+                                            bool use_jmprel = false) {
+    using namespace keel;
+    using namespace keel::bare;
+
+    Array<u8> img;
+    img.resize(0x4000u, u8{0});
+
+    // ELF64 Header (64 bytes)
+    u8* eh = img.data();
+    eh[0] = 0x7Fu; eh[1] = 'E'; eh[2] = 'L'; eh[3] = 'F';
+    eh[4] = kElfClass64;
+    eh[5] = kElfData2Lsb;
+    eh[6] = 1u;
+    write_le16_at(eh + 16u, kElfTypeDyn);
+    write_le16_at(eh + 18u, machine);
+    write_le32_at(eh + 20u, 1u);
+    write_le64_at(eh + 24u, 0x1000ULL);
+    write_le64_at(eh + 32u, 64ULL);   // e_phoff
+    write_le16_at(eh + 52u, 64u);     // e_ehsize
+    write_le16_at(eh + 54u, 56u);     // e_phentsize
+    write_le16_at(eh + 56u, 4u);      // e_phnum (2 LOAD, 1 DYNAMIC, 1 GNU_STACK)
+
+    auto write_phdr = [&](usize idx, u32 type, u32 flags, u64 off, u64 va, u64 fsz, u64 msz, u64 align) {
+        u8* p = img.data() + 64u + idx * 56u;
+        write_le32_at(p + 0u, type);
+        write_le32_at(p + 4u, flags);
+        write_le64_at(p + 8u, off);
+        write_le64_at(p + 16u, va);
+        write_le64_at(p + 24u, va);
+        write_le64_at(p + 32u, fsz);
+        write_le64_at(p + 40u, msz);
+        write_le64_at(p + 48u, align);
+    };
+
+    const u32 text_flags = wx_seg ? (kPfR | kPfW | kPfX) : (kPfR | kPfX);
+    const u64 data_va = overlap_wx_page ? 0x1800ULL : 0x2000ULL;
+    const u64 data_off = overlap_wx_page ? 0x1800ULL : 0x2000ULL;
+
+    write_phdr(0u, kPtLoad, text_flags, 0x1000ULL, 0x1000ULL, 0x1000ULL, 0x1000ULL, 0x1000ULL);
+    write_phdr(1u, kPtLoad, kPfR | kPfW, data_off, data_va, 0x1000ULL, 0x1000ULL, 0x1000ULL);
+    write_phdr(2u, kPtDynamic, kPfR | kPfW, data_off, data_va, 16u * 12u, 16u * 12u, 8u);
+    write_phdr(3u, kPtGnuStack, exec_stack ? (kPfR | kPfW | kPfX) : (kPfR | kPfW), 0u, 0u, 0u, 0u, 16u);
+
+    // Put metadata inside RW segment (offset 0x2000..0x2FFF) when not overlapping.
+    const usize meta = as<usize>(data_off);
+    // Strtab at +0x200: "\0my_export\0ext_sym\0weak_sym\0"
+    const u64 strtab_va = data_va + 0x200ULL;
+    const char str_blob[] = "\0my_export\0ext_sym\0weak_sym\0";
+    keel::mem_copy(img.data() + meta + 0x200u, str_blob, sizeof(str_blob));
+
+    // Symtab at +0x300 (4 symbols: NULL, my_export(defined global), ext_sym(undef global), weak_sym(undef weak))
+    const u64 symtab_va = data_va + 0x300ULL;
+    auto write_sym = [&](usize idx, u32 name_off, u8 bind, u16 shndx, u64 value) {
+        u8* s = img.data() + meta + 0x300u + idx * 24u;
+        write_le32_at(s + 0u, name_off);
+        s[4] = as<u8>(bind << 4u);
+        write_le16_at(s + 6u, shndx);
+        write_le64_at(s + 8u, value);
+    };
+    write_sym(1u, 1u, kStbGlobal, 1u, 0x1040ULL);   // my_export
+    write_sym(2u, 11u, kStbGlobal, kShnUndef, 0u);  // ext_sym
+    write_sym(3u, 19u, kStbWeak, kShnUndef, 0u);    // weak_sym
+
+    // SysV hash table at +0x180: nbucket=1, nchain=4
+    const u64 hash_va = data_va + 0x180ULL;
+    write_le32_at(img.data() + meta + 0x180u, 1u);
+    write_le32_at(img.data() + meta + 0x184u, 4u);
+
+    // Relocation entries at +0x400 (3 x 24 bytes: RELATIVE, strong ABS64/64, weak GLOB_DAT/JUMP_SLOT)
+    const u64 rel_va = data_va + 0x400ULL;
+    const u32 r_rel = (machine == kElfMachineAArch64) ? kRAArch64Relative : kRX86_64Relative;
+    const u32 r_abs = (machine == kElfMachineAArch64) ? kRAArch64Abs64 : kRX86_64_64;
+    const u32 r_slot = (machine == kElfMachineAArch64) ? kRAArch64JumpSlot : kRX86_64GlobDat;
+    auto write_rela = [&](usize idx, u64 r_off, u32 sym_idx, u32 type, i64 addend) {
+        u8* r = img.data() + meta + 0x400u + idx * 24u;
+        write_le64_at(r + 0u, r_off);
+        write_le64_at(r + 8u, (as<u64>(sym_idx) << 32u) | as<u64>(type));
+        write_le64_at(r + 16u, keel::bit_cast<u64>(addend));
+    };
+    write_rela(0u, data_va + 0x500ULL, 0u, r_rel, 0x1020);
+    write_rela(1u, data_va + 0x508ULL, 2u, r_abs, 8);
+    write_rela(2u, data_va + 0x510ULL, 3u, r_slot, 0);
+
+    // DT_* entries at +0x000
+    auto write_dyn = [&](usize idx, i64 tag, u64 val) {
+        u8* d = img.data() + meta + idx * 16u;
+        write_le64_at(d + 0u, keel::bit_cast<u64>(tag));
+        write_le64_at(d + 8u, val);
+    };
+    usize di = 0u;
+    write_dyn(di++, kDtHash, hash_va);
+    write_dyn(di++, kDtSymTab, symtab_va);
+    write_dyn(di++, kDtSymEnt, 24u);
+    write_dyn(di++, kDtStrTab, strtab_va);
+    write_dyn(di++, kDtStrSz, sizeof(str_blob));
+    if (use_jmprel) {
+        write_dyn(di++, kDtJmpRel, rel_va);
+        write_dyn(di++, kDtPltRelSz, 72u);
+    } else {
+        write_dyn(di++, kDtRela, rel_va);
+        write_dyn(di++, kDtRelaSz, 72u);
+        write_dyn(di++, kDtRelaEnt, 24u);
+    }
+    write_dyn(di++, kDtNull, 0u);
+    return img;
+}
+
+bool fake_ed25519_verify(const keel::StaticArray<keel::u8, 32>& pub,
+                         keel::ByteRef msg,
+                         const keel::StaticArray<keel::u8, 64>& sig) noexcept {
+    for (keel::usize i = 0u; i < 32u; ++i) {
+        if (sig[i] != pub[i]) return false;
+    }
+    keel::u64 h = 1469598103934665603ULL;
+    for (keel::usize i = 0u; i < msg.size(); ++i) {
+        h = (h ^ keel::as<keel::u64>(msg[i])) * 1099511628211ULL;
+    }
+    keel::u8 exp[8]{};
+    write_le64_at(exp, h);
+    return keel::mem_cmp(sig.data() + 32u, exp, 8u) == 0;
+}
+
+void fake_ed25519_sign(const keel::StaticArray<keel::u8, 32>& seed,
+                       keel::ByteRef msg,
+                       keel::StaticArray<keel::u8, 64>& out_sig) noexcept {
+    out_sig.fill(0u);
+    for (keel::usize i = 0u; i < 32u; ++i) {
+        out_sig[i] = seed[i];
+    }
+    keel::u64 h = 1469598103934665603ULL;
+    for (keel::usize i = 0u; i < msg.size(); ++i) {
+        h = (h ^ keel::as<keel::u64>(msg[i])) * 1099511628211ULL;
+    }
+    write_le64_at(out_sig.data() + 32u, h);
+}
+
+void test_m5_host_subsystems(keel::bare::tests::TestStats& st) {
+    using namespace keel;
+    using namespace keel::bare;
+
+    // 1. ELF64 parser/validator + relocations + export lookup (x86_64 & AArch64).
+    const u16 machines[2] = {kElfMachineX86_64, kElfMachineAArch64};
+    for (usize mi = 0u; mi < 2u; ++mi) {
+        const u16 mach = machines[mi];
+        Array<u8> elf = build_synthetic_elf64(mach, false, false, false, mi == 1u);
+        auto parsed_r = parse_elf64_image(elf.as_ref(), mach);
+        st.check(parsed_r.is_ok(), "elf64.parse_valid");
+        if (parsed_r.is_ok()) {
+            const Elf64ParsedImage& p = parsed_r.value();
+            st.check(p.span_pages == 2u && p.sym_count == 4u, "elf64.layout_and_syms");
+
+            auto map_vaddr = [&](u64 rel_va, usize len) noexcept -> u8* {
+                if (rel_va >= 0x4000ULL || len > 0x4000u - as<usize>(rel_va)) return nullptr;
+                return elf.data() + as<usize>(rel_va);
+            };
+            const u64 bias = 0x100000ULL;
+            auto sym_fail = [&](StringRef) noexcept -> void* { return nullptr; };
+            st.check(apply_elf64_relocations(p, bias, map_vaddr, sym_fail).is_err(),
+                     "elf64.reject_unresolved_strong_sym");
+
+            u64 dummy_ext = 0u;
+            auto sym_ok = [&](StringRef name) noexcept -> void* {
+                return (name == "ext_sym") ? &dummy_ext : nullptr;
+            };
+            st.check(apply_elf64_relocations(p, bias, map_vaddr, sym_ok).is_ok(),
+                     "elf64.apply_relocs_ok");
+
+            u64 rel_out = 0u, abs_out = 0u, weak_out = 0xFFu;
+            mem_copy(&rel_out, elf.data() + 0x2500u, 8u);
+            mem_copy(&abs_out, elf.data() + 0x2508u, 8u);
+            mem_copy(&weak_out, elf.data() + 0x2510u, 8u);
+            st.check(rel_out == bias + 0x1020ULL, "elf64.reloc_relative");
+            st.check(abs_out == reinterpret_cast<u64>(&dummy_ext) + 8ULL, "elf64.reloc_abs_strong");
+            st.check(weak_out == 0u, "elf64.reloc_weak_zero");
+
+            void* exp_ptr = lookup_elf64_export_symbol(p, bias, "my_export", map_vaddr);
+            st.check(reinterpret_cast<u64>(exp_ptr) == bias + 0x1040ULL, "elf64.export_lookup");
+            st.check(lookup_elf64_export_symbol(p, bias, "missing", map_vaddr) == nullptr,
+                     "elf64.export_missing");
+        }
+    }
+
+    // Security rejections.
+    {
+        Array<u8> good = build_synthetic_elf64(kElfMachineX86_64);
+        Array<u8> bad_magic = good.clone();
+        bad_magic[0] = 0u;
+        st.check(parse_elf64_image(bad_magic.as_ref(), kElfMachineX86_64).is_err(), "elf64.reject_bad_magic");
+
+        Array<u8> bad_off = good.clone();
+        write_le64_at(bad_off.data() + 64u + 8u, 0x90000ULL);
+        st.check(parse_elf64_image(bad_off.as_ref(), kElfMachineX86_64).is_err(), "elf64.reject_oob_offset");
+
+        Array<u8> bad_ovf = good.clone();
+        write_le64_at(bad_ovf.data() + 64u + 40u, Limits<u64>::kMax);
+        st.check(parse_elf64_image(bad_ovf.as_ref(), kElfMachineX86_64).is_err(), "elf64.reject_memsz_overflow");
+
+        Array<u8> wx = build_synthetic_elf64(kElfMachineX86_64, true, false, false);
+        st.check(parse_elf64_image(wx.as_ref(), kElfMachineX86_64).is_err(), "elf64.reject_wx_segment");
+
+        Array<u8> overlap = build_synthetic_elf64(kElfMachineX86_64, false, true, false);
+        st.check(parse_elf64_image(overlap.as_ref(), kElfMachineX86_64).is_err(), "elf64.reject_wx_page_overlap");
+
+        Array<u8> xstack = build_synthetic_elf64(kElfMachineX86_64, false, false, true);
+        st.check(parse_elf64_image(xstack.as_ref(), kElfMachineX86_64).is_err(), "elf64.reject_exec_stack");
+    }
+
+    // 2. KMODSIG1 signing & fail-closed verification.
+    {
+        kmod_clear_trusted_keys();
+        kmod_set_ed25519_verifier(nullptr);
+        Array<u8> raw = build_synthetic_elf64(kElfMachineX86_64);
+        StaticArray<u8, 32> key{};
+        key.fill(0x3Cu);
+        auto signed_r = kmod_sign_image_with(raw.as_ref(), 7u, &fake_ed25519_sign, key);
+        st.check(signed_r.is_ok(), "kmod.sign_ok");
+        if (signed_r.is_ok()) {
+            const auto& blob = signed_r.value();
+            st.check(kmod_verify_signed_image(blob.as_ref()).is_err() &&
+                         kmod_verify_signed_image(blob.as_ref()).error().code == ErrorCode::VerificationFailed,
+                     "kmod.fail_closed_no_verifier");
+            kmod_set_ed25519_verifier(&fake_ed25519_verify);
+            st.check(kmod_verify_signed_image(blob.as_ref()).is_err() &&
+                         kmod_verify_signed_image(blob.as_ref()).error().code == ErrorCode::VerificationFailed,
+                     "kmod.fail_closed_no_key");
+            st.check(kmod_add_trusted_key(7u, key).is_ok(), "kmod.add_key");
+            auto vr = kmod_verify_signed_image(blob.as_ref());
+            st.check(vr.is_ok() && vr.value().size() == raw.size(), "kmod.verify_valid");
+
+            Array<u8> flip_byte = blob.clone();
+            flip_byte[10] ^= 0x01u;
+            st.check(kmod_verify_signed_image(flip_byte.as_ref()).is_err(), "kmod.reject_flipped_elf");
+
+            Array<u8> flip_key = blob.clone();
+            flip_key[raw.size() + 8u] ^= 0x01u;
+            st.check(kmod_verify_signed_image(flip_key.as_ref()).is_err(), "kmod.reject_flipped_key_id");
+
+            st.check(kmod_verify_signed_image(ByteRef(blob.data(), kKmodSigTrailerBytes - 1u)).is_err(),
+                     "kmod.reject_truncated_trailer");
+        }
+        kmod_clear_trusted_keys();
+        kmod_set_ed25519_verifier(nullptr);
+    }
+
+    // 3. vm_reserve_range / vm_release_range coalescing recycling.
+    {
+        const u64 a = vm_reserve_range(4u);
+        const u64 b = vm_reserve_range(4u);
+        const u64 c = vm_reserve_range(4u);
+        st.check(a != 0u && b == a + 4u * kPageSize && c == b + 4u * kPageSize, "vm.reserve_contiguous");
+        vm_release_range(b, 4u);
+        vm_release_range(a, 4u); // coalesces with b into 8 pages
+        const u64 big = vm_reserve_range(8u);
+        st.check(big == a, "vm.release_coalesce_reuse");
+        vm_release_range(c, 4u);
+        vm_release_range(big, 8u);
+        const u64 rewound = vm_reserve_range(4u);
+        st.check(rewound == a, "vm.cursor_rewound");
+        vm_release_range(rewound, 4u);
+    }
+
+    // 4. ShmObject & IpcChannel (host heap-backed).
+    {
+        ipc_kernel_init(nullptr);
+        auto s1 = shm_create_or_open("host_shm", 4096u, true);
+        auto s2 = shm_create_or_open("host_shm", 4096u, false);
+        auto s_too_big = shm_create_or_open("host_shm", 8192u, false);
+        st.check(s_too_big.is_err() && s_too_big.error().code == ErrorCode::InvalidArgument,
+                 "shm.reject_oversize_reopen");
+        st.check(s1.is_ok() && s2.is_ok() && s1.value() == s2.value(), "shm.create_open_same");
+        if (s1.is_ok() && s2.is_ok()) {
+            const u32 wval = 0x13579BDFu;
+            u32 rval = 0u;
+            st.check(shm_kernel_write(s1.value(), 16u, ByteRef(reinterpret_cast<const u8*>(&wval), 4u)).is_ok(),
+                     "shm.write");
+            st.check(shm_kernel_read(s2.value(), 16u, MutByteRef(reinterpret_cast<u8*>(&rval), 4u)).is_ok() &&
+                         rval == wval,
+                     "shm.read_match");
+            st.check(shm_kernel_write(s1.value(), 4094u, ByteRef(reinterpret_cast<const u8*>(&wval), 4u)).is_err(),
+                     "shm.reject_oob");
+            shm_release(s2.value());
+            shm_release(s1.value());
+        }
+        st.check(shm_active_count() == 0u, "shm.zero_leaks");
+
+        u8 ep0 = 9u, ep1 = 9u, ep2 = 9u;
+        auto c0 = ipc_channel_create_or_open("host_ipc", true, ep0);
+        auto c1 = ipc_channel_create_or_open("host_ipc", false, ep1);
+        auto c2 = ipc_channel_create_or_open("host_ipc", false, ep2);
+        st.check(c2.is_err() && c2.error().code == ErrorCode::AlreadyExists, "ipc.reject_third_peer");
+        st.check(c0.is_ok() && c1.is_ok() && ep0 == 0u && ep1 == 1u, "ipc.create_open_endpoints");
+        if (c0.is_ok() && c1.is_ok()) {
+            const u8 msg[8] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+            u8 rx[16]{};
+            auto empty_rr = ipc_channel_recv(c1.value(), ep1, MutByteRef(rx, sizeof(rx)), 0u);
+            st.check(empty_rr.is_err() && empty_rr.error().code == ErrorCode::WouldBlock,
+                     "ipc.empty_would_block");
+            for (usize i = 0u; i < kMaxIpcQueueDepth; ++i) {
+                st.check(ipc_channel_send(c0.value(), ep0, ByteRef(msg, sizeof(msg)), 0u).is_ok(), "ipc.fill_queue");
+            }
+            st.check(ipc_channel_send(c0.value(), ep0, ByteRef(msg, sizeof(msg)), 0u).code == ErrorCode::WouldBlock,
+                     "ipc.full_would_block");
+            for (usize i = 0u; i < kMaxIpcQueueDepth; ++i) {
+                auto rr = ipc_channel_recv(c1.value(), ep1, MutByteRef(rx, sizeof(rx)), 0u);
+                st.check(rr.is_ok() && rr.value() == sizeof(msg) && mem_eq(rx, msg, sizeof(msg)), "ipc.drain_match");
+            }
+            st.check(ipc_channel_send(c1.value(), ep1, ByteRef(msg, 4u), 0u).is_ok(), "ipc.reply_send");
+            auto rr2 = ipc_channel_recv(c0.value(), ep0, MutByteRef(rx, sizeof(rx)), 0u);
+            st.check(rr2.is_ok() && rr2.value() == 4u, "ipc.reply_recv");
+            ipc_channel_close_endpoint(c1.value(), ep1);
+            auto eof_rr = ipc_channel_recv(c0.value(), ep0, MutByteRef(rx, sizeof(rx)), 0u);
+            st.check(eof_rr.is_err() && eof_rr.error().code == ErrorCode::EndOfFile, "ipc.peer_close_eof");
+            ipc_channel_close_endpoint(c0.value(), ep0);
+        }
+        st.check(ipc_channel_active_count() == 0u, "ipc.zero_leaks");
+    }
+
+    keel::println("[PASS] M5 Host subsystems (ELF64 validator/relocs, KMODSIG1, KernelVM recycle, Shm, IPC)");
+}
+
 } // namespace
 
 int main() {
@@ -426,5 +770,6 @@ int main() {
     keel::bare::tests::TestStats extra{};
     test_synthetic_fdt(extra);
     test_synthetic_acpi(extra);
+    test_m5_host_subsystems(extra);
     return (base_rc == 0 && extra.failed == 0u) ? 0 : 1;
 }

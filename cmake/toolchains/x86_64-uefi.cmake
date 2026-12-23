@@ -30,6 +30,8 @@ set(CMAKE_LINKER "${KEEL_LLD_LINK}")
 # x86_64-unknown-uefi explicit-target data layout mismatch bug.
 set(CMAKE_C_COMPILER_TARGET x86_64-unknown-windows)
 set(CMAKE_CXX_COMPILER_TARGET x86_64-unknown-windows)
+set(CMAKE_DEPFILE_FLAGS_C "-MD -MT <OBJECT> -MF <DEP_FILE>")
+set(CMAKE_DEPFILE_FLAGS_CXX "-MD -MT <OBJECT> -MF <DEP_FILE>")
 
 set(_KEEL_UEFI_COMMON_FLAGS
     "--target=x86_64-unknown-windows -ffreestanding -fno-stack-protector -mno-stack-arg-probe -mno-red-zone -msse4.2 -fno-math-errno -fshort-wchar"

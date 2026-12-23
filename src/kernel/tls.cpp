@@ -158,6 +158,7 @@ void tls_free_block(TlsBlock& blk, Allocator* alloc) noexcept {
 
 void tls_activate(const TlsBlock& blk) noexcept {
     if (!blk.arch_tcb) return;
+    current_cpu().kernel_tls_tcb = reinterpret_cast<u64>(blk.arch_tcb);
 #if defined(__aarch64__)
     asm volatile("msr tpidr_el0, %0" : : "r"(blk.arch_tcb) : "memory");
 #elif defined(__x86_64__)

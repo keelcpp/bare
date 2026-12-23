@@ -44,8 +44,8 @@ void init_cpu_slot(u32 cpu_id, u32 hw_id, bool mark_online) noexcept {
     asm volatile("msr tpidr_el1, %0" : : "r"(&slot) : "memory");
 #elif defined(KEEL_FREESTANDING) && defined(__x86_64__)
     const u64 base = reinterpret_cast<u64>(&slot);
-    wrmsr_cpu(0xC0000101u, base); // IA32_GS_BASE
-    wrmsr_cpu(0xC0000102u, base); // IA32_KERNEL_GS_BASE
+    wrmsr_cpu(0xC0000101u, base); // IA32_GS_BASE (kernel CpuLocal*)
+    wrmsr_cpu(0xC0000102u, 0u);   // IA32_KERNEL_GS_BASE (user GS_BASE = 0 while in Ring 0)
     if (cpu_id == 0u) {
         g_gs_ready.store(true, MemoryOrder::Release);
     }

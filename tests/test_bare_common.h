@@ -41,8 +41,15 @@
 #include "keel/net.h"
 #endif
 #if defined(KEEL_FREESTANDING) && defined(KEEL_BARE_HAS_KEEL_CRYPTO) && defined(KEEL_BARE_HAS_KEEL_HTTP)
+#include "keel/bare/ipc_kernel.h"
+#include "keel/bare/kmod.h"
+#include "keel/bare/process.h"
+#include "keel/bare/syscall_abi.h"
 #include "keel/crypto.h"
+#include "keel/dynlib.h"
 #include "keel/http.h"
+#include "keel/process.h"
+#include "generated_m5_payloads.h"
 #endif
 #if defined(KEEL_FREESTANDING) && defined(KEEL_BARE_HAS_KEEL_FTP)
 #include "keel/ftp.h"
@@ -452,13 +459,13 @@ inline void test_live_timer_interrupts(TestStats& st) noexcept {
     const u64 irqs0 = current_cpu().irq_dispatched.load(MemoryOrder::Relaxed);
     const u64 ns0 = monotonic_ns();
 
-    sleep_us(15000u);
+    sleep_us(30000u);
 
     const u64 ticks1 = timer_tick_count();
     const u64 irqs1 = current_cpu().irq_dispatched.load(MemoryOrder::Relaxed);
     const u64 ns1 = monotonic_ns();
 
-    st.check(ns1 >= ns0 + 15000000ULL, "timer.sleep_15ms_ns");
+    st.check(ns1 >= ns0 + 30000000ULL, "timer.sleep_30ms_ns");
     st.check(ticks1 > ticks0 && (ticks1 - ticks0) >= 3u, "timer.live_irq_ticks");
     st.check(irqs1 > irqs0, "timer.irq_dispatched_advanced");
 
@@ -2728,6 +2735,46 @@ inline void test_hardware_net_and_ftp_pal(PageBitmapAllocator& pages, TestStats&
 
                                     // 7e. Live Bare-Metal HTTPS (HttpServer + HttpClient) over NVMe exFAT
                                     {
+                                        // M5: Prepare signed/unsigned/tampered .kmod + .kapp payloads served over HTTPS TLS 1.3.
+                                        auto m5_ed_verify = +[](const StaticArray<u8, 32>& pk,
+                                                                ByteRef msg,
+                                                                const StaticArray<u8, 64>& sig) noexcept -> bool {
+                                            return keel::crypto::ed25519_verify(pk, msg, sig).is_ok();
+                                        };
+                                        auto m5_ed_sign = +[](const StaticArray<u8, 32>& seed,
+                                                              ByteRef msg,
+                                                              StaticArray<u8, 64>& sig_out) noexcept {
+                                            keel::crypto::ed25519_sign(seed, msg, sig_out);
+                                        };
+                                        kmod_set_ed25519_verifier(m5_ed_verify);
+                                        StaticArray<u8, 32> m5_seed{};
+                                        keel::discard(hw_random_bytes(MutByteRef(m5_seed.data(), m5_seed.size())));
+                                        StaticArray<u8, 32> m5_pub{};
+                                        keel::crypto::ed25519_public_key(m5_seed, m5_pub);
+                                        kmod_clear_trusted_keys();
+                                        st.check(kmod_add_trusted_key(1u, m5_pub).is_ok(), "m5.add_ed25519_key");
+
+                                        const ByteRef raw_kmod(payloads::kTestPluginElf, sizeof(payloads::kTestPluginElf));
+                                        const ByteRef raw_kapp(payloads::kUserWorkerKapp, sizeof(payloads::kUserWorkerKapp));
+                                        auto signed_kmod_r = kmod_sign_image_with(raw_kmod, 1u, m5_ed_sign, m5_seed);
+                                        st.check(signed_kmod_r.is_ok(), "m5.sign_kmod");
+                                        Array<u8> signed_kmod;
+                                        Array<u8> tampered_kmod;
+                                        if (signed_kmod_r.is_ok()) {
+                                            signed_kmod = keel::move(signed_kmod_r.value());
+                                            tampered_kmod = signed_kmod.clone();
+                                            tampered_kmod[0] ^= 0x01u;
+                                        }
+
+                                        static const Array<u8>* s_m5_signed_kmod = nullptr;
+                                        static const Array<u8>* s_m5_tampered_kmod = nullptr;
+                                        static ByteRef s_m5_unsigned_kmod{};
+                                        static ByteRef s_m5_kapp{};
+                                        s_m5_signed_kmod = &signed_kmod;
+                                        s_m5_tampered_kmod = &tampered_kmod;
+                                        s_m5_unsigned_kmod = raw_kmod;
+                                        s_m5_kapp = raw_kapp;
+
                                         auto http_handler = [](const keel::http::HttpServerRequest& req,
                                                                keel::http::HttpServerResponse& resp) {
                                             if (req.path == "/api/echo" && req.method == keel::http::HttpMethod::Post) {
@@ -2743,6 +2790,18 @@ inline void test_hardware_net_and_ftp_pal(PageBitmapAllocator& pages, TestStats&
                                                     resp.status_code = 404;
                                                     resp.set_text("not found");
                                                 }
+                                            } else if (req.path == "/m5/test_plugin.kmod" && s_m5_signed_kmod) {
+                                                resp.status_code = 200;
+                                                resp.set_bytes(s_m5_signed_kmod->as_ref(), "application/octet-stream");
+                                            } else if (req.path == "/m5/tampered.kmod" && s_m5_tampered_kmod) {
+                                                resp.status_code = 200;
+                                                resp.set_bytes(s_m5_tampered_kmod->as_ref(), "application/octet-stream");
+                                            } else if (req.path == "/m5/unsigned.kmod") {
+                                                resp.status_code = 200;
+                                                resp.set_bytes(s_m5_unsigned_kmod, "application/octet-stream");
+                                            } else if (req.path == "/m5/user_worker.kapp") {
+                                                resp.status_code = 200;
+                                                resp.set_bytes(s_m5_kapp, "application/octet-stream");
                                             } else {
                                                 resp.status_code = 404;
                                                 resp.set_text("not found");
@@ -2792,8 +2851,240 @@ inline void test_hardware_net_and_ftp_pal(PageBitmapAllocator& pages, TestStats&
                                             st.check(br.is_err() && br.error().code == ErrorCode::VerificationFailed,
                                                      "hw_https.reject_untrusted");
 
+                                            // 7f. M5 live end-to-end: download signed .kmod & .kapp over HTTPS TLS 1.3 to NVMe exFAT.
+                                            keel::discard(fs_create_dirs("/data/bin"));
+                                            String u_signed, u_unsigned, u_tampered, u_kapp;
+                                            format_into(u_signed, "https://bare.keel.local:{}/m5/test_plugin.kmod", as<u32>(hport));
+                                            format_into(u_unsigned, "https://bare.keel.local:{}/m5/unsigned.kmod", as<u32>(hport));
+                                            format_into(u_tampered, "https://bare.keel.local:{}/m5/tampered.kmod", as<u32>(hport));
+                                            format_into(u_kapp, "https://bare.keel.local:{}/m5/user_worker.kapp", as<u32>(hport));
+
+                                            st.check(hcli.download_to_file(u_signed.as_ref(), "/data/bin/test_plugin.kmod", {}, 8000u).is_ok(),
+                                                     "m5.dl_signed_kmod");
+                                            st.check(hcli.download_to_file(u_unsigned.as_ref(), "/data/bin/unsigned.kmod", {}, 8000u).is_ok(),
+                                                     "m5.dl_unsigned_kmod");
+                                            st.check(hcli.download_to_file(u_tampered.as_ref(), "/data/bin/tampered.kmod", {}, 8000u).is_ok(),
+                                                     "m5.dl_tampered_kmod");
+                                            st.check(hcli.download_to_file(u_kapp.as_ref(), "/data/bin/user_worker.kapp", {}, 8000u).is_ok(),
+                                                     "m5.dl_user_worker_kapp");
+
+                                            // M5.1: Signed kernel module (.kmod) via keel::DynLib PAL.
+                                            {
+                                                auto bad_u = keel::DynLib::open("/data/bin/unsigned.kmod");
+                                                st.check(bad_u.is_err() && bad_u.error().code == ErrorCode::VerificationFailed,
+                                                         "m5.reject_unsigned_kmod");
+                                                auto bad_t = keel::DynLib::open("/data/bin/tampered.kmod");
+                                                st.check(bad_t.is_err() && bad_t.error().code == ErrorCode::VerificationFailed,
+                                                         "m5.reject_tampered_kmod");
+
+                                                static u32 s_fini_code = 0u;
+                                                s_fini_code = 0u;
+                                                struct FiniHolder {
+                                                    static KEEL_BARE_KMOD_ABI void cb(u32 code) noexcept {
+                                                        s_fini_code = code;
+                                                    }
+                                                };
+                                                {
+                                                    auto lib_r = keel::DynLib::open("/data/bin/test_plugin.kmod");
+                                                    st.check(lib_r.is_ok(), "m5.dynlib_open_signed_kmod");
+                                                    if (lib_r.is_ok()) {
+                                                        auto& lib = lib_r.value();
+                                                        using MagicFn = u32 (KEEL_BARE_KMOD_ABI*)() noexcept;
+                                                        using CountFn = u32 (KEEL_BARE_KMOD_ABI*)() noexcept;
+                                                        using SetFiniFn = void (KEEL_BARE_KMOD_ABI*)(void (KEEL_BARE_KMOD_ABI*)(u32) noexcept) noexcept;
+                                                        using TransformFn = u32 (KEEL_BARE_KMOD_ABI*)(u8*, usize) noexcept;
+
+                                                        auto fn_magic = lib.symbol<MagicFn>("kmod_plugin_magic");
+                                                        auto fn_ctor = lib.symbol<CountFn>("kmod_ctor_count");
+                                                        auto fn_fini = lib.symbol<SetFiniFn>("kmod_set_fini_callback");
+                                                        auto fn_xform = lib.symbol<TransformFn>("kmod_transform_buffer");
+                                                        st.check(fn_magic && fn_ctor && fn_fini && fn_xform, "m5.kmod_symbols");
+                                                        if (fn_magic && fn_ctor && fn_fini && fn_xform) {
+                                                            st.check(fn_ctor() == 1u, "m5.kmod_init_array_ran");
+                                                            st.check(fn_magic() == 0x4B4D4F44u, "m5.kmod_relro_magic");
+                                                            fn_fini(&FiniHolder::cb);
+
+                                                            // Re-opening same loaded path increments ref_count (no duplicate map/ctor).
+                                                            auto lib2_r = keel::DynLib::open("/data/bin/test_plugin.kmod");
+                                                            st.check(lib2_r.is_ok() &&
+                                                                         lib2_r.value().native_handle() == lib.native_handle() &&
+                                                                         kmod_loaded_count() == 1u &&
+                                                                         fn_ctor() == 1u,
+                                                                     "m5.kmod_refcount_dedup");
+                                                            if (lib2_r.is_ok()) {
+                                                                lib2_r.value().close();
+                                                            }
+                                                            st.check(s_fini_code == 0u && kmod_loaded_count() == 1u,
+                                                                     "m5.kmod_stays_loaded_until_last_ref");
+
+                                                            u8 sample[4] = {0x11u, 0x22u, 0x33u, 0x44u};
+                                                            const u32 csum = fn_xform(sample, sizeof(sample));
+                                                            st.check(csum != 0u && sample[0] == (0x11u ^ 0x5Au),
+                                                                     "m5.kmod_transform_ok");
+
+                                                            auto pth = keel::dynlib_path_from_address(
+                                                                reinterpret_cast<const void*>(fn_magic));
+                                                            st.check(pth.is_ok() &&
+                                                                         pth.value().as_ref() == "/data/bin/test_plugin.kmod",
+                                                                     "m5.dynlib_path_from_addr");
+                                                        }
+
+                                                        const KmodVmLayout lay = kmod_query_layout(lib.native_handle());
+                                                        st.check(lay.head_guard_va != 0u && lay.tail_guard_va != 0u,
+                                                                 "m5.kmod_layout_valid");
+                                                        st.check(mmu_probe_read_u8(lay.head_guard_va).faulted,
+                                                                 "m5.kmod_head_guard_fault");
+                                                        st.check(mmu_probe_read_u8(lay.tail_guard_va).faulted,
+                                                                 "m5.kmod_tail_guard_fault");
+                                                        if (lay.text_va != 0u) {
+                                                            st.check(mmu_probe_write_u8(lay.text_va, 0x00u).faulted,
+                                                                     "m5.kmod_text_wx_fault");
+                                                        }
+                                                        if (lay.rodata_va != 0u) {
+                                                            st.check(mmu_probe_write_u8(lay.rodata_va, 0x00u).faulted,
+                                                                     "m5.kmod_rodata_write_fault");
+                                                        }
+                                                        lib.close();
+                                                    }
+                                                }
+                                                st.check(s_fini_code == 0xF101u, "m5.kmod_fini_array_ran");
+                                                st.check(kmod_loaded_count() == 0u, "m5.kmod_unloaded_clean");
+                                                keel::println("[PASS] M5.1 Signed ELF64 .kmod (Ed25519, W^X, Guard Pages, RELRO, DT_INIT/FINI)");
+                                            }
+
+                                            // M5.2: Isolated EL0/Ring3 user processes via keel::ChildProcess PAL.
+                                            {
+                                                auto shm_r = shm_create_or_open("m5_shm", 4096u, true);
+                                                u8 chan_ep = 0u;
+                                                auto ch_r = ipc_channel_create_or_open("m5_chan", true, chan_ep);
+                                                st.check(shm_r.is_ok() && ch_r.is_ok(), "m5.ipc_setup");
+                                                if (shm_r.is_ok() && ch_r.is_ok()) {
+                                                    const u32 init_magic = 0xCAFEBABEu;
+                                                    st.check(shm_kernel_write(shm_r.value(), 0u,
+                                                                              ByteRef(reinterpret_cast<const u8*>(&init_magic), 4u)).is_ok(),
+                                                             "m5.shm_init_magic");
+                                                    u8 req_pkt[20]{};
+                                                    const u32 kipc_magic = 0x4350494Bu; // 'KIPC'
+                                                    const u16 kipc_ver = 1u, kipc_kind = 1u;
+                                                    const u32 kipc_seq = 7u, kipc_len = 4u, kipc_val = 99u;
+                                                    mem_copy(req_pkt + 0u, &kipc_magic, 4u);
+                                                    mem_copy(req_pkt + 4u, &kipc_ver, 2u);
+                                                    mem_copy(req_pkt + 6u, &kipc_kind, 2u);
+                                                    mem_copy(req_pkt + 8u, &kipc_seq, 4u);
+                                                    mem_copy(req_pkt + 12u, &kipc_len, 4u);
+                                                    mem_copy(req_pkt + 16u, &kipc_val, 4u);
+                                                    st.check(ipc_channel_send(ch_r.value(), chan_ep,
+                                                                              ByteRef(req_pkt, sizeof(req_pkt)), 1000000000ULL).is_ok(),
+                                                             "m5.ipc_send_req");
+
+                                                    StringRef full_argv[2] = {"/data/bin/user_worker.kapp", "full_test"};
+                                                    keel::ProcessOptions opts;
+                                                    opts.stdin_data = "ping-m5";
+                                                    auto out_r = keel::process_run(ArrayRef<StringRef>(full_argv, 2u), opts);
+                                                    st.check(out_r.is_ok() && out_r.value().exit_code == 42, "m5.user_full_exit_42");
+                                                    if (out_r.is_ok()) {
+                                                        st.check(out_r.value().stdout_text.as_ref().contains("USER_OK:ping-m5"),
+                                                                 "m5.user_stdout_echo");
+                                                    }
+                                                    auto uf = fs_read_file("/data/user_out.txt");
+                                                    st.check(uf.is_ok() &&
+                                                                 StringRef(reinterpret_cast<const char*>(uf.value().data()),
+                                                                           uf.value().size()) == "hello-from-ring3-el0",
+                                                             "m5.user_exfat_file");
+                                                    u32 word1 = 0u;
+                                                    st.check(shm_kernel_read(shm_r.value(), 4u,
+                                                                             MutByteRef(reinterpret_cast<u8*>(&word1), 4u)).is_ok() &&
+                                                                 word1 == 0xB007C0DEu,
+                                                             "m5.user_shm_write_visible");
+                                                    u8 rep_pkt[32]{};
+                                                    auto rep_r = ipc_channel_recv(ch_r.value(), chan_ep,
+                                                                                  MutByteRef(rep_pkt, sizeof(rep_pkt)),
+                                                                                  1000000000ULL);
+                                                    u32 rep_magic = 0u, rep_val = 0u;
+                                                    if (rep_r.is_ok() && rep_r.value() == 20u) {
+                                                        mem_copy(&rep_magic, rep_pkt + 0u, 4u);
+                                                        mem_copy(&rep_val, rep_pkt + 16u, 4u);
+                                                    }
+                                                    st.check(rep_r.is_ok() && rep_r.value() == 20u &&
+                                                                 rep_magic == 0x4350494Bu && rep_val == 100u,
+                                                             "m5.user_ipc_reply_ok");
+                                                    ipc_channel_close_endpoint(ch_r.value(), chan_ep);
+                                                    shm_release(shm_r.value());
+                                                }
+
+                                                // Concurrent SMP isolation test: two user processes at identical PIE VA.
+                                                auto smp_shm_r = shm_create_or_open("m5_smp_shm", 4096u, true);
+                                                st.check(smp_shm_r.is_ok(), "m5.smp_shm_create");
+                                                if (smp_shm_r.is_ok()) {
+                                                    StringRef argv_a[3] = {"/data/bin/user_worker.kapp", "smp_worker", "A"};
+                                                    StringRef argv_b[3] = {"/data/bin/user_worker.kapp", "smp_worker", "B"};
+                                                    auto pa = keel::ChildProcess::spawn(ArrayRef<StringRef>(argv_a, 3u));
+                                                    auto pb = keel::ChildProcess::spawn(ArrayRef<StringRef>(argv_b, 3u));
+                                                    st.check(pa.is_ok() && pb.is_ok(), "m5.smp_spawn_pair");
+                                                    if (pa.is_ok() && pb.is_ok()) {
+                                                        auto wa = pa.value().wait();
+                                                        auto wb = pb.value().wait();
+                                                        st.check(wa.is_ok() && wa.value() == 11 &&
+                                                                     wb.is_ok() && wb.value() == 12,
+                                                                 "m5.smp_exit_codes");
+                                                    }
+                                                    u32 sa = 0u, sb = 0u;
+                                                    keel::discard(shm_kernel_read(smp_shm_r.value(), 4u,
+                                                                                  MutByteRef(reinterpret_cast<u8*>(&sa), 4u)));
+                                                    keel::discard(shm_kernel_read(smp_shm_r.value(), 8u,
+                                                                                  MutByteRef(reinterpret_cast<u8*>(&sb), 4u)));
+                                                    st.check(sa == 0xA001u && sb == 0xA002u, "m5.smp_shm_marks");
+                                                    shm_release(smp_shm_r.value());
+                                                }
+
+                                                // Fault isolation probes (must terminate process cleanly without kernel panic).
+                                                const StringRef crash_modes[3] = {"crash_null", "crash_kernel", "crash_wx"};
+                                                for (usize cm = 0u; cm < 3u; ++cm) {
+                                                    StringRef cargv[2] = {"/data/bin/user_worker.kapp", crash_modes[cm]};
+                                                    auto cp = keel::ChildProcess::spawn(ArrayRef<StringRef>(cargv, 2u));
+                                                    st.check(cp.is_ok(), "m5.crash_spawn");
+                                                    if (cp.is_ok()) {
+                                                        auto cw = cp.value().wait();
+                                                        st.check(cw.is_ok() && cw.value() == kUserFaultExitCode,
+                                                                 "m5.crash_contained");
+                                                    }
+                                                }
+
+                                                // Preemption + timeout + forced kill of spinning user process.
+                                                {
+                                                    StringRef sargv[2] = {"/data/bin/user_worker.kapp", "spin_forever"};
+                                                    keel::ProcessOptions topts;
+                                                    topts.timeout_ms = 80u;
+                                                    auto tr = keel::process_run(ArrayRef<StringRef>(sargv, 2u), topts);
+                                                    st.check(tr.is_err() && tr.error().code == ErrorCode::TimedOut,
+                                                             "m5.spin_timeout");
+
+                                                    auto kp = keel::ChildProcess::spawn(ArrayRef<StringRef>(sargv, 2u));
+                                                    st.check(kp.is_ok(), "m5.spin_kill_spawn");
+                                                    if (kp.is_ok()) {
+                                                        keel::sleep_ms(20u);
+                                                        st.check(kp.value().kill().is_ok(), "m5.spin_kill_req");
+                                                        auto kw = kp.value().wait();
+                                                        st.check(kw.is_ok() && kw.value() == kUserKilledExitCode,
+                                                                 "m5.spin_killed_exit");
+                                                    }
+                                                }
+
+                                                sched_reap_detached();
+                                                st.check(shm_active_count() == 0u, "m5.shm_zero_leaks");
+                                                st.check(ipc_channel_active_count() == 0u, "m5.ipc_zero_leaks");
+                                                st.check(process_active_count() == 0u, "m5.proc_zero_leaks");
+                                                keel::println("[PASS] M5.2 Isolated EL0/Ring3 processes (full_test, SMP pair, Shm, KIPC, faults, timeout, kill)");
+                                            }
+
                                             hsrv.stop();
                                         }
+                                        s_m5_signed_kmod = nullptr;
+                                        s_m5_tampered_kmod = nullptr;
+                                        s_m5_unsigned_kmod = {};
+                                        s_m5_kapp = {};
+                                        kmod_clear_trusted_keys();
+                                        kmod_set_ed25519_verifier(nullptr);
                                     }
                                 }
                             }

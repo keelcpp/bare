@@ -10,17 +10,26 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Generic")
     set(KEEL_BARE_FREESTANDING ON)
 endif()
 
+if(KEEL_BARE_FREESTANDING AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT CMAKE_DEPFILE_FLAGS_CXX)
+    set(CMAKE_DEPFILE_FLAGS_CXX "-MD -MT <OBJECT> -MF <DEP_FILE>")
+    set(CMAKE_CXX_DEPENDS_USE_COMPILER TRUE)
+endif()
+
 set(KEEL_BARE_PORTABLE_SOURCES
     src/kernel/acpi.cpp
     src/kernel/cpu.cpp
     src/kernel/dma.cpp
     src/kernel/fdt.cpp
+    src/kernel/ipc_kernel.cpp
     src/kernel/irq.cpp
     src/kernel/mmu_common.cpp
     src/kernel/page_alloc.cpp
+    src/kernel/process.cpp
     src/kernel/sched.cpp
     src/kernel/smp.cpp
     src/kernel/tls.cpp
+    src/elf/elf_format.cpp
+    src/elf/kmod_loader.cpp
     src/drivers/e1000.cpp
     src/drivers/nvme.cpp
     src/drivers/pcie.cpp
@@ -100,8 +109,10 @@ if(NOT KEEL_BARE_FREESTANDING)
             SCAN_DIRS
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/kernel"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/elf"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/fs"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/net_stack"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/user"
             STANDALONE_HEADERS ${KEEL_BARE_BUILD_TESTS}
             TEST_NAME test_guidelines_headers
             WARNINGS ON
@@ -223,8 +234,10 @@ else()
     add_library(keel_bare_runtime STATIC
         ${_KEEL_CORE_SOURCES}
         src/pal/cxx_abi.cpp
+        src/pal/keel_dynlib_pal.cpp
         src/pal/keel_freestanding.cpp
         src/pal/keel_fs_io_pal.cpp
+        src/pal/keel_process_pal.cpp
         src/pal/keel_sync_thread_pal.cpp
     )
     target_compile_features(keel_bare_runtime PUBLIC cxx_std_20)
@@ -365,6 +378,97 @@ else()
     if(KEEL_BARE_BUILD_TESTS)
         enable_testing()
 
+        set(_KEEL_ELF_LLVM_HINTS
+            "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/bin"
+            "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin"
+            "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin"
+            "C:/Program Files/LLVM/bin"
+        )
+        find_program(KEEL_ELF_LLD NAMES ld.lld ld.lld.exe HINTS ${_KEEL_ELF_LLVM_HINTS})
+        if(NOT KEEL_ELF_LLD)
+            message(FATAL_ERROR "M5 ELF64 payload build requires ld.lld.")
+        endif()
+
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+            set(_M5_TARGET_FLAGS --target=aarch64-none-elf -mcpu=cortex-a72)
+        else()
+            set(_M5_TARGET_FLAGS --target=x86_64-unknown-none-elf -mno-red-zone)
+        endif()
+
+        set(_M5_COMMON_CXX_FLAGS
+            ${_M5_TARGET_FLAGS}
+            -ffreestanding -fno-exceptions -fno-rtti -nostdlib -nostdinc++ -fno-stack-protector
+            -O2 -std=c++20 -DKEEL_FREESTANDING=1
+            "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "-I${KEEL_ROOT_DIR}/include"
+            "-isystem${CMAKE_CURRENT_SOURCE_DIR}/src/freestanding_cxx"
+            "-isystem${_CLANG_RESOURCE_DIR}/include"
+        )
+
+        set(_M5_KMOD_SRC "${CMAKE_CURRENT_SOURCE_DIR}/tests/payloads/test_plugin.cpp")
+        set(_M5_KMOD_OBJ "${CMAKE_CURRENT_BINARY_DIR}/test_plugin.o")
+        set(_M5_KMOD_ELF "${CMAKE_CURRENT_BINARY_DIR}/test_plugin.elf")
+
+        set(_M5_USER_RT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/user/user_rt.cpp")
+        set(_M5_USER_RT_OBJ "${CMAKE_CURRENT_BINARY_DIR}/user_rt.o")
+        set(_M5_KAPP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/tests/payloads/user_worker.cpp")
+        set(_M5_KAPP_OBJ "${CMAKE_CURRENT_BINARY_DIR}/user_worker.o")
+        set(_M5_KAPP_BIN "${CMAKE_CURRENT_BINARY_DIR}/user_worker.kapp")
+
+        set(_M5_PAYLOAD_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated_m5_payloads.h")
+
+        add_custom_command(
+            OUTPUT "${_M5_KMOD_OBJ}"
+            COMMAND "${CMAKE_CXX_COMPILER}" ${_M5_COMMON_CXX_FLAGS} -fPIC -c "${_M5_KMOD_SRC}" -o "${_M5_KMOD_OBJ}"
+            DEPENDS "${_M5_KMOD_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/bare/kmod.h"
+            COMMENT "Compiling M5 ELF64 kernel module test_plugin.o"
+            VERBATIM
+        )
+        add_custom_command(
+            OUTPUT "${_M5_KMOD_ELF}"
+            COMMAND "${KEEL_ELF_LLD}" -shared -z max-page-size=4096 -z separate-code -z now -z noexecstack
+                "${_M5_KMOD_OBJ}" -o "${_M5_KMOD_ELF}"
+            DEPENDS "${_M5_KMOD_OBJ}"
+            COMMENT "Linking M5 ELF64 kernel module test_plugin.elf"
+            VERBATIM
+        )
+        add_custom_command(
+            OUTPUT "${_M5_USER_RT_OBJ}"
+            COMMAND "${CMAKE_CXX_COMPILER}" ${_M5_COMMON_CXX_FLAGS} -fPIE -c "${_M5_USER_RT_SRC}" -o "${_M5_USER_RT_OBJ}"
+            DEPENDS "${_M5_USER_RT_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/bare/user_sdk.h"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/bare/syscall_abi.h"
+            COMMENT "Compiling M5 user runtime user_rt.o"
+            VERBATIM
+        )
+        add_custom_command(
+            OUTPUT "${_M5_KAPP_OBJ}"
+            COMMAND "${CMAKE_CXX_COMPILER}" ${_M5_COMMON_CXX_FLAGS} -fPIE -c "${_M5_KAPP_SRC}" -o "${_M5_KAPP_OBJ}"
+            DEPENDS "${_M5_KAPP_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/bare/user_sdk.h"
+            COMMENT "Compiling M5 user worker user_worker.o"
+            VERBATIM
+        )
+        add_custom_command(
+            OUTPUT "${_M5_KAPP_BIN}"
+            COMMAND "${KEEL_ELF_LLD}" -pie -e _start -z max-page-size=4096 -z separate-code -z now -z noexecstack
+                "${_M5_USER_RT_OBJ}" "${_M5_KAPP_OBJ}" -o "${_M5_KAPP_BIN}"
+            DEPENDS "${_M5_USER_RT_OBJ}" "${_M5_KAPP_OBJ}"
+            COMMENT "Linking M5 user app user_worker.kapp"
+            VERBATIM
+        )
+        add_custom_command(
+            OUTPUT "${_M5_PAYLOAD_HDR}"
+            COMMAND "${CMAKE_COMMAND}"
+                "-DKMOD_BIN=${_M5_KMOD_ELF}"
+                "-DKMOD_SYM=kTestPluginElf"
+                "-DKAPP_BIN=${_M5_KAPP_BIN}"
+                "-DKAPP_SYM=kUserWorkerKapp"
+                "-DOUT_HEADER=${_M5_PAYLOAD_HDR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BinToHeader.cmake"
+            DEPENDS "${_M5_KMOD_ELF}" "${_M5_KAPP_BIN}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BinToHeader.cmake"
+            COMMENT "Generating embedded M5 payload header"
+            VERBATIM
+        )
+
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
             enable_language(ASM)
             set(_LINKER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/aarch64/linker.ld")
@@ -375,9 +479,13 @@ else()
                 src/arch/aarch64/platform.cpp
                 src/arch/aarch64/smp_aarch64.cpp
                 tests/qemu/kernel_selftest.cpp
+                "${_M5_PAYLOAD_HDR}"
             )
             set_target_properties(bare_boot_test PROPERTIES SUFFIX ".elf")
-            target_include_directories(bare_boot_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+            target_include_directories(bare_boot_test PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+                "${CMAKE_CURRENT_BINARY_DIR}"
+            )
             target_link_libraries(bare_boot_test PRIVATE ${_KEEL_BARE_EXTRA_LIBS} keel_bare keel_bare_runtime)
             target_compile_options(bare_boot_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
             if(KEEL_BARE_WARNINGS_AS_ERRORS)
@@ -422,12 +530,16 @@ else()
                 src/arch/x86_64/platform_uefi.cpp
                 src/arch/x86_64/smp_x86_64.cpp
                 tests/qemu/kernel_selftest.cpp
+                "${_M5_PAYLOAD_HDR}"
             )
             set_target_properties(bare_boot_test PROPERTIES
                 OUTPUT_NAME "BOOTX64"
                 SUFFIX ".efi"
             )
-            target_include_directories(bare_boot_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+            target_include_directories(bare_boot_test PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+                "${CMAKE_CURRENT_BINARY_DIR}"
+            )
             target_link_libraries(bare_boot_test PRIVATE ${_KEEL_BARE_EXTRA_LIBS} keel_bare keel_bare_runtime)
             target_compile_options(bare_boot_test PRIVATE -Wall -Wextra -Wpedantic)
             if(KEEL_BARE_WARNINGS_AS_ERRORS)

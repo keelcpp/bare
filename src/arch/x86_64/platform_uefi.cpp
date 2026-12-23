@@ -3,8 +3,10 @@
 #include "keel/bare/cpu.h"
 #include "keel/bare/framebuffer.h"
 #include "keel/bare/irq.h"
+#include "keel/bare/kmod.h"
 #include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
+#include "keel/bare/process.h"
 #include "keel/bare/random.h"
 #include "keel/bare/sched.h"
 #include "keel/bare/smp.h"
@@ -636,6 +638,10 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize SMP scheduler\n");
         keel::bare::qemu_exit(false);
     }
+
+    // 13. Initialize kernel module loader (.kmod) and isolated user process subsystem (.kapp).
+    keel::bare::kmod_init(keel::bare::g_boot_pages);
+    keel::bare::process_subsystem_init(keel::bare::g_boot_pages);
 
     keel::println("[KEEL-BARE] ExitBootServices ok: map_entries={} ram_mib={} gop={}",
                   map_entries,

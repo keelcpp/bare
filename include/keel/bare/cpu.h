@@ -27,12 +27,21 @@ struct alignas(kCacheLineSize) CpuLocal {
     // Must stay at offset 88 (0x58) so x86_64 PE/COFF `%gs:88` loads the active thread's TLS array.
     void** x86_tls_array = nullptr;
     u64 pending_nudge_mask = 0u;
-    u8 cache_pad[24] = {};
+    // Must stay at offsets 104/112/120 for EL0/Ring3 trap and syscall assembly stubs.
+    u64 kernel_sp_top = 0u;
+    u64 kernel_tls_tcb = 0u;
+    u64 syscall_user_sp_scratch = 0u;
 };
 static_assert(sizeof(CpuLocal) == 128u, "CpuLocal must be exactly 128 bytes (cache-line multiple)");
 #if defined(__clang__) || defined(__GNUC__)
 static_assert(__builtin_offsetof(CpuLocal, x86_tls_array) == 88u,
               "CpuLocal::x86_tls_array must stay at %gs:0x58 for PE/COFF thread_local");
+static_assert(__builtin_offsetof(CpuLocal, kernel_sp_top) == 104u,
+              "CpuLocal::kernel_sp_top must stay at offset 104 (0x68)");
+static_assert(__builtin_offsetof(CpuLocal, kernel_tls_tcb) == 112u,
+              "CpuLocal::kernel_tls_tcb must stay at offset 112 (0x70)");
+static_assert(__builtin_offsetof(CpuLocal, syscall_user_sp_scratch) == 120u,
+              "CpuLocal::syscall_user_sp_scratch must stay at offset 120 (0x78)");
 #endif
 
 void cpu_init_bsp(u32 hw_id) noexcept;

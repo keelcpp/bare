@@ -73,6 +73,9 @@ public:
     void wait() noexcept;
     // Returns true if woken explicitly, false if `deadline_ns` expired.
     [[nodiscard]] bool wait_until_ns(u64 deadline_ns) noexcept;
+    // Atomically verifies `seq.load(Acquire) == expected_seq` under the scheduler lock before sleeping.
+    // Returns true if `seq` already changed or woken explicitly; false if `deadline_ns` expired.
+    [[nodiscard]] bool wait_if_equal(const Atomic<u32>& seq, u32 expected_seq, u64 deadline_ns = 0u) noexcept;
     void wake_one() noexcept;
     void wake_all() noexcept;
 
@@ -101,5 +104,15 @@ void bare_futex_wake_all(const Atomic<u64>& state) noexcept;
 [[nodiscard]] Arena** sched_current_thread_scratch_slots() noexcept;
 
 } // namespace detail
+
+// Per-thread user process binding, safe user-copy fault fixup, and immediate self-exit hooks.
+void sched_bind_current_user_process(void* proc, u64 user_pt_root_phys) noexcept;
+[[nodiscard]] void* sched_current_user_process() noexcept;
+[[nodiscard]] u64 sched_current_kernel_stack_top() noexcept;
+void sched_arm_user_copy_fixup(u64 resume_pc) noexcept;
+void sched_clear_user_copy_fixup() noexcept;
+[[nodiscard]] bool sched_try_recover_user_copy_fault(u64& out_resume_pc) noexcept;
+[[nodiscard]] bool sched_user_copy_faulted() noexcept;
+[[noreturn]] void sched_exit_current_thread() noexcept;
 
 } // namespace keel::bare
