@@ -27,6 +27,7 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/kernel/process.cpp
     src/kernel/sched.cpp
     src/kernel/smp.cpp
+    src/kernel/system_session.cpp
     src/kernel/tls.cpp
     src/boards/board_registry.cpp
     src/boards/board_x86_64_uefi_pc.cpp
@@ -80,8 +81,12 @@ if(NOT KEEL_BARE_FREESTANDING)
         endif()
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/keel/CMakeLists.txt")
             add_subdirectory(third_party/keel EXCLUDE_FROM_ALL)
+        elseif(DEFINED KEEL_ROOT_DIR AND EXISTS "${KEEL_ROOT_DIR}/CMakeLists.txt")
+            add_subdirectory("${KEEL_ROOT_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/keel" EXCLUDE_FROM_ALL)
         elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../keel/CMakeLists.txt")
             add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../keel" "${CMAKE_CURRENT_BINARY_DIR}/keel" EXCLUDE_FROM_ALL)
+        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../guikit/third_party/keel/CMakeLists.txt")
+            add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../guikit/third_party/keel" "${CMAKE_CURRENT_BINARY_DIR}/keel" EXCLUDE_FROM_ALL)
         else()
             find_package(keel REQUIRED CONFIG)
         endif()
@@ -187,9 +192,19 @@ if(NOT KEEL_BARE_FREESTANDING)
             add_subdirectory(third_party/font "${CMAKE_CURRENT_BINARY_DIR}/font" EXCLUDE_FROM_ALL)
             target_link_libraries(test_bare_host PRIVATE keel::font)
             target_compile_definitions(test_bare_host PRIVATE KEEL_BARE_HAS_KEEL_FONT=1)
+        elseif(DEFINED KEEL_FONT_ROOT_DIR AND EXISTS "${KEEL_FONT_ROOT_DIR}/CMakeLists.txt")
+            set(KEEL_FONT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+            add_subdirectory("${KEEL_FONT_ROOT_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/font" EXCLUDE_FROM_ALL)
+            target_link_libraries(test_bare_host PRIVATE keel::font)
+            target_compile_definitions(test_bare_host PRIVATE KEEL_BARE_HAS_KEEL_FONT=1)
         elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../font/CMakeLists.txt")
             set(KEEL_FONT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
             add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../font" "${CMAKE_CURRENT_BINARY_DIR}/font" EXCLUDE_FROM_ALL)
+            target_link_libraries(test_bare_host PRIVATE keel::font)
+            target_compile_definitions(test_bare_host PRIVATE KEEL_BARE_HAS_KEEL_FONT=1)
+        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../text/third_party/font/CMakeLists.txt")
+            set(KEEL_FONT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+            add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../text/third_party/font" "${CMAKE_CURRENT_BINARY_DIR}/font" EXCLUDE_FROM_ALL)
             target_link_libraries(test_bare_host PRIVATE keel::font)
             target_compile_definitions(test_bare_host PRIVATE KEEL_BARE_HAS_KEEL_FONT=1)
         endif()
@@ -237,12 +252,24 @@ else()
     # =========================================================================
     # Freestanding Bare-Metal mode (AArch64 ELF / x86_64 UEFI PE/COFF)
     # =========================================================================
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/keel/include/keel/core.h")
-        set(KEEL_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/keel")
+    set(KEEL_BARE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE INTERNAL "Root directory of keelcpp/bare")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/KeelBareImage.cmake")
+
+    if(DEFINED KEEL_ROOT_DIR AND EXISTS "${KEEL_ROOT_DIR}/include/keel/core.h")
+        set(_KEEL_RESOLVED_ROOT "${KEEL_ROOT_DIR}")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/keel/include/keel/core.h")
+        set(_KEEL_RESOLVED_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/keel")
     elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../keel/include/keel/core.h")
-        set(KEEL_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../keel")
+        set(_KEEL_RESOLVED_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../keel")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../guikit/third_party/keel/include/keel/core.h")
+        set(_KEEL_RESOLVED_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../guikit/third_party/keel")
     else()
-        message(FATAL_ERROR "Could not locate keel sources (expected ../keel or third_party/keel).")
+        message(FATAL_ERROR "Could not locate keel sources (expected KEEL_ROOT_DIR, ../keel, or third_party/keel).")
+    endif()
+    set(KEEL_ROOT_DIR "${_KEEL_RESOLVED_ROOT}" CACHE PATH "Resolved keel source directory" FORCE)
+
+    if(NOT COMMAND keel_enforce_guidelines AND EXISTS "${KEEL_ROOT_DIR}/cmake/KeelGuidelines.cmake")
+        include("${KEEL_ROOT_DIR}/cmake/KeelGuidelines.cmake")
     endif()
 
     execute_process(
@@ -280,27 +307,46 @@ else()
     add_library(keel_bare_runtime STATIC
         ${_KEEL_CORE_SOURCES}
         src/pal/cxx_abi.cpp
+        src/pal/freestanding_math.cpp
         src/pal/keel_dynlib_pal.cpp
         src/pal/keel_freestanding.cpp
         src/pal/keel_fs_io_pal.cpp
         src/pal/keel_process_pal.cpp
         src/pal/keel_sync_thread_pal.cpp
     )
+    set_source_files_properties(
+        src/pal/cxx_abi.cpp
+        src/pal/freestanding_math.cpp
+        PROPERTIES COMPILE_OPTIONS "-fno-builtin;-Wall;-Wextra;-Wpedantic"
+    )
+    if(KEEL_BARE_WARNINGS_AS_ERRORS)
+        set_source_files_properties(
+            src/pal/freestanding_math.cpp
+            PROPERTIES COMPILE_OPTIONS "-fno-builtin;-Wall;-Wextra;-Wpedantic;-Werror"
+        )
+    endif()
     target_compile_features(keel_bare_runtime PUBLIC cxx_std_20)
     target_include_directories(keel_bare_runtime PUBLIC
-        "${KEEL_ROOT_DIR}/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "$<BUILD_INTERFACE:${KEEL_ROOT_DIR}/include>"
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+        $<INSTALL_INTERFACE:include>
     )
-    target_include_directories(keel_bare_runtime SYSTEM PUBLIC ${_FREESTANDING_SYS_INCS})
+    foreach(_SYS_INC IN LISTS _FREESTANDING_SYS_INCS)
+        target_include_directories(keel_bare_runtime SYSTEM PUBLIC "$<BUILD_INTERFACE:${_SYS_INC}>")
+    endforeach()
     target_compile_definitions(keel_bare_runtime PUBLIC KEEL_FREESTANDING=1)
     target_compile_options(keel_bare_runtime PRIVATE -Wall -Wextra)
+    if(NOT TARGET keel::keel)
+        add_library(keel::keel ALIAS keel_bare_runtime)
+    endif()
 
     add_library(keel_bare STATIC ${KEEL_BARE_PORTABLE_SOURCES} src/drivers/host_random.cpp)
     add_library(keel::bare ALIAS keel_bare)
     target_compile_features(keel_bare PUBLIC cxx_std_20)
     target_include_directories(keel_bare PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}/include"
-        "${KEEL_ROOT_DIR}/include"
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+        "$<BUILD_INTERFACE:${KEEL_ROOT_DIR}/include>"
+        $<INSTALL_INTERFACE:include>
     )
     target_link_libraries(keel_bare PUBLIC keel_bare_runtime)
     target_compile_options(keel_bare PRIVATE -Wall -Wextra -Wpedantic)
@@ -343,11 +389,14 @@ else()
         set(KEEL_HTTP_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../http")
     endif()
 
-    set(KEEL_FONT_ROOT_DIR "")
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/font/include/keel/font.h")
-        set(KEEL_FONT_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/font")
-    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../font/include/keel/font.h")
-        set(KEEL_FONT_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../font")
+    if(NOT KEEL_FONT_ROOT_DIR)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/font/include/keel/font.h")
+            set(KEEL_FONT_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/font")
+        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../font/include/keel/font.h")
+            set(KEEL_FONT_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../font")
+        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../text/third_party/font/include/keel/font.h")
+            set(KEEL_FONT_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../text/third_party/font")
+        endif()
     endif()
 
     set(KEEL_AUDIODEVICE_ROOT_DIR "")
@@ -358,6 +407,34 @@ else()
     endif()
 
     set(_KEEL_BARE_EXTRA_LIBS "")
+    if(KEEL_FONT_ROOT_DIR AND NOT TARGET keel::font)
+        add_library(keel_bare_font STATIC "${KEEL_FONT_ROOT_DIR}/src/font.cpp")
+        add_library(keel::font ALIAS keel_bare_font)
+        target_compile_features(keel_bare_font PUBLIC cxx_std_20)
+        target_include_directories(keel_bare_font PUBLIC
+            "$<BUILD_INTERFACE:${KEEL_FONT_ROOT_DIR}/include>"
+            $<INSTALL_INTERFACE:include>
+        )
+        target_link_libraries(keel_bare_font PUBLIC keel_bare_runtime)
+        target_compile_options(keel_bare_font PRIVATE -Wall -Wextra)
+        target_compile_definitions(keel_bare_font PUBLIC KEEL_BARE_HAS_KEEL_FONT=1)
+        list(APPEND _KEEL_BARE_EXTRA_LIBS keel_bare_font)
+    endif()
+    set(_KEEL_BARE_EXPORT_TARGETS keel_bare_runtime keel_bare)
+    if(TARGET keel_bare_font)
+        list(APPEND _KEEL_BARE_EXPORT_TARGETS keel_bare_font)
+    endif()
+    install(TARGETS ${_KEEL_BARE_EXPORT_TARGETS}
+        EXPORT keel_bareTargets
+        ARCHIVE DESTINATION lib
+        LIBRARY DESTINATION lib
+        RUNTIME DESTINATION bin
+    )
+    install(EXPORT keel_bareTargets
+        FILE keel_bareTargets.cmake
+        NAMESPACE keel::
+        DESTINATION lib/cmake/keel_bare
+    )
     if(KEEL_NET_ROOT_DIR)
         set(_ECO_SOURCES
             src/pal/keel_net_pal.cpp
@@ -416,7 +493,7 @@ else()
                 "${KEEL_HTTP_ROOT_DIR}/include"
             )
         endif()
-        if(KEEL_FONT_ROOT_DIR)
+        if(KEEL_FONT_ROOT_DIR AND NOT TARGET keel_bare_font)
             list(APPEND _ECO_SOURCES
                 "${KEEL_FONT_ROOT_DIR}/src/font.cpp"
             )
@@ -451,14 +528,17 @@ else()
             target_compile_definitions(keel_bare_ecosystem PRIVATE KEEL_HTTP_USE_KEEL_NET=1)
             target_compile_definitions(keel_bare_ecosystem PUBLIC KEEL_BARE_HAS_KEEL_HTTP=1)
         endif()
-        if(KEEL_FONT_ROOT_DIR)
+        if(KEEL_FONT_ROOT_DIR AND NOT TARGET keel_bare_font)
             target_compile_definitions(keel_bare_ecosystem PUBLIC KEEL_BARE_HAS_KEEL_FONT=1)
+        endif()
+        if(TARGET keel_bare_font)
+            target_link_libraries(keel_bare_ecosystem PUBLIC keel_bare_font)
         endif()
         if(KEEL_AUDIODEVICE_ROOT_DIR)
             target_compile_definitions(keel_bare_ecosystem PRIVATE KEEL_AUDIODEVICE_HAS_USBAUDIO=1)
             target_compile_definitions(keel_bare_ecosystem PUBLIC KEEL_BARE_HAS_KEEL_AUDIODEVICE=1)
         endif()
-        set(_KEEL_BARE_EXTRA_LIBS keel_bare_ecosystem)
+        set(_KEEL_BARE_EXTRA_LIBS keel_bare_ecosystem ${_KEEL_BARE_EXTRA_LIBS})
     endif()
 
     if(KEEL_BARE_BUILD_TESTS)
@@ -610,6 +690,9 @@ else()
             target_compile_options(keel_bare_live PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
             if(KEEL_BARE_WARNINGS_AS_ERRORS)
                 target_compile_options(keel_bare_live PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Werror>)
+            endif()
+            if(NOT TARGET keel_bare_ecosystem)
+                target_compile_options(keel_bare_live PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-function -Wno-unused-const-variable>)
             endif()
             target_link_options(keel_bare_live PRIVATE "-Wl,-T,${_LINKER_SCRIPT}" "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/keel_bare_live.map")
             set_property(TARGET keel_bare_live APPEND PROPERTY LINK_DEPENDS "${_LINKER_SCRIPT}")
@@ -842,6 +925,9 @@ else()
             target_compile_options(keel_bare_live PRIVATE -Wall -Wextra -Wpedantic)
             if(KEEL_BARE_WARNINGS_AS_ERRORS)
                 target_compile_options(keel_bare_live PRIVATE -Werror)
+            endif()
+            if(NOT TARGET keel_bare_ecosystem)
+                target_compile_options(keel_bare_live PRIVATE -Wno-unused-function -Wno-unused-const-variable)
             endif()
 
             set(_LIVE_ESP_DIR "${CMAKE_CURRENT_BINARY_DIR}/live_esp")

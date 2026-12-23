@@ -139,6 +139,7 @@ Result<GuardedAllocation> mmu_alloc_guarded(PageBitmapAllocator& pages, usize pa
                     keel::discard(pages.free_pages(*mapped_pa, 1u));
                 }
             }
+            vm_release_range(va_base, page_count + 2u);
             return Error{ErrorCode::OutOfRange, 0};
         }
         const Error m_err = mmu_map_page(out.usable_va + as<u64>(i) * as<u64>(kPageSize),
@@ -152,6 +153,7 @@ Result<GuardedAllocation> mmu_alloc_guarded(PageBitmapAllocator& pages, usize pa
                     keel::discard(pages.free_pages(*mapped_pa, 1u));
                 }
             }
+            vm_release_range(va_base, page_count + 2u);
             return m_err;
         }
     }
@@ -171,6 +173,10 @@ Error mmu_free_guarded(PageBitmapAllocator& pages, const GuardedAllocation& allo
             if (f_err.is_err()) return f_err;
         }
     }
+    const u64 head_va = (alloc.guard_head_va != 0u)
+                            ? alloc.guard_head_va
+                            : (alloc.usable_va - as<u64>(kPageSize));
+    vm_release_range(head_va, alloc.usable_pages + 2u);
     return Error::ok();
 }
 

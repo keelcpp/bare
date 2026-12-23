@@ -53,6 +53,9 @@ struct UsbPointerEvent {
 
 class UsbHidKeyboard {
 public:
+    static constexpr usize kRingSlots = 16u;
+    static constexpr usize kSlotStride = 64u;
+
     UsbHidKeyboard() noexcept = default;
     ~UsbHidKeyboard() noexcept { shutdown(); }
 
@@ -80,14 +83,19 @@ private:
     u8 m_ep_in = 0u;
     u16 m_mps = 8u;
     bool m_initialized = false;
-    bool m_in_flight = false;
+    u8 m_head = 0u;
+    u8 m_in_flight = 0u;
     u64 m_report_count = 0u;
+    StaticArray<u64, kRingSlots> m_slot_trb_phys{};
     DmaBuffer m_dma{};
     UsbKeyboardState m_state{};
 };
 
 class UsbHidPointer {
 public:
+    static constexpr usize kRingSlots = 16u;
+    static constexpr usize kSlotStride = 64u;
+
     UsbHidPointer() noexcept = default;
     ~UsbHidPointer() noexcept { shutdown(); }
 
@@ -112,7 +120,9 @@ private:
     u16 m_mps = 8u;
     bool m_is_absolute = false;
     bool m_initialized = false;
-    bool m_in_flight = false;
+    u8 m_head = 0u;
+    u8 m_in_flight = 0u;
+    StaticArray<u64, kRingSlots> m_slot_trb_phys{};
     DmaBuffer m_dma{};
 };
 

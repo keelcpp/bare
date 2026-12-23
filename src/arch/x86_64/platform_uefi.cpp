@@ -123,9 +123,14 @@ struct EfiGraphicsOutputProtocolMode {
     usize frame_buffer_size;
 };
 
+#define EFIAPI __attribute__((ms_abi))
+
 struct EfiGraphicsOutputProtocol {
-    void* query_mode;
-    void* set_mode;
+    EfiStatus(EFIAPI* query_mode)(EfiGraphicsOutputProtocol* self,
+                                  u32 mode_number,
+                                  usize* size_of_info,
+                                  EfiGraphicsOutputModeInformation** info);
+    EfiStatus(EFIAPI* set_mode)(EfiGraphicsOutputProtocol* self, u32 mode_number);
     void* blt;
     EfiGraphicsOutputProtocolMode* mode;
 };
@@ -134,8 +139,6 @@ struct EfiConfigurationTable {
     EfiGuid vendor_guid;
     void* vendor_table;
 };
-
-#define EFIAPI __attribute__((ms_abi))
 
 struct EfiBootServices {
     EfiTableHeader hdr;
@@ -464,12 +467,42 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         }
     }
 
-    // 3. Query GOP framebuffer metadata (optional under -display none).
+    // 3. Query GOP framebuffer metadata (optional under -display none), upgrading low-res modes to widescreen desktop.
     keel::bare::FramebufferInfo fb_info{};
     bool has_gop = false;
     void* gop_raw = nullptr;
     if (bs->locate_protocol(&keel::bare::kGopGuid, nullptr, &gop_raw) == keel::bare::kEfiSuccess && gop_raw) {
         auto* gop = static_cast<keel::bare::EfiGraphicsOutputProtocol*>(gop_raw);
+        if (gop->mode && gop->mode->info && gop->mode->info->horizontal_resolution < 1024u &&
+            gop->query_mode && gop->set_mode && gop->mode->max_mode > 0u) {
+            auto score_mode = [](keel::u32 w, keel::u32 h) noexcept -> keel::u32 {
+                if (w == 1280u && h == 800u) return 4u;
+                if (w == 1280u && h == 720u) return 3u;
+                if (w == 1024u && h == 768u) return 2u;
+                if (w >= 1024u && h >= 600u && w <= 1920u && h <= 1200u) return 1u;
+                return 0u;
+            };
+            keel::u32 best_score = 0u;
+            keel::u32 best_mode = gop->mode->mode;
+            for (keel::u32 m = 0u; m < gop->mode->max_mode; ++m) {
+                keel::usize info_sz = 0u;
+                keel::bare::EfiGraphicsOutputModeInformation* minfo = nullptr;
+                if (gop->query_mode(gop, m, &info_sz, &minfo) != keel::bare::kEfiSuccess || !minfo) {
+                    continue;
+                }
+                if (minfo->pixel_format > 2u) {
+                    continue;
+                }
+                const keel::u32 sc = score_mode(minfo->horizontal_resolution, minfo->vertical_resolution);
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_mode = m;
+                }
+            }
+            if (best_score > 0u && best_mode != gop->mode->mode) {
+                keel::discard(gop->set_mode(gop, best_mode));
+            }
+        }
         if (gop->mode && gop->mode->info && gop->mode->frame_buffer_base != 0u) {
             const auto* info = gop->mode->info;
             fb_info.phys_base = gop->mode->frame_buffer_base;

@@ -609,13 +609,19 @@ extern "C" void bare_aarch64_entry(keel::u64 dtb_phys) noexcept {
     keel::bare::process_subsystem_init(keel::bare::g_boot_pages);
 
     // 10. Optional QEMU fw_cfg + ramfb framebuffer bring-up (AArch64 -device ramfb).
+#ifndef KEEL_BARE_RAMFB_WIDTH
+#define KEEL_BARE_RAMFB_WIDTH 1280u
+#endif
+#ifndef KEEL_BARE_RAMFB_HEIGHT
+#define KEEL_BARE_RAMFB_HEIGHT 800u
+#endif
     bool has_ramfb = false;
     if (keel::bare::g_fdt_summary.fw_cfg_base != 0u) {
         const keel::Error fb_err = keel::bare::ramfb_init_from_fw_cfg(
             keel::bare::g_boot_pages,
             keel::bare::g_fdt_summary.fw_cfg_base,
-            800u,
-            600u,
+            KEEL_BARE_RAMFB_WIDTH,
+            KEEL_BARE_RAMFB_HEIGHT,
             keel::bare::g_ramfb_dma,
             keel::bare::g_fb_info
         );

@@ -1,0 +1,498 @@
+#include "keel/bare/system_session.h"
+
+#if defined(KEEL_FREESTANDING)
+
+#include "keel/bare/acpi.h"
+#include "keel/bare/cpu.h"
+#include "keel/bare/exfat.h"
+#include "keel/bare/fdt.h"
+#include "keel/bare/mmu.h"
+#include "keel/bare/net_stack.h"
+#include "keel/bare/smp.h"
+#include "keel/bare/vfs.h"
+#include "keel/format.h"
+#include "keel/fs.h"
+
+namespace keel::bare {
+
+#if defined(__aarch64__)
+const FdtSummary& aarch64_fdt_summary() noexcept;
+inline const FdtSummary& arch_fdt_summary() noexcept { return aarch64_fdt_summary(); }
+#elif defined(__riscv)
+const FdtSummary& riscv64_fdt_summary() noexcept;
+inline const FdtSummary& arch_fdt_summary() noexcept { return riscv64_fdt_summary(); }
+#elif defined(__loongarch__)
+const FdtSummary& loongarch64_fdt_summary() noexcept;
+inline const FdtSummary& arch_fdt_summary() noexcept { return loongarch64_fdt_summary(); }
+#elif defined(__x86_64__)
+const AcpiInfo& x86_64_acpi_info() noexcept;
+#endif
+
+namespace {
+
+[[nodiscard]] bool is_all_zero_bytes(ByteRef buf) noexcept {
+    for (usize i = 0u; i < buf.size(); ++i) {
+        if (buf[i] != 0u) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool is_hid_keyboard_record(const UsbDeviceRecord& dev) noexcept {
+    if (dev.active_config.find_class_alt(0x03u, 0x01u, 0x01u) != nullptr) return true;
+    return dev.active_config.find_class_alt(0x03u, kNullOpt, 0x01u) != nullptr;
+}
+
+[[nodiscard]] bool is_hid_pointer_record(const UsbDeviceRecord& dev) noexcept {
+    if (dev.active_config.find_class_alt(0x03u, 0x01u, 0x02u) != nullptr) return true;
+    const bool is_qemu_tablet = (dev.dev_desc.vendor_id == 0x0627u && dev.dev_desc.product_id == 0x0001u);
+    if (is_qemu_tablet && dev.active_config.find_class_alt(0x03u) != nullptr) return true;
+    return false;
+}
+
+} // namespace
+
+void SystemSession::detach_unplugged_hid_for_slot(XhciSlot& slot) noexcept {
+    for (usize k = 0u; k < kMaxKeyboardsPerBus; ++k) {
+        if (!slot.keyboards[k].is_initialized()) continue;
+        const u8 sid = slot.keyboards[k].slot_id();
+        bool found = false;
+        for (usize d = 0u; d < slot.bus.devices().size(); ++d) {
+            if (slot.bus.devices()[d].slot_id == sid) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            slot.keyboards[k].shutdown();
+        }
+    }
+    for (usize p = 0u; p < kMaxPointersPerBus; ++p) {
+        if (!slot.pointers[p].is_initialized()) continue;
+        const u8 sid = slot.pointers[p].slot_id();
+        bool found = false;
+        for (usize d = 0u; d < slot.bus.devices().size(); ++d) {
+            if (slot.bus.devices()[d].slot_id == sid) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            slot.pointers[p].shutdown();
+        }
+    }
+}
+
+void SystemSession::attach_hid_devices_for_slot(XhciSlot& slot) noexcept {
+    if (!m_pages || !slot.active) return;
+    const auto devs = slot.bus.devices();
+    for (usize d = 0u; d < devs.size(); ++d) {
+        const UsbDeviceRecord& dev = devs[d];
+        if (dev.slot_id == 0u) continue;
+
+        if (is_hid_keyboard_record(dev)) {
+            bool already = false;
+            usize free_idx = kInvalidIndex;
+            for (usize k = 0u; k < kMaxKeyboardsPerBus; ++k) {
+                if (slot.keyboards[k].is_initialized() && slot.keyboards[k].slot_id() == dev.slot_id) {
+                    already = true;
+                    break;
+                }
+                if (!slot.keyboards[k].is_initialized() && free_idx == kInvalidIndex) {
+                    free_idx = k;
+                }
+            }
+            if (!already && free_idx != kInvalidIndex) {
+                keel::discard(slot.keyboards[free_idx].init(*m_pages, slot.xhci, dev));
+            }
+        }
+
+        if (is_hid_pointer_record(dev)) {
+            bool already = false;
+            usize free_idx = kInvalidIndex;
+            for (usize p = 0u; p < kMaxPointersPerBus; ++p) {
+                if (slot.pointers[p].is_initialized() && slot.pointers[p].slot_id() == dev.slot_id) {
+                    already = true;
+                    break;
+                }
+                if (!slot.pointers[p].is_initialized() && free_idx == kInvalidIndex) {
+                    free_idx = p;
+                }
+            }
+            if (!already && free_idx != kInvalidIndex) {
+                keel::discard(slot.pointers[free_idx].init(*m_pages, slot.xhci, dev));
+            }
+        }
+    }
+}
+
+Error SystemSession::init(PageBitmapAllocator& phys_pages,
+                          const FramebufferInfo* fb,
+                          const SystemSessionConfig& cfg) noexcept {
+    shutdown();
+    m_pages = &phys_pages;
+
+    if (cfg.map_framebuffer && fb && fb->is_valid()) {
+        auto wc_r = mmu_map_wc(fb->phys_base, fb->byte_size());
+        if (wc_r.is_ok()) {
+            m_fb = *fb;
+            m_fb_mapped = wc_r.value();
+            m_fb_mapped_bytes = fb->byte_size();
+            m_vram_wc = MutByteRef(static_cast<u8*>(m_fb_mapped), m_fb_mapped_bytes);
+            m_has_fb = true;
+        }
+    }
+
+    if (cfg.init_input) {
+        keel::discard(m_ps2_kbd.init());
+    }
+
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+    const FdtSummary& fdt = arch_fdt_summary();
+    if (fdt.pcie_ecam_base != 0u && fdt.pcie_ecam_size != 0u) {
+        const u8 bus_end = as<u8>((fdt.pcie_ecam_size > 0x01000000ULL) ? 15u : ((fdt.pcie_ecam_size >> 20) - 1u));
+        m_ecam_bytes = as<usize>(as<u32>(bus_end) + 1u) * (1024u * 1024u);
+        auto ecam_r = mmu_map_mmio(fdt.pcie_ecam_base, m_ecam_bytes);
+        if (ecam_r.is_ok()) {
+            m_ecam_virt = ecam_r.value();
+            if (m_pci.init(PcieConfigOps::from_ecam(m_ecam_virt, 0u), 0u, bus_end,
+                           fdt.pcie_mmio32, fdt.pcie_mmio64).is_ok()) {
+                m_pci_ok = m_pci.enumerate().is_ok();
+            }
+        }
+    }
+#elif defined(__x86_64__)
+    const AcpiInfo& acpi = x86_64_acpi_info();
+    if (acpi.pcie_ecam_phys != 0u && acpi.pcie_bus_end >= acpi.pcie_bus_start) {
+        m_ecam_bytes = as<usize>(as<u32>(acpi.pcie_bus_end - acpi.pcie_bus_start) + 1u) * (1024u * 1024u);
+        auto ecam_r = mmu_map_mmio(acpi.pcie_ecam_phys, m_ecam_bytes);
+        if (ecam_r.is_ok()) {
+            m_ecam_virt = ecam_r.value();
+            if (m_pci.init(PcieConfigOps::from_ecam(m_ecam_virt, acpi.pcie_bus_start),
+                           acpi.pcie_bus_start, acpi.pcie_bus_end).is_ok()) {
+                m_pci_ok = m_pci.enumerate().is_ok();
+            }
+        }
+    }
+#endif
+
+    if (m_pci_ok && (cfg.init_input || cfg.init_network)) {
+        const u32 rt_cpu = (online_cpu_count() > 1u) ? (online_cpu_count() - 1u) : 0u;
+        for (usize idx = 0u; idx < kMaxXhciSlots; ++idx) {
+            const PcieDeviceInfo* dev = m_pci.find_by_class(0x0Cu, 0x03u, 0x30u, idx);
+            if (!dev) break;
+
+            XhciSlot& slot = m_xhci_slots[idx];
+            slot.vendor_id = dev->vendor_id;
+            slot.device_id = dev->device_id;
+            slot.bus.set_bus_id(as<u8>(idx));
+
+            keel::discard(slot.xhci.enable_irq(m_pci, *dev, rt_cpu));
+            if (slot.xhci.init_pci(phys_pages, m_pci, *dev).is_err()) {
+                slot.xhci.shutdown();
+                continue;
+            }
+            slot.active = true;
+            m_active_buses[m_active_bus_count++] = &slot.bus;
+            keel::discard(slot.bus.enumerate(phys_pages, slot.xhci));
+            if (cfg.init_input) {
+                attach_hid_devices_for_slot(slot);
+            }
+        }
+    }
+
+    if (cfg.mount_data_vfs) {
+        BlockDevice* raw_blk = nullptr;
+        if (m_pci_ok) {
+            if (const PcieDeviceInfo* nvme_pci = m_pci.find_by_class(0x01u, 0x08u, 0x02u)) {
+                if (m_nvme_dev.init_pci(phys_pages, m_pci, *nvme_pci).is_ok()) {
+                    raw_blk = &m_nvme_dev;
+                    m_blk_name.assign("NVMe");
+                }
+            }
+        }
+        if (!raw_blk) {
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+            for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
+                if (m_vblk_dev.init_mmio(phys_pages, fdt.virtio_mmio_bases[i]).is_ok()) {
+                    raw_blk = &m_vblk_dev;
+                    m_blk_name.assign("VirtIO-Blk");
+                    break;
+                }
+            }
+            if (!raw_blk && m_pci_ok) {
+                const PcieDeviceInfo* vp = m_pci.find_by_vendor(0x1AF4u, 0x1042u);
+                if (!vp) vp = m_pci.find_by_vendor(0x1AF4u, 0x1001u);
+                if (vp && m_vblk_dev.init_pci(phys_pages, m_pci, *vp).is_ok()) {
+                    raw_blk = &m_vblk_dev;
+                    m_blk_name.assign("VirtIO-Blk");
+                }
+            }
+#elif defined(__x86_64__)
+            if (m_pci_ok) {
+                const PcieDeviceInfo* vp = m_pci.find_by_vendor(0x1AF4u, 0x1042u);
+                if (!vp) vp = m_pci.find_by_vendor(0x1AF4u, 0x1001u);
+                if (vp && m_vblk_dev.init_pci(phys_pages, m_pci, *vp).is_ok()) {
+                    raw_blk = &m_vblk_dev;
+                    m_blk_name.assign("VirtIO-Blk");
+                }
+            }
+#endif
+        }
+
+        if (raw_blk && raw_blk->block_size() == 512u && raw_blk->block_count() >= 8192u) {
+            bool found_part = false;
+            u64 first_lba = 0u;
+            u64 part_blocks = 0u;
+            bool freshly_formatted = false;
+
+            auto pt = parse_partitions(*raw_blk);
+            if (pt.is_ok()) {
+                for (usize i = 0u; i < pt.value().count; ++i) {
+                    if (pt.value().entries[i].name.as_ref() == "KEEL_LIVE") {
+                        first_lba = pt.value().entries[i].first_lba;
+                        part_blocks = pt.value().entries[i].block_count;
+                        found_part = true;
+                        break;
+                    }
+                }
+            }
+            if (!found_part && cfg.format_blank_data_disk) {
+                u8 probe[4096]{};
+                if (raw_blk->read_blocks(0u, MutByteRef(probe, sizeof(probe))).is_ok() &&
+                    is_all_zero_bytes(ByteRef(probe, sizeof(probe)))) {
+                    const StaticArray<u8, 16> live_guid = {
+                        0x4Bu, 0x45u, 0x45u, 0x4Cu, 0x4Cu, 0x49u, 0x56u, 0x45u,
+                        0xB1u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u,
+                    };
+                    if (format_gpt_single_partition(*raw_blk, "KEEL_LIVE", kGptBasicDataTypeGuid, live_guid, 64u).is_ok()) {
+                        auto pt2 = parse_partitions(*raw_blk);
+                        if (pt2.is_ok() && pt2.value().count > 0u) {
+                            first_lba = pt2.value().entries[0].first_lba;
+                            part_blocks = pt2.value().entries[0].block_count;
+                            found_part = true;
+                            freshly_formatted = true;
+                        }
+                    }
+                }
+            }
+            if (found_part &&
+                m_data_part.init(*raw_blk, first_lba, part_blocks).is_ok() &&
+                m_data_cache.init(m_data_part, 64u).is_ok()) {
+                if (freshly_formatted) {
+                    keel::discard(ExfatFilesystem::mkfs(m_data_cache, "KEELLIVE", 8u));
+                }
+                auto fs_r = ExfatFilesystem::mount(m_data_cache);
+                if (fs_r.is_ok() && kernel_vfs().mount("/data", keel::move(fs_r.value())).is_ok()) {
+                    m_data_mounted = true;
+                    if (freshly_formatted) {
+                        keel::discard(fs_create_dirs("/data/ftp"));
+                        keel::discard(fs_write_text("/data/welcome.txt",
+                                                    "Hello from keel::bare + guikit (NVMe exFAT)!\n"));
+                        keel::discard(kernel_vfs().sync_all());
+                    }
+                }
+            }
+        }
+    }
+
+    if (cfg.init_network) {
+        NetDevice* active_nic = nullptr;
+        if (m_pci_ok) {
+            const PcieDeviceInfo* ep = m_pci.find_by_vendor(0x8086u, 0x100Eu);
+            if (!ep) ep = m_pci.find_by_vendor(0x8086u, 0x10D3u);
+            if (!ep) ep = m_pci.find_by_class(0x02u, 0x00u, 0x00u);
+            if (ep && m_e1000_dev.init_pci(phys_pages, m_pci, *ep).is_ok()) {
+                active_nic = &m_e1000_dev;
+                m_nic_name.assign("e1000");
+            }
+        }
+        if (!active_nic) {
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+            for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
+                if (m_vnet_dev.init_mmio(phys_pages, fdt.virtio_mmio_bases[i]).is_ok()) {
+                    active_nic = &m_vnet_dev;
+                    m_nic_name.assign("virtio-net");
+                    break;
+                }
+            }
+            if (!active_nic && m_pci_ok) {
+                const PcieDeviceInfo* vp = m_pci.find_by_vendor(0x1AF4u, 0x1041u);
+                if (!vp) vp = m_pci.find_by_vendor(0x1AF4u, 0x1000u);
+                if (vp && m_vnet_dev.init_pci(phys_pages, m_pci, *vp).is_ok()) {
+                    active_nic = &m_vnet_dev;
+                    m_nic_name.assign("virtio-net");
+                }
+            }
+#elif defined(__x86_64__)
+            if (m_pci_ok) {
+                const PcieDeviceInfo* vp = m_pci.find_by_vendor(0x1AF4u, 0x1041u);
+                if (!vp) vp = m_pci.find_by_vendor(0x1AF4u, 0x1000u);
+                if (vp && m_vnet_dev.init_pci(phys_pages, m_pci, *vp).is_ok()) {
+                    active_nic = &m_vnet_dev;
+                    m_nic_name.assign("virtio-net");
+                }
+            }
+#endif
+        }
+        if (!active_nic) {
+            for (usize i = 0u; i < kMaxXhciSlots; ++i) {
+                if (!m_xhci_slots[i].active) continue;
+                if (const UsbDeviceRecord* ed = m_xhci_slots[i].bus.find_by_interface_class(0x02u, 0x06u)) {
+                    if (m_ecm_dev.init(phys_pages, m_xhci_slots[i].bus, *ed).is_ok()) {
+                        active_nic = &m_ecm_dev;
+                        m_nic_name.assign("usb-cdc-ecm");
+                        break;
+                    }
+                }
+            }
+        }
+
+        NetStack& net = kernel_net_stack();
+        if (active_nic && net.init(*active_nic).is_ok() && net.start_worker().is_ok()) {
+            m_net_started = true;
+            const MacAddr mac = active_nic->mac_addr();
+            format_into(m_mac_str, "{:x}:{:x}:{:x}:{:x}:{:x}:{:x}",
+                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+            if (net.dhcp_configure(cfg.dhcp_timeout_ms).is_err()) {
+                net.configure_static(NetInterfaceConfig{
+                    NetIpv4(10u, 0u, 2u, 15u),
+                    NetIpv4(255u, 255u, 255u, 0u),
+                    NetIpv4(10u, 0u, 2u, 2u),
+                    NetIpv4(10u, 0u, 2u, 3u),
+                    50u,
+                });
+            }
+            const NetIpv4 ip = net.config().local_ip;
+            format_into(m_ip_str, "{}.{}.{}.{}", ip.octets[0], ip.octets[1], ip.octets[2], ip.octets[3]);
+            m_net_up = true;
+        }
+    }
+
+    m_initialized = true;
+    return Error::ok();
+}
+
+void SystemSession::shutdown() noexcept {
+    if (!m_initialized && !m_fb_mapped && !m_ecam_virt) {
+        return;
+    }
+
+    if (m_net_started) {
+        kernel_net_stack().shutdown();
+        m_net_started = false;
+    }
+    m_net_up = false;
+    m_ecm_dev.shutdown();
+    m_vnet_dev.shutdown();
+    m_e1000_dev.shutdown();
+    m_nic_name.clear();
+    m_ip_str.clear();
+    m_mac_str.clear();
+
+    if (m_data_mounted) {
+        keel::discard(kernel_vfs().sync_all());
+        kernel_vfs().clear_mounts();
+        m_data_mounted = false;
+    }
+    m_nvme_dev.shutdown();
+    m_vblk_dev.shutdown();
+    m_blk_name.clear();
+
+    for (usize i = 0u; i < kMaxXhciSlots; ++i) {
+        for (usize k = 0u; k < kMaxKeyboardsPerBus; ++k) {
+            m_xhci_slots[i].keyboards[k].shutdown();
+        }
+        for (usize p = 0u; p < kMaxPointersPerBus; ++p) {
+            m_xhci_slots[i].pointers[p].shutdown();
+        }
+        m_xhci_slots[i].bus.shutdown();
+        m_xhci_slots[i].xhci.shutdown();
+        m_xhci_slots[i].active = false;
+    }
+    m_active_bus_count = 0u;
+
+    m_pci.reset();
+    m_pci_ok = false;
+    if (m_ecam_virt && m_ecam_bytes > 0u) {
+        mmu_unmap_mmio(m_ecam_virt, m_ecam_bytes);
+        m_ecam_virt = nullptr;
+        m_ecam_bytes = 0u;
+    }
+
+    if (m_fb_mapped && m_fb_mapped_bytes > 0u) {
+        mmu_unmap_wc(m_fb_mapped, m_fb_mapped_bytes);
+        m_fb_mapped = nullptr;
+        m_fb_mapped_bytes = 0u;
+    }
+    m_vram_wc = {};
+    m_has_fb = false;
+    m_fb = {};
+    m_pages = nullptr;
+    m_initialized = false;
+}
+
+UsbSessionHotplugSummary SystemSession::poll_usb_hotplug() noexcept {
+    UsbSessionHotplugSummary total{};
+    if (!m_initialized || !m_pages) return total;
+    for (usize i = 0u; i < kMaxXhciSlots; ++i) {
+        XhciSlot& slot = m_xhci_slots[i];
+        if (!slot.active) continue;
+        const UsbHotplugSummary hp = slot.bus.poll_hotplug(*m_pages);
+        if (hp.added > 0u || hp.removed > 0u) {
+            total.added += hp.added;
+            total.removed += hp.removed;
+            detach_unplugged_hid_for_slot(slot);
+            attach_hid_devices_for_slot(slot);
+        }
+    }
+    return total;
+}
+
+usize SystemSession::poll_usb_keyboards(MutArrayRef<UsbKeyEvent> out_events) noexcept {
+    if (!m_initialized || out_events.empty()) return 0u;
+    usize written = 0u;
+    for (usize i = 0u; i < kMaxXhciSlots && written < out_events.size(); ++i) {
+        XhciSlot& slot = m_xhci_slots[i];
+        if (!slot.active) continue;
+        for (usize k = 0u; k < kMaxKeyboardsPerBus && written < out_events.size(); ++k) {
+            if (!slot.keyboards[k].is_initialized()) continue;
+            const usize remain = out_events.size() - written;
+            written += slot.keyboards[k].poll(MutArrayRef<UsbKeyEvent>(out_events.data() + written, remain));
+        }
+    }
+    return written;
+}
+
+usize SystemSession::poll_usb_pointers(MutArrayRef<UsbPointerEvent> out_events) noexcept {
+    if (!m_initialized || out_events.empty()) return 0u;
+    usize written = 0u;
+    for (usize i = 0u; i < kMaxXhciSlots && written < out_events.size(); ++i) {
+        XhciSlot& slot = m_xhci_slots[i];
+        if (!slot.active) continue;
+        for (usize p = 0u; p < kMaxPointersPerBus && written < out_events.size(); ++p) {
+            if (!slot.pointers[p].is_initialized()) continue;
+            while (written < out_events.size()) {
+                if (auto ev = slot.pointers[p].poll()) {
+                    out_events[written++] = *ev;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    return written;
+}
+
+u64 SystemSession::total_xhci_irqs() const noexcept {
+    u64 total = 0u;
+    for (usize i = 0u; i < kMaxXhciSlots; ++i) {
+        if (m_xhci_slots[i].active) {
+            total += m_xhci_slots[i].xhci.irq_count();
+        }
+    }
+    return total;
+}
+
+} // namespace keel::bare
+
+#endif // KEEL_FREESTANDING

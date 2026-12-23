@@ -72,6 +72,7 @@ usize decode_hid_boot_keyboard_report(ByteRef report8,
         return 0u;
     }
 
+    const u8 old_mods = state.modifiers;
     const u8 mods = report8[0];
     const bool shift = (mods & kModShiftMask) != 0u;
     const bool ctrl = (mods & kModCtrlMask) != 0u;
@@ -87,12 +88,32 @@ usize decode_hid_boot_keyboard_report(ByteRef report8,
 
     usize emitted = 0u;
 
+    // Emit modifier releases (HID usages 0xE0..0xE7) before regular key releases.
+    const u8 released_mods = as<u8>(old_mods & as<u8>(~mods));
+    for (u8 bit = 0u; bit < 8u; ++bit) {
+        if ((released_mods & as<u8>(u32{1} << bit)) != 0u) {
+            if (emitted < out_events.size()) {
+                out_events[emitted++] = UsbKeyEvent{as<u8>(0xE0u + bit), mods, false, '\0'};
+            }
+        }
+    }
+
     // Emit key releases first.
     for (usize i = 0u; i < 6u; ++i) {
         const u8 old_k = state.keys[i];
         if (old_k >= 0x04u && !key_array_contains(cur_keys, old_k)) {
             if (emitted < out_events.size()) {
                 out_events[emitted++] = UsbKeyEvent{old_k, mods, false, '\0'};
+            }
+        }
+    }
+
+    // Emit newly pressed modifiers (0xE0..0xE7) before regular keys so chords like Ctrl+C see Ctrl first.
+    const u8 pressed_mods = as<u8>(mods & as<u8>(~old_mods));
+    for (u8 bit = 0u; bit < 8u; ++bit) {
+        if ((pressed_mods & as<u8>(u32{1} << bit)) != 0u) {
+            if (emitted < out_events.size()) {
+                out_events[emitted++] = UsbKeyEvent{as<u8>(0xE0u + bit), mods, true, '\0'};
             }
         }
     }
@@ -194,14 +215,27 @@ Error UsbHidKeyboard::init(PageBitmapAllocator& pages,
     m_ep_in = ep->addr;
     m_mps = (ep->max_packet_size > 64u) ? 64u : ep->max_packet_size;
     m_dma = keel::move(dma_r.value());
+    mem_set(m_dma.virt(), 0, m_dma.size_bytes());
     m_state = UsbKeyboardState{};
     m_report_count = 0u;
+    m_head = 0u;
+    m_in_flight = 0u;
+    m_slot_trb_phys.fill(0u);
     m_initialized = true;
 
-    const auto sub_r = m_xhci->submit_async_transfer(
-        m_slot_id, m_ep_in, m_dma.phys(), as<u32>(m_mps), false
-    );
-    m_in_flight = sub_r.is_ok();
+    for (usize s = 0u; s < kRingSlots; ++s) {
+        const auto sub_r = m_xhci->submit_async_transfer(
+            m_slot_id,
+            m_ep_in,
+            m_dma.phys() + as<u64>(s) * as<u64>(kSlotStride),
+            as<u32>(m_mps),
+            false
+        );
+        if (sub_r.is_ok()) {
+            m_slot_trb_phys[s] = sub_r.value();
+            ++m_in_flight;
+        }
+    }
     return Error::ok();
 }
 
@@ -214,37 +248,69 @@ void UsbHidKeyboard::shutdown() noexcept {
     m_slot_id = 0u;
     m_ep_in = 0u;
     m_initialized = false;
-    m_in_flight = false;
+    m_head = 0u;
+    m_in_flight = 0u;
+    m_slot_trb_phys.fill(0u);
 }
 
 usize UsbHidKeyboard::poll(MutArrayRef<UsbKeyEvent> out_events) noexcept {
-    if (!m_initialized || !m_xhci || !m_in_flight) return 0u;
-    XhciAsyncCompletion comp{};
-    if (!m_xhci->poll_endpoint_completion(m_slot_id, m_ep_in, as<u32>(m_mps), comp)) {
-        return 0u;
-    }
-    usize count = 0u;
-    if (comp.ok() && comp.actual_bytes >= 8u) {
-        dma_rmb();
-        char text_buf[32]{};
-        usize text_len = 0u;
-        count = decode_hid_boot_keyboard_report(
-            ByteRef(m_dma.virt(), as<usize>(comp.actual_bytes)),
-            m_state,
-            out_events,
-            MutStringRef(text_buf, sizeof(text_buf)),
-            text_len
-        );
-        if (m_console && text_len > 0u) {
-            m_console->push_input(StringRef(text_buf, text_len));
+    if (!m_initialized || !m_xhci || m_in_flight == 0u) return 0u;
+    usize total_events = 0u;
+    for (usize step = 0u; step < kRingSlots && m_in_flight > 0u; ++step) {
+        if (!out_events.empty() && total_events > 0u && (out_events.size() - total_events) < 8u) {
+            break;
         }
-        ++m_report_count;
+        XhciAsyncCompletion comp{};
+        if (!m_xhci->poll_endpoint_completion(m_slot_id, m_ep_in, as<u32>(m_mps), comp)) {
+            break;
+        }
+
+        usize slot = m_head;
+        if (m_slot_trb_phys[m_head] != comp.trb_phys) {
+            for (usize i = 0u; i < kRingSlots; ++i) {
+                if (m_slot_trb_phys[i] == comp.trb_phys) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        --m_in_flight;
+        m_slot_trb_phys[slot] = 0u;
+        m_head = as<u8>((slot + 1u) % kRingSlots);
+
+        if (comp.ok() && comp.actual_bytes >= 8u) {
+            dma_rmb();
+            char text_buf[32]{};
+            usize text_len = 0u;
+            const MutArrayRef<UsbKeyEvent> rem = out_events.empty()
+                ? MutArrayRef<UsbKeyEvent>{}
+                : MutArrayRef<UsbKeyEvent>(out_events.data() + total_events, out_events.size() - total_events);
+            const usize count = decode_hid_boot_keyboard_report(
+                ByteRef(m_dma.virt() + slot * kSlotStride, as<usize>(comp.actual_bytes)),
+                m_state,
+                rem,
+                MutStringRef(text_buf, sizeof(text_buf)),
+                text_len
+            );
+            if (m_console && text_len > 0u) {
+                m_console->push_input(StringRef(text_buf, text_len));
+            }
+            ++m_report_count;
+            total_events += count;
+        }
+        const auto resub = m_xhci->submit_async_transfer(
+            m_slot_id,
+            m_ep_in,
+            m_dma.phys() + as<u64>(slot) * as<u64>(kSlotStride),
+            as<u32>(m_mps),
+            false
+        );
+        if (resub.is_ok()) {
+            m_slot_trb_phys[slot] = resub.value();
+            ++m_in_flight;
+        }
     }
-    const auto resub = m_xhci->submit_async_transfer(
-        m_slot_id, m_ep_in, m_dma.phys(), as<u32>(m_mps), false
-    );
-    m_in_flight = resub.is_ok();
-    return count;
+    return total_events;
 }
 
 Error UsbHidPointer::init(PageBitmapAllocator& pages,
@@ -287,12 +353,25 @@ Error UsbHidPointer::init(PageBitmapAllocator& pages,
     m_mps = (ep->max_packet_size > 64u) ? 64u : ep->max_packet_size;
     m_is_absolute = is_qemu_tablet;
     m_dma = keel::move(dma_r.value());
+    mem_set(m_dma.virt(), 0, m_dma.size_bytes());
+    m_head = 0u;
+    m_in_flight = 0u;
+    m_slot_trb_phys.fill(0u);
     m_initialized = true;
 
-    const auto sub_r = m_xhci->submit_async_transfer(
-        m_slot_id, m_ep_in, m_dma.phys(), as<u32>(m_mps), false
-    );
-    m_in_flight = sub_r.is_ok();
+    for (usize s = 0u; s < kRingSlots; ++s) {
+        const auto sub_r = m_xhci->submit_async_transfer(
+            m_slot_id,
+            m_ep_in,
+            m_dma.phys() + as<u64>(s) * as<u64>(kSlotStride),
+            as<u32>(m_mps),
+            false
+        );
+        if (sub_r.is_ok()) {
+            m_slot_trb_phys[s] = sub_r.value();
+            ++m_in_flight;
+        }
+    }
     return Error::ok();
 }
 
@@ -305,27 +384,50 @@ void UsbHidPointer::shutdown() noexcept {
     m_slot_id = 0u;
     m_ep_in = 0u;
     m_initialized = false;
-    m_in_flight = false;
+    m_head = 0u;
+    m_in_flight = 0u;
+    m_slot_trb_phys.fill(0u);
 }
 
 Optional<UsbPointerEvent> UsbHidPointer::poll() noexcept {
-    if (!m_initialized || !m_xhci || !m_in_flight) return kNullOpt;
+    if (!m_initialized || !m_xhci || m_in_flight == 0u) return kNullOpt;
     XhciAsyncCompletion comp{};
     if (!m_xhci->poll_endpoint_completion(m_slot_id, m_ep_in, as<u32>(m_mps), comp)) {
         return kNullOpt;
     }
+
+    usize slot = m_head;
+    if (m_slot_trb_phys[m_head] != comp.trb_phys) {
+        for (usize i = 0u; i < kRingSlots; ++i) {
+            if (m_slot_trb_phys[i] == comp.trb_phys) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    --m_in_flight;
+    m_slot_trb_phys[slot] = 0u;
+    m_head = as<u8>((slot + 1u) % kRingSlots);
+
     Optional<UsbPointerEvent> ev = kNullOpt;
     if (comp.ok() && comp.actual_bytes >= 3u) {
         dma_rmb();
         ev = decode_hid_pointer_report(
-            ByteRef(m_dma.virt(), as<usize>(comp.actual_bytes)),
+            ByteRef(m_dma.virt() + slot * kSlotStride, as<usize>(comp.actual_bytes)),
             m_is_absolute
         );
     }
     const auto resub = m_xhci->submit_async_transfer(
-        m_slot_id, m_ep_in, m_dma.phys(), as<u32>(m_mps), false
+        m_slot_id,
+        m_ep_in,
+        m_dma.phys() + as<u64>(slot) * as<u64>(kSlotStride),
+        as<u32>(m_mps),
+        false
     );
-    m_in_flight = resub.is_ok();
+    if (resub.is_ok()) {
+        m_slot_trb_phys[slot] = resub.value();
+        ++m_in_flight;
+    }
     return ev;
 }
 

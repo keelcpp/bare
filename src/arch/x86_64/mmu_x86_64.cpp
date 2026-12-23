@@ -573,14 +573,32 @@ Error x86_64_init_mmu(PageBitmapAllocator& pages,
         }
     }
 
-    // Pre-allocate KernelVM PDPT slot so every cloned user PML4 shares future KernelVM mappings.
+    // Pre-allocate KernelVM PDPT + PD[0] + initial 8 MiB PT tables (4 x 2 MiB) so every
+    // cloned user PML4 shares KernelVM and early thread/kmod stacks don't lazily fault-in PTs.
     {
         u64* pml4 = table_virt(g_pml4_phys);
         const usize kvm_idx = pt_index(kKernelVmBase, 0u);
+        u64 pdpt_pa = pml4[kvm_idx] & kPteAddrMask;
         if ((pml4[kvm_idx] & kPtePresent) == 0u) {
-            const u64 pdpt_pa = alloc_zero_table();
+            pdpt_pa = alloc_zero_table();
             if (pdpt_pa == 0u) return Error{ErrorCode::OutOfRange, 0};
             pml4[kvm_idx] = pdpt_pa | kPtePresent | kPteWrite;
+        }
+        u64* pdpt = table_virt(pdpt_pa);
+        const usize pdpt_idx = pt_index(kKernelVmBase, 1u);
+        u64 pd_pa = pdpt[pdpt_idx] & kPteAddrMask;
+        if ((pdpt[pdpt_idx] & kPtePresent) == 0u) {
+            pd_pa = alloc_zero_table();
+            if (pd_pa == 0u) return Error{ErrorCode::OutOfRange, 0};
+            pdpt[pdpt_idx] = pd_pa | kPtePresent | kPteWrite;
+        }
+        u64* pd = table_virt(pd_pa);
+        for (usize i = 0u; i < 4u; ++i) {
+            if ((pd[i] & kPtePresent) == 0u) {
+                const u64 pt_pa = alloc_zero_table();
+                if (pt_pa == 0u) return Error{ErrorCode::OutOfRange, 0};
+                pd[i] = pt_pa | kPtePresent | kPteWrite;
+            }
         }
     }
 

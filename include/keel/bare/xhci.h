@@ -355,6 +355,7 @@ private:
     Atomic<u32> m_irq_seq{0u};
     Atomic<u64> m_irq_count{0u};
     Atomic<bool> m_foreign_wake_pending{false};
+    Atomic<bool> m_ehb_dirty{true};
 
     StaticArray<u8, 64> m_port_major_rev{}; // 1-based index -> 2 or 3
 

@@ -335,6 +335,7 @@ Error XhciController::enable_irq(PcieBus& pci,
     m_msi_handle = handle;
     m_irq_target_cpu = target_cpu;
     m_irq_count.store(0u, MemoryOrder::Release);
+    m_ehb_dirty.store(true, MemoryOrder::Release);
 
     if (m_initialized) {
         IrqSpinLockGuard guard(m_lock);
@@ -648,6 +649,7 @@ Error XhciController::init_pci(PageBitmapAllocator& pages,
 
     m_evt_deq_idx = 0u;
     m_evt_ccs = 1u;
+    m_ehb_dirty.store(true, MemoryOrder::Release);
     auto* erst = reinterpret_cast<XhciErstEntry*>(m_erst_dma.virt());
     erst[0].ring_segment_base = m_evt_ring_dma.phys();
     erst[0].ring_segment_size = as<u32>(kRingTrbs);
@@ -755,6 +757,11 @@ void XhciController::shutdown() noexcept {
 
 void XhciController::poll_events_locked(u8 caller_slot, u8 caller_dci) noexcept {
     if (!m_evt_ring_dma.is_valid()) return;
+    // Consume m_ehb_dirty BEFORE scanning evt[] so any concurrent MSI arriving
+    // during or after the loop preserves dirty=true for the next poll.
+    const bool ehb_was_dirty = m_msi_handle.active
+        ? m_ehb_dirty.exchange(false, MemoryOrder::AcqRel)
+        : false;
     auto* evt = reinterpret_cast<volatile XhciTrb*>(m_evt_ring_dma.virt());
     bool progressed = false;
 
@@ -808,7 +815,10 @@ void XhciController::poll_events_locked(u8 caller_slot, u8 caller_dci) noexcept 
         progressed = true;
     }
 
-    if (progressed || (rt_read32(kRtIr0Erdp) & (1u << 3)) != 0u) {
+    const bool need_ehb_clear = m_msi_handle.active
+        ? ehb_was_dirty
+        : ((rt_read32(kRtIr0Erdp) & (1u << 3)) != 0u);
+    if (progressed || need_ehb_clear) {
         // xHCI 1.2 §4.17.2 Figure 4-22: clear EINT and IMAN.IP BEFORE clearing ERDP.EHB
         // so any Event TRB posted concurrently immediately re-asserts IMAN.IP.
         op_write32(kOpUsbSts, kStsEint);
@@ -833,6 +843,9 @@ bool XhciController::ack_pending_irq() noexcept {
     const u32 sts = op_read32(kOpUsbSts);
     const u32 iman = rt_read32(kRtIr0Iman);
     const bool pending = ((sts & kStsEint) != 0u) || ((iman & 1u) != 0u);
+    if (pending) {
+        m_ehb_dirty.store(true, MemoryOrder::Release);
+    }
     if ((sts & kStsEint) != 0u) {
         op_write32(kOpUsbSts, kStsEint);
     }

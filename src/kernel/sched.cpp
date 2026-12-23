@@ -153,6 +153,7 @@ constinit Atomic<u64> g_next_tid{2u};
 constinit Atomic<u64> g_context_switches{0u};
 constinit Atomic<u32> g_active_threads{0u};
 constinit Atomic<u32> g_ready_count{0u};
+constinit Atomic<u64> g_ready_cpu_mask{0u};
 
 struct ReadyQueue {
     KThread* head = nullptr;
@@ -250,6 +251,18 @@ void arch_init_thread_context(KThread* t, u64 stack_top) noexcept {
     return (mask == 0u) ? Limits<u64>::kMax : mask;
 }
 
+void refresh_ready_cpu_mask_locked() noexcept {
+    u64 mask = 0u;
+    for (usize p = 0u; p < 3u; ++p) {
+        const KThread* cur = g_ready_queues[p].head;
+        while (cur) {
+            mask |= cur->affinity_mask;
+            cur = cur->rq_next;
+        }
+    }
+    g_ready_cpu_mask.store(mask, MemoryOrder::Release);
+}
+
 void enqueue_ready_locked(KThread* t) noexcept {
     t->state = ThreadState::Ready;
     t->rq_next = nullptr;
@@ -261,6 +274,7 @@ void enqueue_ready_locked(KThread* t) noexcept {
     }
     q.tail = t;
     g_ready_count.fetch_add(1u, MemoryOrder::Release);
+    g_ready_cpu_mask.fetch_or(t->affinity_mask, MemoryOrder::Release);
 }
 
 [[nodiscard]] KThread* dequeue_ready_for_cpu_locked(u32 cpu_id) noexcept {
@@ -281,6 +295,7 @@ void enqueue_ready_locked(KThread* t) noexcept {
                 }
                 cur->rq_next = nullptr;
                 g_ready_count.fetch_sub(1u, MemoryOrder::Release);
+                refresh_ready_cpu_mask_locked();
                 return cur;
             }
             prev = cur;
@@ -528,8 +543,10 @@ void nudge_cpus(u64 cpu_mask) noexcept {
 [[nodiscard]] u64 schedule_switch_locked(KThread* prev) noexcept {
     CpuLocal& cpu = current_cpu();
     const u64 self_bit = (cpu.cpu_id < 64u) ? (u64{1} << cpu.cpu_id) : 0u;
+    bool prev_was_running = false;
     bool prev_migrating = false;
     if (prev->state == ThreadState::Running && !prev->is_idle) {
+        prev_was_running = true;
         prev_migrating = ((prev->affinity_mask & self_bit) == 0u);
         enqueue_ready_locked(prev);
     }
@@ -538,7 +555,7 @@ void nudge_cpus(u64 cpu_mask) noexcept {
     if (!next) {
         next = static_cast<KThread*>(cpu.idle_thread);
     }
-    if (prev_migrating && prev != next) {
+    if (prev_was_running && prev != next && (prev_migrating || (prev->affinity_mask & ~self_bit) != 0u)) {
         cpu.pending_nudge_mask |= pick_cpu_for_thread_locked(prev);
     }
     if (!next || next == prev) {
@@ -814,7 +831,9 @@ SchedStats sched_stats() noexcept {
             sched_reap_detached();
         }
         local_irq_disable();
-        if (current_cpu().resched_pending || g_ready_count.load(MemoryOrder::Acquire) > 0u) {
+        const u32 cid = current_cpu_id();
+        const u64 self_bit = (cid < 64u) ? (u64{1} << cid) : 0u;
+        if (current_cpu().resched_pending || (g_ready_cpu_mask.load(MemoryOrder::Acquire) & self_bit) != 0u) {
             local_irq_enable();
             sched_yield();
         } else {
@@ -857,9 +876,11 @@ void sched_timer_tick() noexcept {
         }
     }
 
+    const u32 cid = current_cpu_id();
+    const u64 self_bit = (cid < 64u) ? (u64{1} << cid) : 0u;
     KThread* cur = current_kthread();
     if (!cur || cur->is_idle) {
-        if (g_ready_count.load(MemoryOrder::Relaxed) > 0u) {
+        if ((g_ready_cpu_mask.load(MemoryOrder::Acquire) & self_bit) != 0u) {
             current_cpu().resched_pending = true;
         }
         return;
@@ -869,7 +890,7 @@ void sched_timer_tick() noexcept {
     }
     if (cur->quantum_ticks_left == 0u) {
         cur->quantum_ticks_left = kDefaultQuantumTicks;
-        if (g_ready_count.load(MemoryOrder::Relaxed) > 0u) {
+        if ((g_ready_cpu_mask.load(MemoryOrder::Acquire) & self_bit) != 0u) {
             current_cpu().resched_pending = true;
         }
     }

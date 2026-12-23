@@ -503,6 +503,7 @@ UsbHotplugSummary UsbBus::poll_hotplug(PageBitmapAllocator& pages) {
     }
 
     const u8 ports = m_xhci->root_port_count();
+    m_xhci->poll_events();
     if (!m_force_rescan && m_xhci->is_irq_enabled() && !m_xhci->has_port_change_pending()) {
         bool any_retry = false;
         for (u8 p = 1u; p <= ports; ++p) {
@@ -514,15 +515,12 @@ UsbHotplugSummary UsbBus::poll_hotplug(PageBitmapAllocator& pages) {
             }
         }
         if (!any_retry) {
-            ++m_hotplug_idle_ticks;
-            if ((m_hotplug_idle_ticks & 15u) != 0u) {
-                return summary;
-            }
+            m_hotplug_idle_ticks = 0u;
+            return summary;
         }
     } else {
         m_hotplug_idle_ticks = 0u;
     }
-    m_xhci->poll_events();
 
     const bool force_all = m_force_rescan;
     m_force_rescan = false;

@@ -1183,14 +1183,34 @@ void test_m6_host_subsystems(keel::bare::tests::TestStats& st) {
 
         // HID Keyboard boot report (LeftShift + 'a' + RightArrow).
         UsbKeyboardState kstate{};
-        StaticArray<UsbKeyEvent, 8> kevs{};
+        StaticArray<UsbKeyEvent, 12> kevs{};
         char ktext[32]{};
         usize klen = 0u;
         const u8 krep[8] = {0x02u, 0u, 0x04u, 0x4Fu, 0u, 0u, 0u, 0u};
         const usize ne = decode_hid_boot_keyboard_report(
             ByteRef(krep, sizeof(krep)), kstate, kevs.as_mut_ref(), MutStringRef(ktext, sizeof(ktext)), klen
         );
-        st.check(ne == 2u && StringRef(ktext, klen) == "A\x1b[C", "usb.hid_kbd_decode");
+        st.check(ne == 3u && kevs[0].usage == 0xE1u && kevs[0].pressed &&
+                     kevs[1].usage == 0x04u && kevs[1].pressed &&
+                     kevs[2].usage == 0x4Fu && kevs[2].pressed &&
+                     StringRef(ktext, klen) == "A\x1b[C",
+                 "usb.hid_kbd_decode");
+
+        // Release Shift + keys, press LeftCtrl + 'a' chord in one report.
+        const u8 krep_rel[8] = {0x00u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        const usize nrel = decode_hid_boot_keyboard_report(
+            ByteRef(krep_rel, sizeof(krep_rel)), kstate, kevs.as_mut_ref(), MutStringRef(ktext, sizeof(ktext)), klen
+        );
+        st.check(nrel == 3u && kevs[0].usage == 0xE1u && !kevs[0].pressed &&
+                     !kevs[1].pressed && !kevs[2].pressed,
+                 "usb.hid_kbd_mod_release");
+        const u8 krep_ctrl_a[8] = {0x01u, 0u, 0x04u, 0u, 0u, 0u, 0u, 0u};
+        const usize nctrl = decode_hid_boot_keyboard_report(
+            ByteRef(krep_ctrl_a, sizeof(krep_ctrl_a)), kstate, kevs.as_mut_ref(), MutStringRef(ktext, sizeof(ktext)), klen
+        );
+        st.check(nctrl == 2u && kevs[0].usage == 0xE0u && kevs[0].pressed &&
+                     kevs[1].usage == 0x04u && kevs[1].pressed && kevs[1].ascii == 0x01,
+                 "usb.hid_kbd_ctrl_chord");
 
         // HID absolute tablet report.
         const u8 trep[6] = {0x01u, 0x34u, 0x12u, 0x78u, 0x56u, 0xFFu};

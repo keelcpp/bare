@@ -93,31 +93,6 @@ void* memchr(const void* hay, int byte, size_t n) noexcept {
     return nullptr;
 }
 
-double ldexp(double x, int exp) noexcept {
-    if (x == 0.0 || exp == 0) return x;
-    uint64_t bits = 0u;
-    memcpy(&bits, &x, sizeof(bits));
-    if (((bits >> 52u) & 0x7FFu) == 0x7FFu) return x; // NaN or +/-Inf
-
-    // Clamp to max finite-to-subnormal span of IEEE-754 binary64 (1023 - (-1074) = 2097).
-    if (exp > 2100) exp = 2100;
-    if (exp < -2100) exp = -2100;
-
-    auto make_pow2 = [](int e) noexcept -> double {
-        const uint64_t fb = static_cast<uint64_t>(e + 1023) << 52u;
-        double f = 0.0;
-        memcpy(&f, &fb, sizeof(f));
-        return f;
-    };
-
-    // O(1): at most 3 multiplications, preserving subnormal rounding, overflow, and underflow.
-    if (exp > 1023) { x *= make_pow2(1023); exp -= 1023; }
-    if (exp > 1023) { x *= make_pow2(1023); exp -= 1023; }
-    if (exp < -1022) { x *= make_pow2(-1022); exp += 1022; }
-    if (exp < -1022) { x *= make_pow2(-1022); exp += 1022; }
-    return x * make_pow2(exp);
-}
-
 // Minimal C++ ABI stubs for freestanding -fno-exceptions -fno-rtti builds.
 void __cxa_pure_virtual() noexcept {
     keel::bare::halt_forever();
@@ -128,6 +103,10 @@ int _purecall() noexcept {
 }
 
 int __cxa_atexit(void (*)(void*), void*, void*) noexcept {
+    return 0;
+}
+
+int atexit(void (*)(void)) noexcept {
     return 0;
 }
 
@@ -233,153 +212,6 @@ void _Init_thread_abort(int* p_once) noexcept {
 [[noreturn]] void abort() noexcept {
     keel::bare::halt_forever();
 }
-
-// IEEE-754 helper functions that Clang may lower __builtin_* math calls into when freestanding.
-static inline bool bare_isnan_f64(double x) noexcept { return x != x; }
-static inline bool bare_isnan_f32(float x) noexcept { return x != x; }
-
-double trunc(double x) noexcept {
-    const uint64_t bits = __builtin_bit_cast(uint64_t, x);
-    const uint64_t abs_bits = bits & 0x7FFFFFFFFFFFFFFFULL;
-    if (abs_bits >= 0x4330000000000000ULL) return x;
-    const int64_t iv = static_cast<int64_t>(x);
-    const double r = static_cast<double>(iv);
-    if (r == 0.0) {
-        return __builtin_bit_cast(double, bits & 0x8000000000000000ULL);
-    }
-    return r;
-}
-
-float truncf(float x) noexcept {
-    const uint32_t bits = __builtin_bit_cast(uint32_t, x);
-    const uint32_t abs_bits = bits & 0x7FFFFFFFu;
-    if (abs_bits >= 0x4B000000u) return x;
-    const int32_t iv = static_cast<int32_t>(x);
-    const float r = static_cast<float>(iv);
-    if (r == 0.0f) {
-        return __builtin_bit_cast(float, bits & 0x80000000u);
-    }
-    return r;
-}
-
-double floor(double x) noexcept {
-    const double t = trunc(x);
-    return (t > x) ? (t - 1.0) : t;
-}
-
-float floorf(float x) noexcept {
-    const float t = truncf(x);
-    return (t > x) ? (t - 1.0f) : t;
-}
-
-double ceil(double x) noexcept {
-    const double t = trunc(x);
-    return (t < x) ? (t + 1.0) : t;
-}
-
-float ceilf(float x) noexcept {
-    const float t = truncf(x);
-    return (t < x) ? (t + 1.0f) : t;
-}
-
-double round(double x) noexcept {
-    const double t = trunc(x);
-    const double diff = x - t;
-    if (diff >= 0.5) return t + 1.0;
-    if (diff <= -0.5) return t - 1.0;
-    return t;
-}
-
-float roundf(float x) noexcept {
-    const float t = truncf(x);
-    const float diff = x - t;
-    if (diff >= 0.5f) return t + 1.0f;
-    if (diff <= -0.5f) return t - 1.0f;
-    return t;
-}
-
-double fmin(double a, double b) noexcept {
-    if (bare_isnan_f64(a)) return b;
-    if (bare_isnan_f64(b)) return a;
-    if (a == 0.0 && b == 0.0) {
-        const uint64_t ba = __builtin_bit_cast(uint64_t, a);
-        return ((ba >> 63) != 0) ? a : b;
-    }
-    return (a < b) ? a : b;
-}
-
-float fminf(float a, float b) noexcept {
-    if (bare_isnan_f32(a)) return b;
-    if (bare_isnan_f32(b)) return a;
-    if (a == 0.0f && b == 0.0f) {
-        const uint32_t ba = __builtin_bit_cast(uint32_t, a);
-        return ((ba >> 31) != 0) ? a : b;
-    }
-    return (a < b) ? a : b;
-}
-
-double fmax(double a, double b) noexcept {
-    if (bare_isnan_f64(a)) return b;
-    if (bare_isnan_f64(b)) return a;
-    if (a == 0.0 && b == 0.0) {
-        const uint64_t ba = __builtin_bit_cast(uint64_t, a);
-        return ((ba >> 63) != 0) ? b : a;
-    }
-    return (a > b) ? a : b;
-}
-
-float fmaxf(float a, float b) noexcept {
-    if (bare_isnan_f32(a)) return b;
-    if (bare_isnan_f32(b)) return a;
-    if (a == 0.0f && b == 0.0f) {
-        const uint32_t ba = __builtin_bit_cast(uint32_t, a);
-        return ((ba >> 31) != 0) ? b : a;
-    }
-    return (a > b) ? a : b;
-}
-
-double fabs(double x) noexcept {
-    return __builtin_bit_cast(double, __builtin_bit_cast(uint64_t, x) & 0x7FFFFFFFFFFFFFFFULL);
-}
-
-float fabsf(float x) noexcept {
-    return __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, x) & 0x7FFFFFFFu);
-}
-
-double copysign(double x, double y) noexcept {
-    const uint64_t mx = __builtin_bit_cast(uint64_t, x) & 0x7FFFFFFFFFFFFFFFULL;
-    const uint64_t sy = __builtin_bit_cast(uint64_t, y) & 0x8000000000000000ULL;
-    return __builtin_bit_cast(double, mx | sy);
-}
-
-float copysignf(float x, float y) noexcept {
-    const uint32_t mx = __builtin_bit_cast(uint32_t, x) & 0x7FFFFFFFu;
-    const uint32_t sy = __builtin_bit_cast(uint32_t, y) & 0x80000000u;
-    return __builtin_bit_cast(float, mx | sy);
-}
-
-double nearbyint(double x) noexcept {
-    const double t = trunc(x);
-    const double diff = fabs(x - t);
-    if (diff > 0.5) return (x >= 0.0) ? (t + 1.0) : (t - 1.0);
-    if (diff < 0.5) return t;
-    const int64_t iv = static_cast<int64_t>(t);
-    if ((iv & 1) == 0) return t;
-    return (x >= 0.0) ? (t + 1.0) : (t - 1.0);
-}
-
-float nearbyintf(float x) noexcept {
-    const float t = truncf(x);
-    const float diff = fabsf(x - t);
-    if (diff > 0.5f) return (x >= 0.0f) ? (t + 1.0f) : (t - 1.0f);
-    if (diff < 0.5f) return t;
-    const int32_t iv = static_cast<int32_t>(t);
-    if ((iv & 1) == 0) return t;
-    return (x >= 0.0f) ? (t + 1.0f) : (t - 1.0f);
-}
-
-double rint(double x) noexcept { return nearbyint(x); }
-float rintf(float x) noexcept { return nearbyintf(x); }
 
 } // extern "C"
 

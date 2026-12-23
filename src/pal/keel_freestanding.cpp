@@ -12,6 +12,7 @@
 #include "keel/memory.h"
 #include "keel/memory_diag.h"
 #include "keel/os_random.h"
+#include "keel/sysinfo.h"
 
 namespace keel::bare {
 
@@ -973,6 +974,10 @@ Result<u32> os_random_u32() noexcept {
     const Error err = bare::hw_random_bytes(MutByteRef(reinterpret_cast<u8*>(&v), sizeof(v)));
     if (err.is_err()) return err;
     return v;
+}
+
+Optional<FixedString<32>> sys_ui_locale_bcp47() noexcept {
+    return kNullOpt;
 }
 
 } // namespace keel
