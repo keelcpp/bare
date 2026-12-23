@@ -84,6 +84,7 @@ struct NodeState {
     u64 reg_base = 0u;
     u64 reg_size = 0u;
     ByteRef raw_reg{};
+    ByteRef raw_ranges{};
 };
 
 } // namespace
@@ -235,6 +236,26 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
             }
             if (node.is_pcie_ecam && node.has_reg && out.pcie_ecam_base == 0u) {
                 out.pcie_ecam_base = node.reg_base;
+                out.pcie_ecam_size = node.reg_size;
+                // Decode IEEE 1275 PCI ranges: [pci_hi, pci_mid, pci_lo] [cpu_addr...] [size...]
+                const u32 p_addr_cells = (depth >= 1u) ? stack[depth - 1u].addr_cells : 2u;
+                const u32 c_size_cells = node.size_cells;
+                const usize tuple_bytes = as<usize>(3u + p_addr_cells + c_size_cells) * 4u;
+                if (tuple_bytes > 0u && c_size_cells > 0u && !node.raw_ranges.empty()) {
+                    for (usize off = 0u; off + tuple_bytes <= node.raw_ranges.size(); off += tuple_bytes) {
+                        const u8* p = node.raw_ranges.data() + off;
+                        const u32 pci_hi = read_be32(p);
+                        const u32 space = (pci_hi >> 24) & 0x03u;
+                        const u64 pci_addr = (as<u64>(read_be32(p + 4u)) << 32) | as<u64>(read_be32(p + 8u));
+                        const u64 cpu_addr = read_be_cells(p + 12u, p_addr_cells);
+                        const u64 win_size = read_be_cells(p + 12u + as<usize>(p_addr_cells) * 4u, c_size_cells);
+                        if (space == 0x02u && win_size > out.pcie_mmio32.size) {
+                            out.pcie_mmio32 = PcieAperture{pci_addr, cpu_addr, win_size};
+                        } else if (space == 0x03u && win_size > out.pcie_mmio64.size) {
+                            out.pcie_mmio64 = PcieAperture{pci_addr, cpu_addr, win_size};
+                        }
+                    }
+                }
             }
             if (node.is_virtio_mmio && node.has_reg &&
                 out.virtio_mmio_count < FdtSummary::kMaxVirtioMmio) {
@@ -312,6 +333,8 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
                 } else if (prop_len == 4u) {
                     cur.cpu_release_addr = as<u64>(read_be32(prop_val.data()));
                 }
+            } else if (prop_name == "ranges") {
+                cur.raw_ranges = prop_val;
             } else if (prop_name == "reg") {
                 cur.raw_reg = prop_val;
                 const u32 p_addr_cells = (depth >= 2u) ? stack[depth - 2u].addr_cells : 2u;

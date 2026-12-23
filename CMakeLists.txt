@@ -13,6 +13,7 @@ endif()
 set(KEEL_BARE_PORTABLE_SOURCES
     src/kernel/acpi.cpp
     src/kernel/cpu.cpp
+    src/kernel/dma.cpp
     src/kernel/fdt.cpp
     src/kernel/irq.cpp
     src/kernel/mmu_common.cpp
@@ -20,8 +21,16 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/kernel/sched.cpp
     src/kernel/smp.cpp
     src/kernel/tls.cpp
+    src/drivers/nvme.cpp
+    src/drivers/pcie.cpp
     src/drivers/ram_block_device.cpp
     src/drivers/loopback_net_device.cpp
+    src/drivers/virtio_blk.cpp
+    src/fs/block_cache.cpp
+    src/fs/exfat.cpp
+    src/fs/fat32.cpp
+    src/fs/partition.cpp
+    src/fs/vfs.cpp
 )
 
 if(NOT KEEL_BARE_FREESTANDING)
@@ -86,6 +95,7 @@ if(NOT KEEL_BARE_FREESTANDING)
             SCAN_DIRS
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/kernel"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/fs"
             STANDALONE_HEADERS ${KEEL_BARE_BUILD_TESTS}
             TEST_NAME test_guidelines_headers
             WARNINGS ON
@@ -208,6 +218,7 @@ else()
         ${_KEEL_CORE_SOURCES}
         src/pal/cxx_abi.cpp
         src/pal/keel_freestanding.cpp
+        src/pal/keel_fs_io_pal.cpp
         src/pal/keel_sync_thread_pal.cpp
     )
     target_compile_features(keel_bare_runtime PUBLIC cxx_std_20)
@@ -268,13 +279,16 @@ else()
 
             find_program(QEMU_AARCH64_EXE NAMES qemu-system-aarch64 qemu-system-aarch64.exe HINTS "C:/Program Files/qemu")
             if(QEMU_AARCH64_EXE)
-                # Boot flat Image kernel8.img so QEMU generates and passes the DTB in x0, and attach virtio-rng.
-                set(_QEMU_ARGS "-M|virt|-cpu|cortex-a72|-smp|4|-m|1G|-nographic|-no-reboot|-device|virtio-rng-device|-semihosting-config|enable=on,target=native|-kernel|${_KERNEL_IMG}")
+                set(_AARCH64_VIRTIO_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_virtio.img")
+                set(_AARCH64_NVME_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_nvme.img")
+                set(_QEMU_ARGS "-M|virt|-cpu|cortex-a72|-smp|4|-m|1G|-nographic|-no-reboot|-device|virtio-rng-device|-drive|if=none,id=vdisk0,format=raw,file=${_AARCH64_VIRTIO_IMG}|-device|virtio-blk-device,drive=vdisk0|-drive|if=none,id=nvmedisk0,format=raw,file=${_AARCH64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-semihosting-config|enable=on,target=native|-kernel|${_KERNEL_IMG}")
                 add_test(
                     NAME qemu_aarch64_selftest
                     COMMAND "${CMAKE_COMMAND}"
                         "-DQEMU_EXE=${QEMU_AARCH64_EXE}"
                         "-DQEMU_ARGS=${_QEMU_ARGS}"
+                        "-DDISK_IMAGES=${_AARCH64_VIRTIO_IMG}|${_AARCH64_NVME_IMG}"
+                        "-DDISK_SIZE_MB=16"
                         "-DEXPECTED_SUBSTRING=[KEEL-BARE] ALL TESTS PASSED"
                         "-DEXPECTED_EXIT_CODE=0"
                         "-P" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunQemuTest.cmake"
@@ -316,12 +330,16 @@ else()
             find_program(QEMU_X86_64_EXE NAMES qemu-system-x86_64 qemu-system-x86_64.exe HINTS "C:/Program Files/qemu")
             set(_OVMF_CODE "C:/Program Files/qemu/share/edk2-x86_64-code.fd")
             if(QEMU_X86_64_EXE AND EXISTS "${_OVMF_CODE}")
-                set(_QEMU_ARGS "-machine|q35|-cpu|max|-smp|4|-m|256M|-net|none|-display|none|-serial|stdio|-no-reboot|-device|isa-debug-exit,iobase=0xf4,iosize=0x04|-drive|if=pflash,format=raw,readonly=on,file=${_OVMF_CODE}|-drive|format=raw,file=fat:rw:${_ESP_DIR}")
+                set(_X64_VIRTIO_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_virtio.img")
+                set(_X64_NVME_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_nvme.img")
+                set(_QEMU_ARGS "-machine|q35|-cpu|max|-smp|4|-m|256M|-net|none|-display|none|-serial|stdio|-no-reboot|-device|isa-debug-exit,iobase=0xf4,iosize=0x04|-drive|if=pflash,format=raw,readonly=on,file=${_OVMF_CODE}|-drive|format=raw,file=fat:rw:${_ESP_DIR}|-drive|if=none,id=vdisk0,format=raw,file=${_X64_VIRTIO_IMG}|-device|virtio-blk-pci,drive=vdisk0,disable-legacy=on|-drive|if=none,id=nvmedisk0,format=raw,file=${_X64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0")
                 add_test(
                     NAME qemu_x86_64_uefi_selftest
                     COMMAND "${CMAKE_COMMAND}"
                         "-DQEMU_EXE=${QEMU_X86_64_EXE}"
                         "-DQEMU_ARGS=${_QEMU_ARGS}"
+                        "-DDISK_IMAGES=${_X64_VIRTIO_IMG}|${_X64_NVME_IMG}"
+                        "-DDISK_SIZE_MB=16"
                         "-DEXPECTED_SUBSTRING=[KEEL-BARE] ALL TESTS PASSED"
                         "-DEXPECTED_EXIT_CODE=33"
                         "-P" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunQemuTest.cmake"

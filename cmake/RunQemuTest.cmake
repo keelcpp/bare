@@ -16,6 +16,28 @@ if(NOT DEFINED QEMU_TIMEOUT_SECONDS)
     set(QEMU_TIMEOUT_SECONDS 30)
 endif()
 
+if(DEFINED DISK_IMAGES AND NOT DISK_IMAGES STREQUAL "")
+    if(NOT DEFINED DISK_SIZE_MB)
+        set(DISK_SIZE_MB 16)
+    endif()
+    find_program(_QEMU_IMG_EXE NAMES qemu-img qemu-img.exe HINTS "C:/Program Files/qemu")
+    if(NOT _QEMU_IMG_EXE)
+        message(FATAL_ERROR "qemu-img not found (required for DISK_IMAGES)")
+    endif()
+    string(REPLACE "|" ";" _DISKS_LIST "${DISK_IMAGES}")
+    foreach(_DISK_PATH IN LISTS _DISKS_LIST)
+        execute_process(
+            COMMAND "${_QEMU_IMG_EXE}" create -f raw "${_DISK_PATH}" "${DISK_SIZE_MB}M"
+            RESULT_VARIABLE _IMG_RES
+            OUTPUT_VARIABLE _IMG_OUT
+            ERROR_VARIABLE _IMG_ERR
+        )
+        if(NOT _IMG_RES EQUAL 0)
+            message(FATAL_ERROR "qemu-img failed for '${_DISK_PATH}': ${_IMG_ERR}")
+        endif()
+    endforeach()
+endif()
+
 string(REPLACE "|" ";" _ARGS_LIST "${QEMU_ARGS}")
 
 message(STATUS "Running QEMU: ${QEMU_EXE} ${_ARGS_LIST}")

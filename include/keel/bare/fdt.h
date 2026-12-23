@@ -12,6 +12,12 @@ struct MemRange {
     u64 size = 0u;
 };
 
+struct PcieAperture {
+    u64 pci_bus_base = 0u;
+    u64 cpu_phys_base = 0u;
+    u64 size = 0u;
+};
+
 enum class PsciMethod : u8 {
     None = 0,
     Hvc = 1,
@@ -41,6 +47,9 @@ struct FdtSummary {
 
     u64 pl011_base = 0u;
     u64 pcie_ecam_base = 0u;
+    u64 pcie_ecam_size = 0u;
+    PcieAperture pcie_mmio32{};
+    PcieAperture pcie_mmio64{};
     u64 gicd_base = 0u;
     u64 gicc_base = 0u;
 

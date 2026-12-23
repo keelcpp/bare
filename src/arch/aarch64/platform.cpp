@@ -15,6 +15,7 @@
 namespace keel::bare {
 void freestanding_init_heap(void* base, usize size_bytes) noexcept;
 Error aarch64_init_mmu(PageBitmapAllocator& pages, ArrayRef<MemRange> ram_ranges) noexcept;
+Error aarch64_map_mmio_2m_range(u64 phys_addr, u64 size_bytes) noexcept;
 bool aarch64_try_recover_fault_probe(u64 esr, u64 far, u64& elr) noexcept;
 void aarch64_handle_irq() noexcept;
 const FdtSummary& aarch64_fdt_summary() noexcept;
@@ -416,6 +417,12 @@ extern "C" void bare_aarch64_entry(keel::u64 dtb_phys) noexcept {
     if (mmu_err.is_err()) {
         keel::bare::console_write("[KEEL-BARE] FATAL: failed to initialize AArch64 4-level MMU\n");
         keel::bare::qemu_exit(false);
+    }
+    if (keel::bare::g_fdt_summary.pcie_ecam_base != 0u && keel::bare::g_fdt_summary.pcie_ecam_size != 0u) {
+        keel::discard(keel::bare::aarch64_map_mmio_2m_range(
+            keel::bare::g_fdt_summary.pcie_ecam_base,
+            keel::bare::g_fdt_summary.pcie_ecam_size
+        ));
     }
 
     // 4. Initialize BSP CpuLocal (TPIDR_EL1) and hardware TLS (TPIDR_EL0) before global constructors.

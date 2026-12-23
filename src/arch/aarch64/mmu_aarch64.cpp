@@ -289,6 +289,34 @@ Error aarch64_init_mmu(PageBitmapAllocator& pages, ArrayRef<MemRange> ram_ranges
 
 bool mmu_is_active() noexcept { return g_mmu_ready; }
 
+Error aarch64_map_mmio_2m_range(u64 phys_addr, u64 size_bytes) noexcept {
+    if (!g_mmu_ready || phys_addr == 0u || size_bytes == 0u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    constexpr u64 kBlock2M = 2ULL * 1024ULL * 1024ULL;
+    const u64 s_pa = phys_addr & ~(kBlock2M - 1u);
+    const u64 end_raw = (size_bytes > Limits<u64>::kMax - phys_addr)
+                            ? Limits<u64>::kMax
+                            : (phys_addr + size_bytes);
+    const u64 e_pa = (end_raw + (kBlock2M - 1u)) & ~(kBlock2M - 1u);
+    if (e_pa > (kHhdmLimit - kHhdmOffset)) {
+        return Error{ErrorCode::OutOfRange, 0};
+    }
+    IrqSpinLockGuard guard(g_mmu_lock);
+    const PagePerms perms = PagePerms::kernel_rw(CacheMode::DeviceMmio);
+    for (u64 pa = s_pa; pa < e_pa; pa += kBlock2M) {
+        map_2m_block_in_root(g_ttbr1_l0_phys, kHhdmOffset + pa, pa, perms);
+    }
+    asm volatile(
+        "dsb ishst\n"
+        "tlbi vmalle1is\n"
+        "dsb ish\n"
+        "isb\n"
+        ::: "memory"
+    );
+    return Error::ok();
+}
+
 u64 aarch64_ttbr0_phys() noexcept { return g_ttbr0_l0_phys; }
 u64 aarch64_ttbr1_phys() noexcept { return g_ttbr1_l0_phys; }
 

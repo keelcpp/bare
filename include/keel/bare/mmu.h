@@ -82,6 +82,10 @@ struct FaultProbeResult {
 [[nodiscard]] Optional<u64> mmu_translate(u64 virt_addr) noexcept;
 [[nodiscard]] Optional<PagePerms> mmu_query_perms(u64 virt_addr) noexcept;
 
+// Maps a physical MMIO range as DeviceMmio RW+NX. Uses HHDM directly when already mapped DeviceMmio;
+// otherwise allocates a KernelVM window and maps 4 KiB pages.
+[[nodiscard]] Result<void*> mmu_map_mmio(u64 phys_addr, usize size_bytes) noexcept;
+
 [[nodiscard]] Result<GuardedAllocation> mmu_alloc_guarded(PageBitmapAllocator& pages, usize page_count) noexcept;
 [[nodiscard]] Error mmu_free_guarded(PageBitmapAllocator& pages, const GuardedAllocation& alloc) noexcept;
 
