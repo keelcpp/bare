@@ -30,6 +30,8 @@
 #include "keel/bare/spinlock.h"
 #include "keel/bare/tls.h"
 #include "keel/bare/usb.h"
+#include "keel/bare/usb_audio.h"
+#include "keel/bare/usb_audio_card.h"
 #include "keel/bare/usb_hid.h"
 #include "keel/bare/usb_msc.h"
 #include "keel/bare/usb_net.h"
@@ -46,6 +48,9 @@
 #endif
 #if defined(KEEL_FREESTANDING) && defined(KEEL_BARE_HAS_KEEL_NET)
 #include "keel/net.h"
+#endif
+#if defined(KEEL_FREESTANDING) && defined(KEEL_BARE_HAS_KEEL_AUDIODEVICE)
+#include "keel/audiodevice.h"
 #endif
 #if defined(KEEL_FREESTANDING) && defined(KEEL_BARE_HAS_KEEL_CRYPTO) && defined(KEEL_BARE_HAS_KEEL_HTTP)
 #include "keel/bare/ipc_kernel.h"
@@ -3204,7 +3209,7 @@ inline void test_m6_framebuffer_and_usb(PageBitmapAllocator& pages,
         st.check(xe.is_ok(), "m6.xhci_init");
         if (xe.is_ok()) {
             auto enum_r = usb_bus.enumerate(pages, xhci);
-            st.check(enum_r.is_ok() && enum_r.value() >= 5u, "m6.usb_enum_all_devices");
+            st.check(enum_r.is_ok() && enum_r.value() >= 6u, "m6.usb_enum_all_devices");
             if (enum_r.is_ok()) {
                 const auto devs = usb_bus.devices();
                 for (usize i = 0u; i < devs.size(); ++i) {
@@ -3449,6 +3454,101 @@ inline void test_m6_framebuffer_and_usb(PageBitmapAllocator& pages,
                         }
                         ecm.shutdown();
                     }
+                }
+
+                // 6. M6.2 USB Audio (UAC 1.0/2.0 + keel::audiodevice Backend::UsbAudio live Isoch stream).
+                {
+                    auto attach_r = usb_audio_attach_bus(pages, usb_bus);
+                    st.check(attach_r.is_ok() && attach_r.value() >= 1u && usb_audio_device_count() >= 1u,
+                             "m6_2.usb_audio_attached");
+                    if (usb_audio_device_count() >= 1u) {
+                        UsbAudioDevice* adev = usb_audio_device_at(0u);
+                        keel::println("[M6.2] USB Audio id='{}' name='{}' in={} out={}",
+                                      adev->device_id(), adev->display_name(),
+                                      adev->max_input_channels(), adev->max_output_channels());
+                    }
+#if defined(KEEL_BARE_HAS_KEEL_AUDIODEVICE)
+                    {
+                        auto ctx_r = keel::audiodevice::AudioContext::create(
+                            keel::audiodevice::Backend::Auto, default_allocator()
+                        );
+                        st.check(ctx_r.is_ok() && ctx_r.value().backend() == keel::audiodevice::Backend::UsbAudio,
+                                 "m6_2.audiodev_auto_usbaudio");
+                        if (ctx_r.is_ok()) {
+                            auto& ctx = ctx_r.value();
+                            auto devs_r = ctx.enumerate_devices(default_allocator());
+                            st.check(devs_r.is_ok() && !devs_r.value().empty() &&
+                                         devs_r.value()[0].output_channels >= 2u,
+                                     "m6_2.audiodev_enum_ok");
+                            if (devs_r.is_ok() && !devs_r.value().empty()) {
+                                keel::audiodevice::StreamConfig cfg{};
+                                cfg.output.device_id = devs_r.value()[0].id.as_ref();
+                                cfg.output.channels = 2u;
+                                cfg.output.first_channel = 0u;
+                                cfg.sample_rate = 48000u;
+                                cfg.buffer_frames = 128u;
+                                cfg.format = keel::audiodevice::SampleFormat::F32;
+                                cfg.layout = keel::audiodevice::ChannelLayout::Planar;
+                                cfg.detect_rt_allocations = true;
+
+                                f32 phase = 0.0f;
+                                auto stream_r = ctx.open_stream(
+                                    cfg,
+                                    [&phase](keel::audiodevice::ProcessContext& pctx) noexcept {
+                                        auto left = pctx.out_channel<f32>(0u);
+                                        auto right = pctx.out_channel<f32>(1u);
+                                        constexpr f32 kStep = 440.0f / 48000.0f; // Normalized phase [0, 1)
+                                        for (u32 f = 0u; f < pctx.frame_count; ++f) {
+                                            // Fast libm-free sine approximation on normalized phase [0, 1).
+                                            const f32 u = (phase < 0.5f) ? (phase * 4.0f - 1.0f)
+                                                                         : (3.0f - phase * 4.0f);
+                                            const f32 s = 0.25f * u;
+                                            left[f] = s;
+                                            right[f] = s;
+                                            phase += kStep;
+                                            if (phase >= 1.0f) phase -= 1.0f;
+                                        }
+                                        return keel::audiodevice::CallbackResult::Continue;
+                                    },
+                                    default_allocator()
+                                );
+                                st.check(stream_r.is_ok(), "m6_2.audiodev_open_stream");
+                                if (stream_r.is_ok()) {
+                                    auto& stream = stream_r.value();
+                                    st.check(stream.start().is_ok(), "m6_2.audiodev_start_stream");
+                                    // Verify exclusive stream claim rejects a second open_stream cleanly.
+                                    {
+                                        auto dup_r = ctx.open_stream(
+                                            cfg,
+                                            [](keel::audiodevice::ProcessContext&) noexcept {
+                                                return keel::audiodevice::CallbackResult::Continue;
+                                            },
+                                            default_allocator()
+                                        );
+                                        st.check(dup_r.is_err() && dup_r.error().code == ErrorCode::AlreadyExists,
+                                                 "m6_2.audiodev_reject_concurrent_open");
+                                    }
+                                    const u64 deadline_ns = monotonic_ns() + u64{2000000000};
+                                    while (monotonic_ns() < deadline_ns) {
+                                        const auto m = stream.metrics();
+                                        if (m.frames_processed >= 1024u) break;
+                                        keel::sleep_ms(10u);
+                                    }
+                                    const auto m = stream.metrics();
+                                    keel::println("[M6.2] stream frames={} cbs={} rt_alloc_viols={} xruns_out={}",
+                                                  m.frames_processed, m.callback_count,
+                                                  m.rt_alloc_violations, m.output_underflows);
+                                    st.check(m.frames_processed >= 1024u && m.callback_count >= 8u &&
+                                                 m.rt_alloc_violations == 0u,
+                                             "m6_2.audiodev_live_isoch_zero_alloc");
+                                    st.check(stream.stop().is_ok(), "m6_2.audiodev_stop_stream");
+                                    stream.close();
+                                }
+                            }
+                        }
+                    }
+#endif
+                    usb_audio_detach_bus();
                 }
             }
             usb_bus.shutdown();

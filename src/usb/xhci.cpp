@@ -118,6 +118,30 @@ u8 xhci_compute_endpoint_interval(UsbSpeed speed,
     return as<u8>((val > 10u) ? 10u : val);
 }
 
+void xhci_compute_isoch_tbc_tlbpc(UsbSpeed speed,
+                                  u16 max_packet_size,
+                                  u8 max_burst,
+                                  u32 byte_len,
+                                  u8& out_tbc,
+                                  u8& out_tlbpc) noexcept {
+    const u32 mps = (max_packet_size > 0u) ? as<u32>(max_packet_size) : 1u;
+    const u32 total_pkts = (byte_len == 0u) ? 1u : ((byte_len + mps - 1u) / mps);
+    if (speed == UsbSpeed::Super || speed == UsbSpeed::SuperPlus) {
+        const u32 burst_pkts = as<u32>(max_burst) + 1u;
+        const u32 bursts = (total_pkts + burst_pkts - 1u) / burst_pkts;
+        const u32 tbc_raw = (bursts > 0u) ? (bursts - 1u) : 0u;
+        out_tbc = as<u8>((tbc_raw > 3u) ? 3u : tbc_raw);
+        const u32 rem = total_pkts % burst_pkts;
+        const u32 last_pkts = (rem == 0u) ? burst_pkts : rem;
+        const u32 clamped = (last_pkts > 16u) ? 16u : last_pkts;
+        out_tlbpc = as<u8>((clamped - 1u) & 0x0Fu);
+    } else {
+        out_tbc = 0u;
+        const u32 clamped = (total_pkts > 16u) ? 16u : total_pkts;
+        out_tlbpc = as<u8>((clamped - 1u) & 0x0Fu);
+    }
+}
+
 #if defined(KEEL_FREESTANDING)
 
 namespace {
@@ -1015,6 +1039,7 @@ Error XhciController::configure_endpoints(u8 slot_id, ArrayRef<XhciEndpointConfi
         const u32 max_burst = (s.speed == UsbSpeed::Super || s.speed == UsbSpeed::SuperPlus)
                                   ? as<u32>(ec.max_burst)
                                   : as<u32>(ec.extra_tx_per_uframe & 0x03u);
+        ep.max_burst = as<u8>(max_burst);
         const u32 esit = (ec.max_esit_payload > 0u)
                              ? ec.max_esit_payload
                              : as<u32>(ec.max_packet_size) * (max_burst + 1u);
@@ -1401,7 +1426,19 @@ Result<u64> XhciController::submit_async_transfer(u8 slot_id,
     const bool is_in = (ep_addr & 0x80u) != 0u;
     u32 ctrl = 0u;
     if (is_isoch) {
-        ctrl = make_trb_type(kTrbIsoch) | kTrbIocBit | (is_in ? kTrbIspBit : 0u);
+        u8 tbc = 0u;
+        u8 tlbpc = 0u;
+        xhci_compute_isoch_tbc_tlbpc(m_slots[slot_id].speed,
+                                     ep.max_packet_size,
+                                     ep.max_burst,
+                                     byte_len,
+                                     tbc,
+                                     tlbpc);
+        ctrl = make_trb_type(kTrbIsoch) |
+               kTrbIocBit |
+               (is_in ? kTrbIspBit : 0u) |
+               (as<u32>(tbc & 0x03u) << 7) |
+               (as<u32>(tlbpc & 0x0Fu) << 16);
         if (sia) {
             ctrl |= kTrbSiaBit;
         } else {

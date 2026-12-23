@@ -181,6 +181,7 @@ Result<UsbParsedConfig> parse_usb_configuration(ByteRef raw_cfg) noexcept {
                 ep.max_packet_size = as<u16>(wmps & 0x07FFu);
                 ep.extra_tx_per_uframe = as<u8>((wmps >> 11) & 0x03u);
                 ep.interval = p[6];
+                ep.synch_address = (dlen >= 9u) ? p[8] : u8{0u};
                 in_ep = true;
             } else {
                 in_ep = false;

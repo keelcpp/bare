@@ -54,6 +54,11 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/usb/usb_hid.cpp
     src/usb/usb_msc.cpp
     src/usb/usb_net.cpp
+    src/usb/usb_audio_card_registry.cpp
+    src/usb/cards/card_motu_m_series.cpp
+    src/usb/usb_audio_desc.cpp
+    src/usb/usb_audio_pcm.cpp
+    src/usb/usb_audio.cpp
 )
 
 if(NOT KEEL_BARE_FREESTANDING)
@@ -124,6 +129,7 @@ if(NOT KEEL_BARE_FREESTANDING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/user"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/video"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/usb"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/usb/cards"
             STANDALONE_HEADERS ${KEEL_BARE_BUILD_TESTS}
             TEST_NAME test_guidelines_headers
             WARNINGS ON
@@ -326,6 +332,13 @@ else()
         set(KEEL_FONT_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../font")
     endif()
 
+    set(KEEL_AUDIODEVICE_ROOT_DIR "")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/audiodevice/include/keel/audiodevice.h")
+        set(KEEL_AUDIODEVICE_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/audiodevice")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../audiodevice/include/keel/audiodevice.h")
+        set(KEEL_AUDIODEVICE_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../audiodevice")
+    endif()
+
     set(_KEEL_BARE_EXTRA_LIBS "")
     if(KEEL_NET_ROOT_DIR)
         set(_ECO_SOURCES
@@ -393,6 +406,17 @@ else()
                 "${KEEL_FONT_ROOT_DIR}/include"
             )
         endif()
+        if(KEEL_AUDIODEVICE_ROOT_DIR)
+            list(APPEND _ECO_SOURCES
+                src/pal/keel_audiodevice_pal.cpp
+                "${KEEL_AUDIODEVICE_ROOT_DIR}/src/audiodevice.cpp"
+                "${KEEL_AUDIODEVICE_ROOT_DIR}/src/backend_dummy.cpp"
+            )
+            list(APPEND _ECO_INCS
+                "${KEEL_AUDIODEVICE_ROOT_DIR}/include"
+                "${KEEL_AUDIODEVICE_ROOT_DIR}/src"
+            )
+        endif()
         add_library(keel_bare_ecosystem STATIC ${_ECO_SOURCES})
         target_compile_features(keel_bare_ecosystem PUBLIC cxx_std_20)
         target_include_directories(keel_bare_ecosystem PUBLIC ${_ECO_INCS})
@@ -411,6 +435,10 @@ else()
         endif()
         if(KEEL_FONT_ROOT_DIR)
             target_compile_definitions(keel_bare_ecosystem PUBLIC KEEL_BARE_HAS_KEEL_FONT=1)
+        endif()
+        if(KEEL_AUDIODEVICE_ROOT_DIR)
+            target_compile_definitions(keel_bare_ecosystem PRIVATE KEEL_AUDIODEVICE_HAS_USBAUDIO=1)
+            target_compile_definitions(keel_bare_ecosystem PUBLIC KEEL_BARE_HAS_KEEL_AUDIODEVICE=1)
         endif()
         set(_KEEL_BARE_EXTRA_LIBS keel_bare_ecosystem)
     endif()
@@ -549,7 +577,7 @@ else()
                 set(_AARCH64_VIRTIO_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_virtio.img")
                 set(_AARCH64_NVME_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_nvme.img")
                 set(_AARCH64_USB_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_usb.img")
-                set(_QEMU_ARGS "-M|virt|-cpu|cortex-a72|-smp|4|-m|1G|-display|none|-serial|stdio|-no-reboot|-device|ramfb|-device|virtio-rng-device|-drive|if=none,id=vdisk0,format=raw,file=${_AARCH64_VIRTIO_IMG}|-device|virtio-blk-device,drive=vdisk0|-drive|if=none,id=nvmedisk0,format=raw,file=${_AARCH64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-device|qemu-xhci,id=xhci0|-device|usb-hub,bus=xhci0.0,port=1|-device|usb-kbd,bus=xhci0.0,port=1.1|-device|usb-tablet,bus=xhci0.0,port=1.2|-drive|if=none,id=usbdisk0,format=raw,file=${_AARCH64_USB_IMG}|-device|usb-storage,bus=xhci0.0,port=2,drive=usbdisk0|-netdev|user,id=slirp0,restrict=on|-netdev|hubport,id=hp_slirp,hubid=0,netdev=slirp0|-netdev|hubport,id=hp0,hubid=0|-device|virtio-net-device,netdev=hp0,mac=52:54:00:12:34:56|-netdev|hubport,id=hp1,hubid=0|-device|e1000,netdev=hp1,mac=52:54:00:12:34:57|-netdev|hubport,id=hp2,hubid=0|-device|usb-net,bus=xhci0.0,port=3,netdev=hp2,mac=52:54:00:12:34:58|-semihosting-config|enable=on,target=native|-kernel|${_KERNEL_IMG}")
+                set(_QEMU_ARGS "-M|virt|-cpu|cortex-a72|-smp|4|-m|1G|-display|none|-serial|stdio|-no-reboot|-device|ramfb|-device|virtio-rng-device|-drive|if=none,id=vdisk0,format=raw,file=${_AARCH64_VIRTIO_IMG}|-device|virtio-blk-device,drive=vdisk0|-drive|if=none,id=nvmedisk0,format=raw,file=${_AARCH64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-device|qemu-xhci,id=xhci0,p2=8,p3=8|-device|usb-hub,bus=xhci0.0,port=1|-device|usb-kbd,bus=xhci0.0,port=1.1|-device|usb-tablet,bus=xhci0.0,port=1.2|-drive|if=none,id=usbdisk0,format=raw,file=${_AARCH64_USB_IMG}|-device|usb-storage,bus=xhci0.0,port=2,drive=usbdisk0|-audiodev|none,id=snd0|-device|usb-audio,bus=xhci0.0,port=4,audiodev=snd0,multi=on|-netdev|user,id=slirp0,restrict=on|-netdev|hubport,id=hp_slirp,hubid=0,netdev=slirp0|-netdev|hubport,id=hp0,hubid=0|-device|virtio-net-device,netdev=hp0,mac=52:54:00:12:34:56|-netdev|hubport,id=hp1,hubid=0|-device|e1000,netdev=hp1,mac=52:54:00:12:34:57|-netdev|hubport,id=hp2,hubid=0|-device|usb-net,bus=xhci0.0,port=3,netdev=hp2,mac=52:54:00:12:34:58|-semihosting-config|enable=on,target=native|-kernel|${_KERNEL_IMG}")
                 add_test(
                     NAME qemu_aarch64_selftest
                     COMMAND "${CMAKE_COMMAND}"
@@ -605,7 +633,7 @@ else()
                 set(_X64_VIRTIO_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_virtio.img")
                 set(_X64_NVME_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_nvme.img")
                 set(_X64_USB_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_usb.img")
-                set(_QEMU_ARGS "-machine|q35|-cpu|max|-smp|4|-m|256M|-display|none|-serial|stdio|-no-reboot|-device|isa-debug-exit,iobase=0xf4,iosize=0x04|-drive|if=pflash,format=raw,readonly=on,file=${_OVMF_CODE}|-drive|format=raw,file=fat:rw:${_ESP_DIR}|-drive|if=none,id=vdisk0,format=raw,file=${_X64_VIRTIO_IMG}|-device|virtio-blk-pci,drive=vdisk0,disable-legacy=on|-drive|if=none,id=nvmedisk0,format=raw,file=${_X64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-device|qemu-xhci,id=xhci0|-device|usb-hub,bus=xhci0.0,port=1|-device|usb-kbd,bus=xhci0.0,port=1.1|-device|usb-tablet,bus=xhci0.0,port=1.2|-drive|if=none,id=usbdisk0,format=raw,file=${_X64_USB_IMG}|-device|usb-storage,bus=xhci0.0,port=2,drive=usbdisk0|-netdev|user,id=slirp0,restrict=on|-netdev|hubport,id=hp_slirp,hubid=0,netdev=slirp0|-netdev|hubport,id=hp0,hubid=0|-device|virtio-net-pci,netdev=hp0,disable-legacy=on,mac=52:54:00:12:34:56|-netdev|hubport,id=hp1,hubid=0|-device|e1000,netdev=hp1,mac=52:54:00:12:34:57|-netdev|hubport,id=hp2,hubid=0|-device|usb-net,bus=xhci0.0,port=3,netdev=hp2,mac=52:54:00:12:34:58")
+                set(_QEMU_ARGS "-machine|q35|-cpu|max|-smp|4|-m|256M|-display|none|-serial|stdio|-no-reboot|-device|isa-debug-exit,iobase=0xf4,iosize=0x04|-drive|if=pflash,format=raw,readonly=on,file=${_OVMF_CODE}|-drive|format=raw,file=fat:rw:${_ESP_DIR}|-drive|if=none,id=vdisk0,format=raw,file=${_X64_VIRTIO_IMG}|-device|virtio-blk-pci,drive=vdisk0,disable-legacy=on|-drive|if=none,id=nvmedisk0,format=raw,file=${_X64_NVME_IMG}|-device|nvme,serial=KEELNVME0,drive=nvmedisk0|-device|qemu-xhci,id=xhci0,p2=8,p3=8|-device|usb-hub,bus=xhci0.0,port=1|-device|usb-kbd,bus=xhci0.0,port=1.1|-device|usb-tablet,bus=xhci0.0,port=1.2|-drive|if=none,id=usbdisk0,format=raw,file=${_X64_USB_IMG}|-device|usb-storage,bus=xhci0.0,port=2,drive=usbdisk0|-audiodev|none,id=snd0|-device|usb-audio,bus=xhci0.0,port=4,audiodev=snd0,multi=on|-netdev|user,id=slirp0,restrict=on|-netdev|hubport,id=hp_slirp,hubid=0,netdev=slirp0|-netdev|hubport,id=hp0,hubid=0|-device|virtio-net-pci,netdev=hp0,disable-legacy=on,mac=52:54:00:12:34:56|-netdev|hubport,id=hp1,hubid=0|-device|e1000,netdev=hp1,mac=52:54:00:12:34:57|-netdev|hubport,id=hp2,hubid=0|-device|usb-net,bus=xhci0.0,port=3,netdev=hp2,mac=52:54:00:12:34:58")
                 add_test(
                     NAME qemu_x86_64_uefi_selftest
                     COMMAND "${CMAKE_COMMAND}"

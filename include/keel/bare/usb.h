@@ -79,6 +79,7 @@ struct UsbEndpointInfo {
     u8 extra_tx_per_uframe = 0u; // HS transactions per microframe minus 1 (bits [12:11])
     u8 max_burst = 0u;        // SS Companion bMaxBurst
     u8 interval = 0u;         // Descriptor bInterval
+    u8 synch_address = 0u;    // UAC 1.0 9-byte Endpoint bSynchAddress (0 if absent)
     u32 ss_bytes_per_interval = 0u;
     u32 cs_offset = 0u;       // Offset inside raw config descriptor for class-specific 0x25 descriptors
     u32 cs_length = 0u;

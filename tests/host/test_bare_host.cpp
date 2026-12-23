@@ -10,6 +10,8 @@
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/ramfb.h"
 #include "keel/bare/usb.h"
+#include "keel/bare/usb_audio.h"
+#include "keel/bare/usb_audio_card.h"
 #include "keel/bare/usb_hid.h"
 #include "keel/bare/usb_msc.h"
 #include "keel/bare/usb_net.h"
@@ -996,6 +998,382 @@ void test_m6_host_subsystems(keel::bare::tests::TestStats& st) {
     keel::println("[PASS] M6.1 Host subsystems (ramfb/fw_cfg, KeelMono TTF + keel::font, FramebufferConsole, xHCI, USB/HID/MSC/CDC-ECM)");
 }
 
+keel::Array<keel::u8> build_synthetic_motu_m4_uac2_config() {
+    using namespace keel;
+    Array<u8> c;
+    auto push_b = [&](u8 v) { c.push_back(v); };
+    auto push_w = [&](u16 v) {
+        c.push_back(as<u8>(v & 0xFFu));
+        c.push_back(as<u8>((v >> 8) & 0xFFu));
+    };
+    auto push_d = [&](u32 v) { push_le32(c, v); };
+
+    // Configuration descriptor (total length patched at end).
+    push_b(9u); push_b(0x02u); push_w(0u); push_b(3u); push_b(1u); push_b(0u); push_b(0x80u); push_b(250u);
+
+    // IAD: Audio Function (ifaces 0..2, UAC 2.0)
+    push_b(8u); push_b(0x0Bu); push_b(0u); push_b(3u); push_b(0x01u); push_b(0x00u); push_b(0x20u); push_b(0u);
+
+    // Interface 0 Alt 0: AudioControl (UAC 2.0)
+    push_b(9u); push_b(0x04u); push_b(0u); push_b(0u); push_b(0u); push_b(0x01u); push_b(0x01u); push_b(0x20u); push_b(0u);
+    // CS AC HEADER (9B)
+    const usize hdr_pos = c.size();
+    push_b(9u); push_b(0x24u); push_b(0x01u); push_w(0x0200u); push_b(0x08u); push_w(0u); push_b(0u);
+    const usize ac_body_start = c.size();
+    // CLOCK_SOURCE id=41 (8B)
+    push_b(8u); push_b(0x24u); push_b(0x0Au); push_b(41u); push_b(0x01u); push_b(0x07u); push_b(0u); push_b(0u);
+    // INPUT_TERMINAL id=1 (USB Streaming OUT -> 4ch, clock 41) (17B)
+    push_b(17u); push_b(0x24u); push_b(0x02u); push_b(1u); push_w(0x0101u); push_b(0u); push_b(41u);
+    push_b(4u); push_d(0x0Fu); push_b(0u); push_w(0u); push_b(0u);
+    // OUTPUT_TERMINAL id=2 (USB Streaming IN <- 6ch, clock 41) (12B)
+    push_b(12u); push_b(0x24u); push_b(0x03u); push_b(2u); push_w(0x0101u); push_b(0u); push_b(10u);
+    push_b(41u); push_w(0u); push_b(0u);
+    // INPUT_TERMINAL id=10 (Mic/Line/Loopback 6ch, clock 41) (17B)
+    push_b(17u); push_b(0x24u); push_b(0x02u); push_b(10u); push_w(0x0201u); push_b(0u); push_b(41u);
+    push_b(6u); push_d(0x3Fu); push_b(0u); push_w(0u); push_b(0u);
+    // FEATURE_UNIT id=11 (master mute + vol) (10B)
+    push_b(10u); push_b(0x24u); push_b(0x06u); push_b(11u); push_b(1u);
+    push_d(0x0Fu); push_b(0u);
+    const u16 ac_total = as<u16>(9u + (c.size() - ac_body_start));
+    write_le16_at(c.data() + hdr_pos + 6u, ac_total);
+
+    // Interface 1 Alt 0: Playback zero-bw
+    push_b(9u); push_b(0x04u); push_b(1u); push_b(0u); push_b(0u); push_b(0x01u); push_b(0x02u); push_b(0x20u); push_b(0u);
+    // Interface 1 Alt 1: Playback 4ch S24-in-I32 Async OUT EP 0x01
+    push_b(9u); push_b(0x04u); push_b(1u); push_b(1u); push_b(1u); push_b(0x01u); push_b(0x02u); push_b(0x20u); push_b(0u);
+    // AS_GENERAL (16B): link=1, format_type=1, bmFormats=PCM(1), bNrChannels=4
+    push_b(16u); push_b(0x24u); push_b(0x01u); push_b(1u); push_b(0u); push_b(1u); push_d(1u);
+    push_b(4u); push_d(0x0Fu); push_b(0u);
+    // FORMAT_TYPE I (6B): subslot=4, bitRes=24
+    push_b(6u); push_b(0x24u); push_b(0x02u); push_b(1u); push_b(4u); push_b(24u);
+    // Endpoint 0x01 OUT Isoch Async (bmAttr = 0x05)
+    push_b(7u); push_b(0x05u); push_b(0x01u); push_b(0x05u); push_w(512u); push_b(1u);
+
+    // Interface 2 Alt 0: Capture zero-bw
+    push_b(9u); push_b(0x04u); push_b(2u); push_b(0u); push_b(0u); push_b(0x01u); push_b(0x02u); push_b(0x20u); push_b(0u);
+    // Interface 2 Alt 1: Capture 6ch S24-in-I32 Async IN EP 0x82
+    push_b(9u); push_b(0x04u); push_b(2u); push_b(1u); push_b(1u); push_b(0x01u); push_b(0x02u); push_b(0x20u); push_b(0u);
+    // AS_GENERAL (16B): link=2, format_type=1, bmFormats=PCM(1), bNrChannels=6
+    push_b(16u); push_b(0x24u); push_b(0x01u); push_b(2u); push_b(0u); push_b(1u); push_d(1u);
+    push_b(6u); push_d(0x3Fu); push_b(0u);
+    // FORMAT_TYPE I (6B): subslot=4, bitRes=24
+    push_b(6u); push_b(0x24u); push_b(0x02u); push_b(1u); push_b(4u); push_b(24u);
+    // Endpoint 0x82 IN Isoch Async (bmAttr = 0x05)
+    push_b(7u); push_b(0x05u); push_b(0x82u); push_b(0x05u); push_w(768u); push_b(1u);
+
+    write_le16_at(c.data() + 2u, as<u16>(c.size()));
+    return c;
+}
+
+keel::Array<keel::u8> build_synthetic_uac1_config() {
+    using namespace keel;
+    Array<u8> c;
+    auto push_b = [&](u8 v) { c.push_back(v); };
+    auto push_w = [&](u16 v) {
+        c.push_back(as<u8>(v & 0xFFu));
+        c.push_back(as<u8>((v >> 8) & 0xFFu));
+    };
+    auto push_24 = [&](u32 v) {
+        c.push_back(as<u8>(v & 0xFFu));
+        c.push_back(as<u8>((v >> 8) & 0xFFu));
+        c.push_back(as<u8>((v >> 16) & 0xFFu));
+    };
+
+    push_b(9u); push_b(0x02u); push_w(0u); push_b(2u); push_b(1u); push_b(0u); push_b(0x80u); push_b(100u);
+    // Interface 0: AC (UAC 1.0)
+    push_b(9u); push_b(0x04u); push_b(0u); push_b(0u); push_b(0u); push_b(0x01u); push_b(0x01u); push_b(0x00u); push_b(0u);
+    // AC HEADER (9B)
+    push_b(9u); push_b(0x24u); push_b(0x01u); push_w(0x0100u); push_w(21u); push_b(1u); push_b(1u);
+    // INPUT_TERMINAL id=1 (12B)
+    push_b(12u); push_b(0x24u); push_b(0x02u); push_b(1u); push_w(0x0101u); push_b(0u);
+    push_b(2u); push_w(0x0003u); push_b(0u); push_b(0u);
+
+    // Interface 1 Alt 0: zero-bw
+    push_b(9u); push_b(0x04u); push_b(1u); push_b(0u); push_b(0u); push_b(0x01u); push_b(0x02u); push_b(0x00u); push_b(0u);
+    // Interface 1 Alt 1: Stereo S16LE Async OUT with 9-byte bSynchAddress=0x83
+    push_b(9u); push_b(0x04u); push_b(1u); push_b(1u); push_b(1u); push_b(0x01u); push_b(0x02u); push_b(0x00u); push_b(0u);
+    // AS_GENERAL (7B): link=1, delay=1, wFormatTag=PCM(1)
+    push_b(7u); push_b(0x24u); push_b(0x01u); push_b(1u); push_b(1u); push_w(0x0001u);
+    // FORMAT_TYPE I (14B): 2ch, 2B subslot, 16b res, 2 discrete rates (44100, 48000)
+    push_b(14u); push_b(0x24u); push_b(0x02u); push_b(1u); push_b(2u); push_b(2u); push_b(16u);
+    push_b(2u); push_24(44100u); push_24(48000u);
+    // 9-byte Endpoint 0x01 OUT Async with bSynchAddress = 0x83
+    push_b(9u); push_b(0x05u); push_b(0x01u); push_b(0x05u); push_w(200u); push_b(1u); push_b(0u); push_b(0x83u);
+    // CS Endpoint EP_GENERAL (7B): freq control bit 0 set
+    push_b(7u); push_b(0x25u); push_b(0x01u); push_b(0x01u); push_b(0u); push_w(0u);
+
+    write_le16_at(c.data() + 2u, as<u16>(c.size()));
+    return c;
+}
+
+void test_m6_2_usb_audio_host(keel::bare::tests::TestStats& st) {
+    using namespace keel;
+    using namespace keel::bare;
+
+    // 1. xHCI 1.2 Isochronous TRB TBC / TLBPC helper.
+    {
+        u8 tbc = 9u, tlbpc = 9u;
+        xhci_compute_isoch_tbc_tlbpc(UsbSpeed::High, 1024u, 0u, 144u, tbc, tlbpc);
+        st.check(tbc == 0u && tlbpc == 0u, "xhci.isoch_hs_1pkt");
+        xhci_compute_isoch_tbc_tlbpc(UsbSpeed::High, 1024u, 2u, 2500u, tbc, tlbpc);
+        st.check(tbc == 0u && tlbpc == 2u, "xhci.isoch_hs_3pkt");
+        xhci_compute_isoch_tbc_tlbpc(UsbSpeed::Super, 1024u, 1u, 3072u, tbc, tlbpc);
+        st.check(tbc == 1u && tlbpc == 0u, "xhci.isoch_ss_multiburst");
+    }
+
+    // 2. MOTU M4 (07fd:0008 Rev 1 & 07fd:000b Rev 2) card profile + UAC 2.0 topology.
+    {
+        Array<u8> raw_cfg = build_synthetic_motu_m4_uac2_config();
+        auto parsed_r = parse_usb_configuration(raw_cfg.as_ref());
+        st.check(parsed_r.is_ok(), "uac2.motu_raw_cfg_parse");
+        if (parsed_r.is_ok()) {
+            const u16 pids[2] = {0x0008u, 0x000Bu};
+            for (usize pi = 0u; pi < 2u; ++pi) {
+                UsbDeviceRecord dev{};
+                dev.speed = UsbSpeed::High;
+                dev.dev_desc.vendor_id = 0x07FDu;
+                dev.dev_desc.product_id = pids[pi];
+                dev.dev_desc.bcd_device = 0x0200u;
+                dev.active_config = parsed_r.value();
+                dev.raw_config_bytes = raw_cfg.clone();
+
+                st.check(is_usb_audio_device(dev), "uac2.motu_detected");
+                const UsbAudioCardProfile* prof = find_usb_audio_card_profile(dev);
+                st.check(prof != nullptr && prof->profile_name == "MOTU M-Series (M2/M4/M6)",
+                         "uac2.motu_profile_match");
+                UsbAudioQuirkFlags q{};
+                if (prof && prof->configure_quirks) {
+                    prof->configure_quirks(dev, q);
+                }
+                const u32 expected_delay = (pids[pi] == 0x000Bu) ? 1000u : 500u;
+                st.check(q.force_implicit_feedback && q.keep_capture_alive_for_playback &&
+                             q.ctl_msg_delay_us == expected_delay && q.clock_valid_timeout_ms == 2000u,
+                         "uac2.motu_quirks");
+
+                auto topo_r = parse_usb_audio_topology(dev);
+                st.check(topo_r.is_ok(), "uac2.motu_topo_parse");
+                if (topo_r.is_ok()) {
+                    const UsbAudioTopology& topo = topo_r.value();
+                    st.check(topo.version == UsbAudioVersion::Uac2 &&
+                                 topo.max_channels(false) == 4u &&
+                                 topo.max_channels(true) == 6u,
+                             "uac2.motu_channels_4out_6in");
+                    bool out_implicit_ok = false;
+                    for (usize i = 0u; i < topo.format_count; ++i) {
+                        if (!topo.formats[i].is_input) {
+                            out_implicit_ok =
+                                (topo.formats[i].format == UsbAudioPcmFormat::S24In32Le) &&
+                                (topo.formats[i].sync_mode == UsbAudioSyncMode::AsyncImplicitFb) &&
+                                (topo.formats[i].fb_ep_addr == 0x82u) &&
+                                (topo.formats[i].clock_id == 41u) &&
+                                topo.formats[i].supports_rate(192000u);
+                        }
+                    }
+                    st.check(out_implicit_ok, "uac2.motu_implicit_fb_s24in32");
+                }
+
+                if (prof && prof->channel_name) {
+                    st.check(prof->channel_name(dev, true, 0u, 6u) == "Mic/Line/Inst 1" &&
+                                 prof->channel_name(dev, true, 2u, 6u) == "Line In 3" &&
+                                 prof->channel_name(dev, true, 4u, 6u) == "Loopback 1 (L)" &&
+                                 prof->channel_name(dev, false, 0u, 4u) == "Monitor Out 1 (L)",
+                             "uac2.motu_m4_channel_names");
+                    st.check(prof->channel_name(dev, true, 3u, 8u) == "Mic/Line/Inst 4" &&
+                                 prof->channel_name(dev, true, 5u, 8u) == "Line In 6" &&
+                                 prof->channel_name(dev, true, 7u, 8u) == "Loopback 2 (R)",
+                             "uac2.motu_m6_channel_names");
+                }
+            }
+        }
+    }
+
+    // 2b. UAC 2.0 descriptor with bInterfaceProtocol=0x00 (inferred from bcdADC=0x0200)
+    //     and AS_GENERAL.bNrChannels=0 inherited via OUTPUT_TERMINAL -> FEATURE_UNIT -> INPUT_TERMINAL.
+    {
+        Array<u8> c;
+        auto push_b = [&](u8 v) { c.push_back(v); };
+        auto push_w = [&](u16 v) {
+            c.push_back(as<u8>(v & 0xFFu));
+            c.push_back(as<u8>((v >> 8) & 0xFFu));
+        };
+        auto push_d = [&](u32 v) { push_le32(c, v); };
+
+        push_b(9u); push_b(0x02u); push_w(0u); push_b(2u); push_b(1u); push_b(0u); push_b(0x80u); push_b(100u);
+        // AC interface with bInterfaceProtocol = 0x00!
+        push_b(9u); push_b(0x04u); push_b(0u); push_b(0u); push_b(0u); push_b(0x01u); push_b(0x01u); push_b(0x00u); push_b(0u);
+        // CS AC HEADER with bcdADC = 0x0200
+        push_b(9u); push_b(0x24u); push_b(0x01u); push_w(0x0200u); push_b(0x08u); push_w(56u); push_b(0u);
+        // CLOCK_SOURCE id=41
+        push_b(8u); push_b(0x24u); push_b(0x0Au); push_b(41u); push_b(0x01u); push_b(0x07u); push_b(0u); push_b(0u);
+        // INPUT_TERMINAL id=10 (6ch, clock 41)
+        push_b(17u); push_b(0x24u); push_b(0x02u); push_b(10u); push_w(0x0201u); push_b(0u); push_b(41u);
+        push_b(6u); push_d(0x3Fu); push_b(0u); push_w(0u); push_b(0u);
+        // FEATURE_UNIT id=11 (source=10)
+        push_b(10u); push_b(0x24u); push_b(0x06u); push_b(11u); push_b(10u);
+        push_d(0x0Fu); push_b(0u);
+        // OUTPUT_TERMINAL id=2 (source=11, clock 41)
+        push_b(12u); push_b(0x24u); push_b(0x03u); push_b(2u); push_w(0x0101u); push_b(0u); push_b(11u);
+        push_b(41u); push_w(0u); push_b(0u);
+
+        // AS interface alt 0 & alt 1 (bInterfaceProtocol = 0x00, AS_GENERAL.bNrChannels = 0)
+        push_b(9u); push_b(0x04u); push_b(1u); push_b(0u); push_b(0u); push_b(0x01u); push_b(0x02u); push_b(0x00u); push_b(0u);
+        push_b(9u); push_b(0x04u); push_b(1u); push_b(1u); push_b(1u); push_b(0x01u); push_b(0x02u); push_b(0x00u); push_b(0u);
+        push_b(16u); push_b(0x24u); push_b(0x01u); push_b(2u); push_b(0u); push_b(1u); push_d(1u);
+        push_b(0u); push_d(0u); push_b(0u);
+        push_b(6u); push_b(0x24u); push_b(0x02u); push_b(1u); push_b(4u); push_b(24u);
+        push_b(7u); push_b(0x05u); push_b(0x82u); push_b(0x05u); push_w(768u); push_b(1u);
+        write_le16_at(c.data() + 2u, as<u16>(c.size()));
+
+        auto parsed_r = parse_usb_configuration(c.as_ref());
+        st.check(parsed_r.is_ok(), "uac2.proto0_cfg_parse");
+        if (parsed_r.is_ok()) {
+            UsbDeviceRecord dev{};
+            dev.speed = UsbSpeed::High;
+            dev.dev_desc.vendor_id = 0x2222u;
+            dev.dev_desc.product_id = 0x3333u;
+            dev.active_config = parsed_r.value();
+            dev.raw_config_bytes = c.clone();
+            auto topo_r = parse_usb_audio_topology(dev);
+            st.check(topo_r.is_ok() && topo_r.value().version == UsbAudioVersion::Uac2 &&
+                         topo_r.value().clock_count == 1u &&
+                         topo_r.value().max_channels(true) == 6u,
+                     "uac2.proto0_and_term_chain_channels");
+        }
+    }
+
+    // 3. Generic UAC 1.0 device (zero card profile required, 9-byte bSynchAddress).
+    {
+        Array<u8> raw_cfg = build_synthetic_uac1_config();
+        auto parsed_r = parse_usb_configuration(raw_cfg.as_ref());
+        st.check(parsed_r.is_ok(), "uac1.generic_cfg_parse");
+        if (parsed_r.is_ok()) {
+            UsbDeviceRecord dev{};
+            dev.speed = UsbSpeed::Full;
+            dev.dev_desc.vendor_id = 0x1234u;
+            dev.dev_desc.product_id = 0x5678u;
+            dev.active_config = parsed_r.value();
+            dev.raw_config_bytes = raw_cfg.clone();
+
+            st.check(find_usb_audio_card_profile(dev) == nullptr, "uac1.no_card_profile");
+            st.check(is_usb_audio_device(dev), "uac1.generic_detected");
+            auto topo_r = parse_usb_audio_topology(dev);
+            st.check(topo_r.is_ok(), "uac1.generic_topo_parse");
+            if (topo_r.is_ok()) {
+                const UsbAudioTopology& topo = topo_r.value();
+                st.check(topo.version == UsbAudioVersion::Uac1 && topo.format_count == 1u &&
+                             topo.formats[0].format == UsbAudioPcmFormat::S16Le &&
+                             topo.formats[0].channels == 2u &&
+                             topo.formats[0].sync_mode == UsbAudioSyncMode::AsyncExplicitFb &&
+                             topo.formats[0].fb_ep_addr == 0x83u &&
+                             topo.formats[0].ep_supports_pitch_or_freq_ctrl &&
+                             topo.formats[0].supports_rate(44100u) &&
+                             topo.formats[0].supports_rate(48000u),
+                         "uac1.generic_synch_addr_and_rates");
+            }
+        }
+    }
+
+    // 4. UsbAudioPacketizer exact 1-second frame sums + explicit feedback decoding/clamping.
+    {
+        const u32 rates[4] = {44100u, 48000u, 96000u, 192000u};
+        for (u32 rate : rates) {
+            UsbAudioPacketizer p_hs;
+            const u32 pps_hs = usb_audio_packets_per_sec(UsbSpeed::High, 1u, UsbAudioVersion::Uac2);
+            p_hs.configure(rate, pps_hs, 64u);
+            u32 sum_hs = 0u;
+            for (u32 i = 0u; i < pps_hs; ++i) sum_hs += p_hs.next_packet_frames();
+            st.check(pps_hs == 8000u && sum_hs == rate, "uac.packetizer_hs_exact_1s");
+
+            UsbAudioPacketizer p_fs;
+            const u32 pps_fs = usb_audio_packets_per_sec(UsbSpeed::Full, 1u, UsbAudioVersion::Uac1);
+            p_fs.configure(rate, pps_fs, 256u);
+            u32 sum_fs = 0u;
+            for (u32 i = 0u; i < pps_fs; ++i) sum_fs += p_fs.next_packet_frames();
+            st.check(pps_fs == 1000u && sum_fs == rate, "uac.packetizer_fs_exact_1s");
+        }
+
+        // Full-Speed 10.14 LE: 48.000 = 48 << 14 = 0x0C0000 -> Q16.16 = 0x00300000.
+        const u8 fb_fs[3] = {0x00u, 0x00u, 0x0Cu};
+        st.check(decode_usb_feedback_q16(ByteRef(fb_fs, 3u), UsbSpeed::Full) == (48u << 16),
+                 "uac.fb_decode_fs_10_14");
+        // High-Speed 16.16 LE: 6.5 frames = 0x00068000.
+        const u8 fb_hs[4] = {0x00u, 0x80u, 0x06u, 0x00u};
+        st.check(decode_usb_feedback_q16(ByteRef(fb_hs, 4u), UsbSpeed::High) == 0x00068000u,
+                 "uac.fb_decode_hs_16_16");
+        // UAC 2.0 Full-Speed 4-byte 16.16 LE feedback packet.
+        st.check(decode_usb_feedback_q16(ByteRef(fb_hs, 4u), UsbSpeed::Full) == 0x00068000u,
+                 "uac.fb_decode_fs_uac2_16_16");
+
+        // Clamping corrupt feedback values.
+        UsbAudioPacketizer p_fb;
+        p_fb.configure(48000u, 8000u, 16u);
+        p_fb.set_explicit_feedback_q16(100u << 16); // Wildly oversized
+        st.check(p_fb.next_packet_frames() <= 7u, "uac.fb_clamp_upper");
+    }
+
+    // 5. Bit-exact PCM pack/unpack round-trips (S16Le, S24Le3, S24In32Le MSB-aligned, S32Le, F32Le)
+    //    with multichannel first_channel offset.
+    {
+        constexpr u32 kFrames = 8u;
+        constexpr u32 kUserCh = 2u;
+        constexpr u32 kHwCh = 4u;
+        constexpr u32 kFirstCh = 2u;
+        f32 src0[kFrames] = {0.0f, 0.25f, -0.5f, 0.75f, -0.9f, 0.5f, -0.25f, 0.125f};
+        f32 src1[kFrames] = {-0.125f, 0.5f, -0.75f, 0.25f, 0.0f, -0.9f, 0.75f, -0.5f};
+        const f32* src_ptrs[kUserCh] = {src0, src1};
+
+        const UsbAudioPcmFormat fmts[5] = {
+            UsbAudioPcmFormat::S16Le,
+            UsbAudioPcmFormat::S24Le3,
+            UsbAudioPcmFormat::S24In32Le,
+            UsbAudioPcmFormat::S32Le,
+            UsbAudioPcmFormat::F32Le,
+        };
+        const f32 tols[5] = {1.0e-4f, 1.0e-6f, 1.0e-6f, 1.0e-7f, 1.0e-7f};
+
+        for (usize fi = 0u; fi < 5u; ++fi) {
+            const UsbAudioPcmFormat fmt = fmts[fi];
+            const usize sub = as<usize>(usb_audio_subslot_bytes(fmt));
+            Array<u8> wire;
+            wire.resize(kFrames * kHwCh * sub, u8{0xFF});
+            usb_audio_pack_from_f32_planar(
+                src_ptrs, kUserCh, kFirstCh, kHwCh, kFrames, fmt, wire.as_mut_ref()
+            );
+
+            // Unused lower HW channels (0, 1) must be zeroed.
+            bool zeros_ok = true;
+            for (usize b = 0u; b < kFirstCh * sub; ++b) {
+                if (wire[b] != 0u) zeros_ok = false;
+            }
+            // S24In32Le must keep LSB byte zeroed.
+            if (fmt == UsbAudioPcmFormat::S24In32Le) {
+                for (u32 f = 0u; f < kFrames; ++f) {
+                    const usize off = (as<usize>(f) * kHwCh + kFirstCh) * 4u;
+                    if (wire[off] != 0u) zeros_ok = false;
+                }
+            }
+            st.check(zeros_ok, "uac.pcm_offset_and_lsb_zero");
+
+            f32 dst0[kFrames]{};
+            f32 dst1[kFrames]{};
+            f32* dst_ptrs[kUserCh] = {dst0, dst1};
+            usb_audio_unpack_to_f32_planar(
+                wire.as_ref(), fmt, kHwCh, kFirstCh, kUserCh, kFrames, dst_ptrs
+            );
+            bool rt_ok = true;
+            for (u32 f = 0u; f < kFrames; ++f) {
+                if (keel::abs(dst0[f] - src0[f]) > tols[fi] ||
+                    keel::abs(dst1[f] - src1[f]) > tols[fi]) {
+                    rt_ok = false;
+                }
+            }
+            st.check(rt_ok, "uac.pcm_roundtrip_f32");
+        }
+    }
+
+    keel::println("[PASS] M6.2 Host subsystems (xHCI TBC/TLBPC, MOTU M4 card profile, generic UAC1/UAC2, packetizer, S24In32Le PCM)");
+}
+
 } // namespace
 
 int main() {
@@ -1025,5 +1403,6 @@ int main() {
     test_synthetic_acpi(extra);
     test_m5_host_subsystems(extra);
     test_m6_host_subsystems(extra);
+    test_m6_2_usb_audio_host(extra);
     return (base_rc == 0 && extra.failed == 0u) ? 0 : 1;
 }

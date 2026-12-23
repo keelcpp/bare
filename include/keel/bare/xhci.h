@@ -69,6 +69,8 @@ inline constexpr u8 kTrbEventPortStatus = 34u;
 inline constexpr u8 kXhciCcSuccess = 1u;
 inline constexpr u8 kXhciCcStall = 6u;
 inline constexpr u8 kXhciCcShortPacket = 13u;
+inline constexpr u8 kXhciCcRingUnderrun = 14u;
+inline constexpr u8 kXhciCcRingOverrun = 15u;
 inline constexpr u8 kXhciCcContextStateError = 19u;
 inline constexpr u8 kXhciCcMissedService = 23u;
 
@@ -101,6 +103,14 @@ struct XhciRingState {
 [[nodiscard]] u8 xhci_compute_endpoint_interval(UsbSpeed speed,
                                                 UsbEndpointType ep_type,
                                                 u8 desc_binterval) noexcept;
+
+// Computes xHCI 1.2 Isochronous TRB DW3 TBC (bits [8:7]) and TLBPC (bits [19:16]) per §4.11.2.5.1.
+void xhci_compute_isoch_tbc_tlbpc(UsbSpeed speed,
+                                  u16 max_packet_size,
+                                  u8 max_burst,
+                                  u32 byte_len,
+                                  u8& out_tbc,
+                                  u8& out_tlbpc) noexcept;
 
 // Dynamic context offset helpers honoring HCCPARAMS1.CSZ (32-byte vs 64-byte contexts).
 [[nodiscard]] inline u32* xhci_input_ctx_ptr(u8* base, usize ctx_size, u32 index) noexcept {
@@ -228,6 +238,7 @@ private:
         bool configured = false;
         UsbEndpointType type = UsbEndpointType::Control;
         u16 max_packet_size = 0u;
+        u8 max_burst = 0u;
         DmaBuffer ring_dma{};
         XhciRingState ring{};
         Array<CompletionEntry> ev_fifo{}; // Lazily sized to kEventQueueCap when configured

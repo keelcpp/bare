@@ -134,7 +134,36 @@ void* heap_alloc_locked(usize size, usize align) noexcept {
     return nullptr;
 }
 
+struct NoAllocSlot {
+    usize owner = 0u;
+    u32 depth = 0u;
+    u32 violations = 0u;
+};
+
+constexpr usize kMaxNoAllocSlots = 64u;
+constinit IrqSpinLock g_no_alloc_lock{};
+constinit NoAllocSlot g_no_alloc_slots[kMaxNoAllocSlots]{};
+
+[[nodiscard]] usize current_no_alloc_owner() noexcept {
+    if (void* slot_key = bare::detail::sched_current_thread_scratch_slots()) {
+        return reinterpret_cast<usize>(slot_key);
+    }
+    return as<usize>(current_cpu_id()) + 1u;
+}
+
+void record_no_alloc_violation() noexcept {
+    IrqSpinLockGuard guard(g_no_alloc_lock);
+    const usize owner = current_no_alloc_owner();
+    for (usize i = 0u; i < kMaxNoAllocSlots; ++i) {
+        if (g_no_alloc_slots[i].owner == owner && g_no_alloc_slots[i].depth > 0u) {
+            ++g_no_alloc_slots[i].violations;
+            return;
+        }
+    }
+}
+
 void* heap_alloc_impl(void*, usize size, usize align) noexcept {
+    record_no_alloc_violation();
     IrqSpinLockGuard guard(g_heap_lock);
     return heap_alloc_locked(size, align);
 }
@@ -156,6 +185,9 @@ void heap_free_impl(void*, void* ptr, usize /*size*/, usize /*align*/) noexcept 
 }
 
 void* heap_realloc_impl(void*, void* ptr, usize old_size, usize new_size, usize align) noexcept {
+    if (new_size > 0u) {
+        record_no_alloc_violation();
+    }
     IrqSpinLockGuard guard(g_heap_lock);
     if (!ptr) return heap_alloc_locked(new_size, align);
     if (new_size == 0u) {
@@ -588,6 +620,68 @@ ArenaTemp get_scratch(const Allocator* conflict_alloc) noexcept {
 u32 capture_stack_trace(MutArrayRef<void*>, u32) noexcept { return 0u; }
 StackTrace capture_stack_trace(u32) noexcept { return StackTrace{}; }
 void format_stack_trace(ArrayRef<void* const>, FunctionRef<void(StringRef)>) noexcept {}
+
+NoAllocScope::NoAllocScope(bool enabled) noexcept : m_enabled(enabled) {
+    if (!m_enabled) return;
+    bare::IrqSpinLockGuard guard(bare::g_no_alloc_lock);
+    const usize owner = bare::current_no_alloc_owner();
+    usize free_idx = bare::kMaxNoAllocSlots;
+    for (usize i = 0u; i < bare::kMaxNoAllocSlots; ++i) {
+        if (bare::g_no_alloc_slots[i].owner == owner) {
+            m_start_violations = bare::g_no_alloc_slots[i].violations;
+            ++bare::g_no_alloc_slots[i].depth;
+            return;
+        }
+        if (free_idx == bare::kMaxNoAllocSlots && bare::g_no_alloc_slots[i].depth == 0u) {
+            free_idx = i;
+        }
+    }
+    if (free_idx < bare::kMaxNoAllocSlots) {
+        bare::g_no_alloc_slots[free_idx] = bare::NoAllocSlot{owner, 1u, 0u};
+        m_start_violations = 0u;
+    } else {
+        m_enabled = false;
+    }
+}
+
+NoAllocScope::~NoAllocScope() noexcept {
+    if (!m_enabled) return;
+    bare::IrqSpinLockGuard guard(bare::g_no_alloc_lock);
+    const usize owner = bare::current_no_alloc_owner();
+    for (usize i = 0u; i < bare::kMaxNoAllocSlots; ++i) {
+        if (bare::g_no_alloc_slots[i].owner == owner && bare::g_no_alloc_slots[i].depth > 0u) {
+            --bare::g_no_alloc_slots[i].depth;
+            if (bare::g_no_alloc_slots[i].depth == 0u) {
+                bare::g_no_alloc_slots[i].owner = 0u;
+                bare::g_no_alloc_slots[i].violations = 0u;
+            }
+            return;
+        }
+    }
+}
+
+bool NoAllocScope::is_active() noexcept {
+    bare::IrqSpinLockGuard guard(bare::g_no_alloc_lock);
+    const usize owner = bare::current_no_alloc_owner();
+    for (usize i = 0u; i < bare::kMaxNoAllocSlots; ++i) {
+        if (bare::g_no_alloc_slots[i].owner == owner && bare::g_no_alloc_slots[i].depth > 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+u32 NoAllocScope::violations() const noexcept {
+    if (!m_enabled) return 0u;
+    bare::IrqSpinLockGuard guard(bare::g_no_alloc_lock);
+    const usize owner = bare::current_no_alloc_owner();
+    for (usize i = 0u; i < bare::kMaxNoAllocSlots; ++i) {
+        if (bare::g_no_alloc_slots[i].owner == owner && bare::g_no_alloc_slots[i].depth > 0u) {
+            return bare::g_no_alloc_slots[i].violations - m_start_violations;
+        }
+    }
+    return 0u;
+}
 
 Result<usize> stdin_read(MutByteRef) noexcept { return Error{ErrorCode::NotSupported, 0}; }
 void stdout_write(StringRef str) noexcept {
