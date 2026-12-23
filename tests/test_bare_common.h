@@ -40,6 +40,10 @@
 #if defined(KEEL_FREESTANDING) && defined(KEEL_BARE_HAS_KEEL_NET)
 #include "keel/net.h"
 #endif
+#if defined(KEEL_FREESTANDING) && defined(KEEL_BARE_HAS_KEEL_CRYPTO) && defined(KEEL_BARE_HAS_KEEL_HTTP)
+#include "keel/crypto.h"
+#include "keel/http.h"
+#endif
 #if defined(KEEL_FREESTANDING) && defined(KEEL_BARE_HAS_KEEL_FTP)
 #include "keel/ftp.h"
 #endif
@@ -2638,6 +2642,162 @@ inline void test_hardware_net_and_ftp_pal(PageBitmapAllocator& pages, TestStats&
                             }
 
                             srv.stop();
+
+#if defined(KEEL_BARE_HAS_KEEL_CRYPTO) && defined(KEEL_BARE_HAS_KEEL_HTTP)
+                            // 7c. Hardware Crypto & Native X.509v3 P-256 certificate generation
+                            {
+                                const bool aes_hw = keel::crypto::aes_hw_accelerated();
+                                const bool ghash_hw = keel::crypto::ghash_hw_accelerated();
+                                st.check(aes_hw && ghash_hw, "hw_crypto.aes_gcm_hw_accel");
+
+                                StaticArray<u8, 32> gkey{};
+                                StaticArray<u8, 12> gnonce{};
+                                for (usize i = 0u; i < 32u; ++i) gkey[i] = as<u8>(i + 1u);
+                                for (usize i = 0u; i < 12u; ++i) gnonce[i] = as<u8>(0xA0u + i);
+                                keel::crypto::AesGcm gcm;
+                                const bool ginit = gcm.init(ByteRef(gkey.data(), gkey.size())).is_ok();
+                                Array<u8> gbuf;
+                                gbuf.resize(4096u, u8{0});
+                                Array<u8> gorig;
+                                gorig.resize(4096u, u8{0});
+                                for (usize i = 0u; i < 4096u; ++i) {
+                                    const u8 b = as<u8>((i * 29u + 3u) & 0xFFu);
+                                    gbuf[i] = b;
+                                    gorig[i] = b;
+                                }
+                                StaticArray<u8, 16> gtag{};
+                                const bool gok = ginit &&
+                                                 gcm.encrypt(ByteRef(gnonce.data(), gnonce.size()), {},
+                                                             gbuf.as_ref(), gbuf.as_mut_ref(), gtag).is_ok() &&
+                                                 mem_cmp(gbuf.data(), gorig.data(), 4096u) != 0 &&
+                                                 gcm.decrypt(ByteRef(gnonce.data(), gnonce.size()), {},
+                                                             gbuf.as_ref(), gtag, gbuf.as_mut_ref()).is_ok() &&
+                                                 mem_cmp(gbuf.data(), gorig.data(), 4096u) == 0;
+                                st.check(gok, "hw_crypto.aes_gcm_4k_roundtrip");
+
+                                auto cert_r = keel::net::generate_self_signed_cert("bare.keel.local");
+                                st.check(cert_r.is_ok(), "hw_tls.self_signed_p256_cert");
+                                if (cert_r.is_ok()) {
+                                    const auto& cert = cert_r.value();
+
+                                    // 7d. Live Bare-Metal Explicit FTPS (AUTH TLS + PROT P + TLS 1.3 PSK reuse) over NVMe exFAT
+                                    Array<u8> secret_blob;
+                                    secret_blob.resize(16384u, u8{0});
+                                    for (usize i = 0u; i < secret_blob.size(); ++i) {
+                                        secret_blob[i] = as<u8>((i * 53u + 19u) & 0xFFu);
+                                    }
+                                    {
+                                        keel::ftp::ServerConfig ftps_scfg;
+                                        ftps_scfg.bind_addr = keel::net::SocketAddr(keel::net::Ipv4Addr::any(), 0u);
+                                        ftps_scfg.allow_anonymous = false;
+                                        ftps_scfg.tls_policy = keel::ftp::TlsPolicy::RequireExplicit;
+                                        ftps_scfg.require_tls_session_reuse = true;
+                                        ftps_scfg.tls.cert_chain_pem = cert.cert_pem.as_ref();
+                                        ftps_scfg.tls.private_key_pem = cert.private_key_pem.as_ref();
+                                        auto ftps_srv_r = keel::ftp::FtpServer::create(ftps_scfg, &ftp_vfs_r.value(), auth);
+                                        st.check(ftps_srv_r.is_ok() && ftps_srv_r.value().start().is_ok(),
+                                                 "hw_ftps.server_start");
+                                        if (ftps_srv_r.is_ok() && ftps_srv_r.value().is_running()) {
+                                            auto& ftps_srv = ftps_srv_r.value();
+                                            const u16 ftps_port = ftps_srv.port();
+
+                                            keel::ftp::ClientConfig ftps_ccfg;
+                                            ftps_ccfg.security = keel::ftp::SecurityMode::ExplicitTls;
+                                            ftps_ccfg.reuse_tls_session = true;
+                                            ftps_ccfg.tls.verify_mode = keel::net::TlsVerifyMode::Peer;
+                                            ftps_ccfg.tls.ca_cert_pem = cert.cert_pem.as_ref();
+                                            ftps_ccfg.connect_timeout_ms = 5000u;
+                                            ftps_ccfg.io_timeout_ms = 8000u;
+                                            auto fcli_r = keel::ftp::FtpClient::connect("bare.keel.local", ftps_port, ftps_ccfg);
+                                            st.check(fcli_r.is_ok(), "hw_ftps.client_connect");
+                                            if (fcli_r.is_ok()) {
+                                                auto& fcli = fcli_r.value();
+                                                st.check(fcli.is_tls() && fcli.is_data_encrypted(), "hw_ftps.tls_active");
+                                                st.check(fcli.login("keel", "baremetal").is_ok(), "hw_ftps.login");
+                                                st.check(fcli.upload_bytes("/uploads/ftps_secret.bin", secret_blob.as_ref()).is_ok(),
+                                                         "hw_ftps.upload_16k");
+                                                auto fdl_r = fcli.download_bytes("/uploads/ftps_secret.bin");
+                                                st.check(fdl_r.is_ok() && fdl_r.value().size() == secret_blob.size() &&
+                                                             mem_cmp(fdl_r.value().data(), secret_blob.data(), secret_blob.size()) == 0,
+                                                         "hw_ftps.download_verify_16k");
+                                                st.check(fcli.quit().is_ok(), "hw_ftps.quit");
+                                            }
+                                            ftps_srv.stop();
+                                        }
+                                    }
+
+                                    // 7e. Live Bare-Metal HTTPS (HttpServer + HttpClient) over NVMe exFAT
+                                    {
+                                        auto http_handler = [](const keel::http::HttpServerRequest& req,
+                                                               keel::http::HttpServerResponse& resp) {
+                                            if (req.path == "/api/echo" && req.method == keel::http::HttpMethod::Post) {
+                                                resp.status_code = 200;
+                                                resp.set_header("X-Keel-Tls", "1.3");
+                                                resp.set_bytes(req.body.as_ref(), "application/octet-stream");
+                                            } else if (req.path == "/files/module.bin") {
+                                                auto file_r = fs_read_file("/data/ftp_root/uploads/ftps_secret.bin");
+                                                if (file_r.is_ok()) {
+                                                    resp.status_code = 200;
+                                                    resp.set_bytes(file_r.value().as_ref(), "application/octet-stream");
+                                                } else {
+                                                    resp.status_code = 404;
+                                                    resp.set_text("not found");
+                                                }
+                                            } else {
+                                                resp.status_code = 404;
+                                                resp.set_text("not found");
+                                            }
+                                        };
+                                        keel::http::HttpServerConfig hcfg;
+                                        hcfg.bind_host = String::from("0.0.0.0");
+                                        hcfg.port = 0u;
+                                        hcfg.cert_chain_pem = cert.cert_pem.clone();
+                                        hcfg.private_key_pem = cert.private_key_pem.clone();
+                                        auto hsrv_r = keel::http::HttpServer::create(hcfg, http_handler);
+                                        st.check(hsrv_r.is_ok() && hsrv_r.value().start().is_ok(), "hw_https.server_start");
+                                        if (hsrv_r.is_ok() && hsrv_r.value().is_running()) {
+                                            auto& hsrv = hsrv_r.value();
+                                            const u16 hport = hsrv.port();
+
+                                            keel::http::HttpClient hcli;
+                                            hcli.set_ca_cert_pem(cert.cert_pem.as_ref());
+
+                                            String u_echo;
+                                            format_into(u_echo, "https://bare.keel.local:{}/api/echo", as<u32>(hport));
+                                            const u8 echo_in[] = "bare-metal-https-tls13-echo";
+                                            auto pr = hcli.post(u_echo.as_ref(), ByteRef(echo_in, sizeof(echo_in) - 1u),
+                                                                "application/octet-stream", {}, 8000u);
+                                            st.check(pr.is_ok() && pr.value().status_code == 200 &&
+                                                         pr.value().get_header("X-Keel-Tls") == "1.3" &&
+                                                         pr.value().body_as_text() == "bare-metal-https-tls13-echo",
+                                                     "hw_https.post_echo");
+
+                                            String u_mod;
+                                            format_into(u_mod, "https://bare.keel.local:{}/files/module.bin", as<u32>(hport));
+                                            auto dl = hcli.download_to_file(u_mod.as_ref(), "/data/https_module.bin", {}, 8000u);
+                                            st.check(dl.is_ok() && dl.value().status_code == 200, "hw_https.download_to_file");
+                                            auto disk = fs_read_file("/data/https_module.bin");
+                                            st.check(disk.is_ok() && disk.value().size() == secret_blob.size() &&
+                                                         mem_cmp(disk.value().data(), secret_blob.data(), secret_blob.size()) == 0,
+                                                     "hw_https.verify_exfat_16k");
+
+                                            // Untrusted client MUST reject self-signed server cert
+                                            keel::http::HttpClient bad_cli;
+                                            keel::http::HttpRequest bad_req;
+                                            bad_req.url = u_echo.clone();
+                                            bad_req.verify_tls_peer = true;
+                                            bad_req.connect_timeout_ms = 5000u;
+                                            bad_req.read_timeout_ms = 5000u;
+                                            auto br = bad_cli.execute(bad_req);
+                                            st.check(br.is_err() && br.error().code == ErrorCode::VerificationFailed,
+                                                     "hw_https.reject_untrusted");
+
+                                            hsrv.stop();
+                                        }
+                                    }
+                                }
+                            }
+#endif
                         }
                     }
                     vfs.clear_mounts();

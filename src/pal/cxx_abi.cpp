@@ -93,6 +93,31 @@ void* memchr(const void* hay, int byte, size_t n) noexcept {
     return nullptr;
 }
 
+double ldexp(double x, int exp) noexcept {
+    if (x == 0.0 || exp == 0) return x;
+    uint64_t bits = 0u;
+    memcpy(&bits, &x, sizeof(bits));
+    if (((bits >> 52u) & 0x7FFu) == 0x7FFu) return x; // NaN or +/-Inf
+
+    // Clamp to max finite-to-subnormal span of IEEE-754 binary64 (1023 - (-1074) = 2097).
+    if (exp > 2100) exp = 2100;
+    if (exp < -2100) exp = -2100;
+
+    auto make_pow2 = [](int e) noexcept -> double {
+        const uint64_t fb = static_cast<uint64_t>(e + 1023) << 52u;
+        double f = 0.0;
+        memcpy(&f, &fb, sizeof(f));
+        return f;
+    };
+
+    // O(1): at most 3 multiplications, preserving subnormal rounding, overflow, and underflow.
+    if (exp > 1023) { x *= make_pow2(1023); exp -= 1023; }
+    if (exp > 1023) { x *= make_pow2(1023); exp -= 1023; }
+    if (exp < -1022) { x *= make_pow2(-1022); exp += 1022; }
+    if (exp < -1022) { x *= make_pow2(-1022); exp += 1022; }
+    return x * make_pow2(exp);
+}
+
 // Minimal C++ ABI stubs for freestanding -fno-exceptions -fno-rtti builds.
 void __cxa_pure_virtual() noexcept {
     keel::bare::halt_forever();

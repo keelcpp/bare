@@ -1,12 +1,14 @@
 #include "keel/arena.h"
 #include "keel/bare/arch.h"
 #include "keel/bare/cpu.h"
+#include "keel/bare/random.h"
 #include "keel/bare/sched.h"
 #include "keel/bare/spinlock.h"
 #include "keel/core.h"
 #include "keel/io.h"
 #include "keel/memory.h"
 #include "keel/memory_diag.h"
+#include "keel/os_random.h"
 
 namespace keel::bare {
 
@@ -601,5 +603,23 @@ void stderr_flush() noexcept {}
 bool is_tty(StdStream) noexcept { return true; }
 Optional<TerminalSize> terminal_size(StdStream) noexcept { return kNullOpt; }
 bool terminal_enable_ansi() noexcept { return false; }
+
+Error os_random_bytes(MutArrayRef<u8> out) noexcept {
+    return bare::hw_random_bytes(MutByteRef(out.data(), out.size()));
+}
+
+Result<u64> os_random_u64() noexcept {
+    u64 v = 0u;
+    const Error err = bare::hw_random_bytes(MutByteRef(reinterpret_cast<u8*>(&v), sizeof(v)));
+    if (err.is_err()) return err;
+    return v;
+}
+
+Result<u32> os_random_u32() noexcept {
+    u32 v = 0u;
+    const Error err = bare::hw_random_bytes(MutByteRef(reinterpret_cast<u8*>(&v), sizeof(v)));
+    if (err.is_err()) return err;
+    return v;
+}
 
 } // namespace keel

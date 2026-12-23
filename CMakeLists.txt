@@ -263,6 +263,27 @@ else()
         set(KEEL_FTP_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ftp")
     endif()
 
+    set(KEEL_CRYPTO_ROOT_DIR "")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/crypto/include/keel/crypto.h")
+        set(KEEL_CRYPTO_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/crypto")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../crypto/include/keel/crypto.h")
+        set(KEEL_CRYPTO_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../crypto")
+    endif()
+
+    set(KEEL_BIGNUM_ROOT_DIR "")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bignum/include/keel/bignum.h")
+        set(KEEL_BIGNUM_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bignum")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../bignum/include/keel/bignum.h")
+        set(KEEL_BIGNUM_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../bignum")
+    endif()
+
+    set(KEEL_HTTP_ROOT_DIR "")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/http/include/keel/http.h")
+        set(KEEL_HTTP_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/http")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../http/include/keel/http.h")
+        set(KEEL_HTTP_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../http")
+    endif()
+
     set(_KEEL_BARE_EXTRA_LIBS "")
     if(KEEL_NET_ROOT_DIR)
         set(_ECO_SOURCES
@@ -274,6 +295,33 @@ else()
             "${KEEL_NET_ROOT_DIR}/include"
             "${KEEL_NET_ROOT_DIR}/src"
         )
+        set(_HAS_NATIVE_TLS OFF)
+        if(KEEL_CRYPTO_ROOT_DIR AND KEEL_BIGNUM_ROOT_DIR)
+            set(_HAS_NATIVE_TLS ON)
+            list(APPEND _ECO_SOURCES
+                "${KEEL_CRYPTO_ROOT_DIR}/src/aes.cpp"
+                "${KEEL_CRYPTO_ROOT_DIR}/src/argon2.cpp"
+                "${KEEL_CRYPTO_ROOT_DIR}/src/blake.cpp"
+                "${KEEL_CRYPTO_ROOT_DIR}/src/box.cpp"
+                "${KEEL_CRYPTO_ROOT_DIR}/src/chacha20.cpp"
+                "${KEEL_CRYPTO_ROOT_DIR}/src/ct.cpp"
+                "${KEEL_CRYPTO_ROOT_DIR}/src/curve25519.cpp"
+                "${KEEL_CRYPTO_ROOT_DIR}/src/digest.cpp"
+                "${KEEL_CRYPTO_ROOT_DIR}/src/hmac.cpp"
+                "${KEEL_CRYPTO_ROOT_DIR}/src/kdf.cpp"
+                "${KEEL_CRYPTO_ROOT_DIR}/src/p256.cpp"
+                "${KEEL_CRYPTO_ROOT_DIR}/src/random.cpp"
+                "${KEEL_CRYPTO_ROOT_DIR}/src/sha3.cpp"
+                "${KEEL_BIGNUM_ROOT_DIR}/src/bigint.cpp"
+                "${KEEL_BIGNUM_ROOT_DIR}/src/rational.cpp"
+                "${KEEL_NET_ROOT_DIR}/src/x509.cpp"
+                "${KEEL_NET_ROOT_DIR}/src/tls_native.cpp"
+            )
+            list(APPEND _ECO_INCS
+                "${KEEL_CRYPTO_ROOT_DIR}/include"
+                "${KEEL_BIGNUM_ROOT_DIR}/include"
+            )
+        endif()
         if(KEEL_FTP_ROOT_DIR)
             list(APPEND _ECO_SOURCES
                 "${KEEL_FTP_ROOT_DIR}/src/protocol.cpp"
@@ -287,14 +335,29 @@ else()
                 "${KEEL_FTP_ROOT_DIR}/src"
             )
         endif()
+        if(KEEL_HTTP_ROOT_DIR)
+            list(APPEND _ECO_SOURCES
+                "${KEEL_HTTP_ROOT_DIR}/src/http.cpp"
+            )
+            list(APPEND _ECO_INCS
+                "${KEEL_HTTP_ROOT_DIR}/include"
+            )
+        endif()
         add_library(keel_bare_ecosystem STATIC ${_ECO_SOURCES})
         target_compile_features(keel_bare_ecosystem PUBLIC cxx_std_20)
         target_include_directories(keel_bare_ecosystem PUBLIC ${_ECO_INCS})
         target_link_libraries(keel_bare_ecosystem PUBLIC keel_bare)
         target_compile_options(keel_bare_ecosystem PRIVATE -Wall -Wextra)
         target_compile_definitions(keel_bare_ecosystem PUBLIC KEEL_BARE_HAS_KEEL_NET=1)
+        if(_HAS_NATIVE_TLS)
+            target_compile_definitions(keel_bare_ecosystem PUBLIC KEEL_BARE_HAS_KEEL_CRYPTO=1)
+        endif()
         if(KEEL_FTP_ROOT_DIR)
             target_compile_definitions(keel_bare_ecosystem PUBLIC KEEL_BARE_HAS_KEEL_FTP=1)
+        endif()
+        if(KEEL_HTTP_ROOT_DIR)
+            target_compile_definitions(keel_bare_ecosystem PRIVATE KEEL_HTTP_USE_KEEL_NET=1)
+            target_compile_definitions(keel_bare_ecosystem PUBLIC KEEL_BARE_HAS_KEEL_HTTP=1)
         endif()
         set(_KEEL_BARE_EXTRA_LIBS keel_bare_ecosystem)
     endif()
