@@ -9,6 +9,7 @@
 #include "keel/bare/kmod.h"
 #include "keel/bare/mmu.h"
 #include "keel/bare/page_alloc.h"
+#include "keel/bare/ps2_kbd.h"
 #include "keel/bare/ramfb.h"
 #include "keel/bare/usb.h"
 #include "keel/bare/usb_audio.h"
@@ -17,6 +18,7 @@
 #include "keel/bare/usb_msc.h"
 #include "keel/bare/usb_net.h"
 #include "keel/bare/xhci.h"
+#include "keel/bare/xhci_controller_profile.h"
 #include "test_bare_common.h"
 
 namespace {
@@ -1653,6 +1655,170 @@ void test_m7_1_host_subsystems(keel::bare::tests::TestStats& st) {
     keel::println("[PASS] M7.1 Host subsystems (multi-span PageBitmapAllocator, pre-merge, DMA32 ceiling, FDT memreserve/gicv2m, BoardProfile prio, PCIe MSI)");
 }
 
+void test_m7_2_host_subsystems(keel::bare::tests::TestStats& st) {
+    using namespace keel;
+    using namespace keel::bare;
+
+    // 1. XhciControllerProfile lookup & Intel PCH quirks.
+    {
+        const XhciControllerProfile* intel = find_xhci_controller_profile(0x8086u, 0x9D2Fu);
+        st.check(intel != nullptr && intel->name == "intel-pch-xhci", "m7_2.xhci_prof_intel");
+        const XhciControllerProfile* qemu = find_xhci_controller_profile(0x1B36u, 0x000Du);
+        st.check(qemu == nullptr, "m7_2.xhci_prof_generic_null");
+
+        const u16 switchable_ids[] = {0x1E31u, 0x8C31u, 0x8CB1u, 0x9C31u, 0x9CB1u, 0x0F35u, 0x22B5u};
+        bool all_sw = true;
+        for (u16 id : switchable_ids) {
+            if (!intel_xhci_is_switchable_pci_id(id)) all_sw = false;
+        }
+        st.check(all_sw, "m7_2.intel_switchable_ids");
+
+        const u16 modern_ids[] = {0x9D2Fu, 0xA12Fu, 0xA36Du, 0x98EDu, 0x8A13u, 0xA0EDu, 0x51EDu, 0x7AE0u};
+        bool none_mod = true;
+        for (u16 id : modern_ids) {
+            if (intel_xhci_is_switchable_pci_id(id)) none_mod = false;
+        }
+        st.check(none_mod, "m7_2.intel_modern_not_switchable");
+
+        // USBLEGCTLSTS sanitization: clear SMI enables, preserve RO [20:16], assert RW1C [31:29].
+        const u32 raw = 0x0015E011u;
+        const u32 san = intel_xhci_sanitize_usblegctlsts(raw);
+        st.check(san == 0xE0150000u, "m7_2.intel_usblegctlsts_sanitize");
+    }
+
+    // 2. GOP PixelFormat::BitMask encoding across 8-bit and 10-bit masks.
+    {
+        FramebufferInfo fb{};
+        fb.phys_base = 0xE0000000ULL;
+        fb.width = 1920u;
+        fb.height = 1080u;
+        fb.pitch_bytes = 1920u * 4u;
+
+        // BGRX8888 via BitMask.
+        st.check(fb.configure_bitmasks(0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0u) && fb.is_valid(),
+                 "m7_2.gop_bitmask_bgrx_valid");
+        st.check(fb.encode_rgb(0xAAu, 0xBBu, 0xCCu, 0xFFu) == 0x00AABBCCu,
+                 "m7_2.gop_bitmask_bgrx_encode");
+
+        // RGBX8888 via BitMask.
+        st.check(fb.configure_bitmasks(0x000000FFu, 0x0000FF00u, 0x00FF0000u, 0u) && fb.is_valid(),
+                 "m7_2.gop_bitmask_rgbx_valid");
+        st.check(fb.encode_rgb(0x11u, 0x22u, 0x33u, 0xFFu) == 0x00332211u,
+                 "m7_2.gop_bitmask_rgbx_encode");
+
+        // 10-bit RGB10A2 via BitMask.
+        st.check(fb.configure_bitmasks(0x3FF00000u, 0x000FFC00u, 0x000003FFu, 0xC0000000u) && fb.is_valid(),
+                 "m7_2.gop_bitmask_rgb10_valid");
+        st.check(fb.encode_rgb(0xFFu, 0x00u, 0xFFu, 0xFFu) == 0xFFF003FFu,
+                 "m7_2.gop_bitmask_rgb10_encode");
+
+        // Zero masks rejected.
+        st.check(!fb.configure_bitmasks(0u, 0u, 0u, 0u) && !fb.is_valid(),
+                 "m7_2.gop_bitmask_zero_rejected");
+    }
+
+    // 3. PS/2 Set 1 Scancode Decoder (letters, Shift, CapsLock, E0 extended, Enter/Esc/Backspace).
+    {
+        Ps2ScancodeDecoder dec;
+        Ps2KeyEvent ev{};
+
+        // 'a' make & break
+        st.check(dec.feed_byte(0x1Eu, ev) && ev.pressed && ev.ascii == 'a', "m7_2.ps2_a_press");
+        st.check(dec.feed_byte(0x9Eu, ev) && !ev.pressed && ev.ascii == '\0', "m7_2.ps2_a_release");
+
+        // Left Shift + 'a' -> 'A', Left Shift + '1' -> '!'
+        st.check(dec.feed_byte(0x2Au, ev) && dec.shift_down(), "m7_2.ps2_lshift_down");
+        st.check(dec.feed_byte(0x1Eu, ev) && ev.pressed && ev.ascii == 'A', "m7_2.ps2_shift_a");
+        st.check(dec.feed_byte(0x02u, ev) && ev.pressed && ev.ascii == '!', "m7_2.ps2_shift_1");
+        st.check(dec.feed_byte(0xAAu, ev) && !dec.shift_down(), "m7_2.ps2_lshift_up");
+
+        // CapsLock toggle + Shift inversion
+        st.check(dec.feed_byte(0x3Au, ev) && dec.caps_lock(), "m7_2.ps2_caps_on");
+        st.check(dec.feed_byte(0x1Eu, ev) && ev.pressed && ev.ascii == 'A', "m7_2.ps2_caps_a");
+        st.check(dec.feed_byte(0x36u, ev) && dec.shift_down(), "m7_2.ps2_rshift_down");
+        st.check(dec.feed_byte(0x1Eu, ev) && ev.pressed && ev.ascii == 'a', "m7_2.ps2_caps_shift_a");
+        st.check(dec.feed_byte(0xB6u, ev) && !dec.shift_down(), "m7_2.ps2_rshift_up");
+        st.check(dec.feed_byte(0x3Au, ev) && !dec.caps_lock(), "m7_2.ps2_caps_off");
+
+        // Extended prefix E0: Arrow Up has no ASCII; extended Enter yields '\n'.
+        st.check(!dec.feed_byte(0xE0u, ev), "m7_2.ps2_e0_prefix");
+        st.check(dec.feed_byte(0x48u, ev) && ev.extended && ev.pressed && ev.ascii == '\0',
+                 "m7_2.ps2_arrow_up");
+        st.check(!dec.feed_byte(0xE0u, ev), "m7_2.ps2_e0_enter_prefix");
+        st.check(dec.feed_byte(0x1Cu, ev) && ev.extended && ev.pressed && ev.ascii == '\n',
+                 "m7_2.ps2_ext_enter");
+
+        // Esc & Backspace
+        st.check(dec.feed_byte(0x01u, ev) && ev.pressed && ev.ascii == '\x1B', "m7_2.ps2_esc");
+        st.check(dec.feed_byte(0x0Eu, ev) && ev.pressed && ev.ascii == '\b', "m7_2.ps2_backspace");
+
+        // Safe Host probe
+        Ps2Keyboard kbd;
+        st.check(kbd.init().is_err() && !kbd.is_present() && kbd.poll_ascii() == '\0',
+                 "m7_2.ps2_host_safe_probe");
+    }
+
+    // 4. PcieBus > 32 functions (40 synthetic functions) + non-destructive active Display BAR protection.
+    {
+        struct FakeLaptopPci {
+            u32 regs[2][32][16]{};
+            bool display_cmd_disabled = false;
+            bool display_bar_probed = false;
+        };
+        FakeLaptopPci fake{};
+        // Fill buses 0..1, devices 0..19 -> 40 valid functions.
+        for (u32 b = 0u; b < 2u; ++b) {
+            for (u32 d = 0u; d < 20u; ++d) {
+                fake.regs[b][d][0] = 0x8086u | ((0x1000u + b * 32u + d) << 16);
+                fake.regs[b][d][1] = 0x0002u; // Memory Space enabled
+                fake.regs[b][d][2] = 0x08800000u;
+                fake.regs[b][d][3] = 0u;
+            }
+        }
+        // Make 00:02.0 an active Display Controller (class 0x03) with a 64-bit BAR0 @ 0x4000000000.
+        fake.regs[0][2][1] = 0x0006u; // Memory Space + Bus Master active (UEFI GOP scanout)
+        fake.regs[0][2][2] = 0x03000000u;
+        fake.regs[0][2][4] = 0x0000000Cu; // 64-bit prefetchable MMIO BAR0 low
+        fake.regs[0][2][5] = 0x00000040u; // 64-bit BAR0 high
+
+        auto read32_fn = [](void* ctx, PcieBdf bdf, u16 reg) noexcept -> u32 {
+            auto* f = static_cast<FakeLaptopPci*>(ctx);
+            if (bdf.bus >= 2u || bdf.device >= 20u || bdf.function != 0u) return 0xFFFFFFFFu;
+            const usize idx = as<usize>(reg >> 2);
+            if (idx >= 16u) return 0u;
+            return f->regs[bdf.bus][bdf.device][idx];
+        };
+        auto write32_fn = [](void* ctx, PcieBdf bdf, u16 reg, u32 val) noexcept {
+            auto* f = static_cast<FakeLaptopPci*>(ctx);
+            if (bdf.bus >= 2u || bdf.device >= 20u || bdf.function != 0u) return;
+            const usize idx = as<usize>(reg >> 2);
+            if (idx >= 16u) return;
+            if (bdf.bus == 0u && bdf.device == 2u) {
+                if (idx == 1u && (val & 0x0002u) == 0u) f->display_cmd_disabled = true;
+                if (idx == 4u && val == 0xFFFFFFFFu) f->display_bar_probed = true;
+            }
+            f->regs[bdf.bus][bdf.device][idx] = val;
+        };
+
+        PcieBus pci;
+        st.check(pci.init(PcieConfigOps{&fake, read32_fn, write32_fn}, 0u, 1u).is_ok(),
+                 "m7_2.pcie_256_init");
+        auto er = pci.enumerate();
+        st.check(er.is_ok() && er.value() == 40u, "m7_2.pcie_enumerated_40_funcs");
+        const PcieDeviceInfo* gpu = pci.find_by_class(0x03u, 0x00u, 0x00u);
+        st.check(gpu != nullptr &&
+                     !fake.display_cmd_disabled &&
+                     !fake.display_bar_probed &&
+                     gpu->bars[0].is_mmio &&
+                     gpu->bars[0].is_64bit &&
+                     gpu->bars[0].phys_addr == 0x0000004000000000ULL,
+                 "m7_2.pcie_active_display_bar_preserved");
+        pci.reset();
+    }
+
+    keel::println("[PASS] M7.2 Host subsystems (XhciControllerProfile Intel PCH, GOP BitMask, PS/2 Set 1 decoder, PcieBus 256+GPU safe)");
+}
+
 } // namespace
 
 int main() {
@@ -1684,5 +1850,6 @@ int main() {
     test_m6_host_subsystems(extra);
     test_m6_2_usb_audio_host(extra);
     test_m7_1_host_subsystems(extra);
+    test_m7_2_host_subsystems(extra);
     return (base_rc == 0 && extra.failed == 0u) ? 0 : 1;
 }

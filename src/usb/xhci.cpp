@@ -2,6 +2,7 @@
 #include "keel/bare/arch.h"
 #include "keel/bare/irq.h"
 #include "keel/bare/mmu.h"
+#include "keel/bare/xhci_controller_profile.h"
 #include "keel/memory.h"
 
 namespace keel::bare {
@@ -299,6 +300,118 @@ usize XhciController::port_reg_off(u8 port_1based) const noexcept {
     return kOpPortBase + as<usize>(port_1based - 1u) * 0x10u;
 }
 
+StringRef XhciController::controller_profile_name() const noexcept {
+    return m_profile ? m_profile->name : StringRef("generic-xhci");
+}
+
+void XhciController::msi_isr_thunk(u32 /*irq_num*/, void* ctx) noexcept {
+    auto* self = static_cast<XhciController*>(ctx);
+    if (!self) return;
+    keel::discard(self->ack_pending_irq());
+    self->m_irq_count.fetch_add(1u, MemoryOrder::Relaxed);
+    self->m_irq_seq.fetch_add(1u, MemoryOrder::Release);
+    self->m_irq_wq.wake_all();
+}
+
+Error XhciController::enable_irq(PcieBus& pci,
+                                 const PcieDeviceInfo& dev,
+                                 u32 target_cpu) noexcept {
+    disable_irq();
+    pci.enable_bus_master_mmio(dev.bdf);
+    PcieMsiHandle handle{};
+    const Error merr = pci.enable_msi_or_msix(dev, &XhciController::msi_isr_thunk, this, target_cpu, handle);
+    if (merr.is_err()) {
+        return merr;
+    }
+    m_irq_pci = &pci;
+    m_msi_handle = handle;
+    m_irq_target_cpu = target_cpu;
+    m_irq_count.store(0u, MemoryOrder::Release);
+
+    if (m_initialized) {
+        IrqSpinLockGuard guard(m_lock);
+        if (m_bar0) {
+            rt_write32(kRtIr0Imod, 400u); // 100 us moderation for sub-microframe RT audio
+        }
+        poll_events_locked();
+        keel::discard(ack_pending_irq());
+    }
+    return Error::ok();
+}
+
+void XhciController::disable_irq() noexcept {
+    if (m_msi_handle.active && m_irq_pci) {
+        m_irq_pci->disable_msi_or_msix(m_msi_handle);
+    }
+    m_irq_pci = nullptr;
+    m_msi_handle = PcieMsiHandle{};
+    m_irq_target_cpu = 0u;
+    wake_event_waiters();
+}
+
+void XhciController::wake_event_waiters() noexcept {
+    m_irq_seq.fetch_add(1u, MemoryOrder::Release);
+    m_irq_wq.wake_all();
+}
+
+void XhciController::flush_foreign_wakeup() noexcept {
+    if (m_msi_handle.active && m_foreign_wake_pending.exchange(false, MemoryOrder::AcqRel)) {
+        wake_event_waiters();
+    }
+}
+
+void XhciController::wait_for_event(u32& io_seen_seq, u64 timeout_ns) noexcept {
+    if (m_msi_handle.active && sched_is_active()) {
+        const u32 cur = m_irq_seq.load(MemoryOrder::Acquire);
+        if (cur != io_seen_seq) {
+            io_seen_seq = cur;
+            return;
+        }
+        keel::discard(m_irq_wq.wait_if_equal(m_irq_seq, io_seen_seq, monotonic_ns() + timeout_ns));
+        io_seen_seq = m_irq_seq.load(MemoryOrder::Acquire);
+        return;
+    }
+    if (sched_is_active()) {
+        sched_sleep_ns(timeout_ns);
+    } else {
+        sleep_us(timeout_ns / 1000ULL);
+    }
+}
+
+bool XhciController::query_and_ack_port_change(u8 port_1based, bool& out_connected) noexcept {
+    out_connected = false;
+    bool changed = false;
+    {
+        IrqSpinLockGuard guard(m_lock);
+        if (!m_initialized || port_1based == 0u || port_1based > m_max_ports) {
+            return false;
+        }
+        poll_events_locked();
+        const usize off = port_reg_off(port_1based);
+        const u32 portsc = op_read32(off);
+        out_connected = (portsc & kPortScCcs) != 0u;
+        const u64 bit = (port_1based < 64u) ? (u64{1} << port_1based) : 0u;
+        changed = ((m_port_change_mask & bit) != 0u) || ((portsc & kPortScCsc) != 0u);
+        m_port_change_mask &= ~bit;
+        if ((portsc & kPortScCsc) != 0u) {
+            // Acknowledge CSC only without writing 1 to PED (RW1C) or other change bits.
+            op_write32(off, (portsc & ~kPortScRw1cMask) | kPortScCsc);
+        }
+    }
+    flush_foreign_wakeup();
+    return changed;
+}
+
+void XhciController::flag_port_change(u8 port_1based) noexcept {
+    if (port_1based == 0u || port_1based >= 64u) return;
+    {
+        IrqSpinLockGuard guard(m_lock);
+        m_port_change_seen = true;
+        m_port_change_mask |= (u64{1} << port_1based);
+    }
+    wake_event_waiters();
+}
+
 u16 XhciController::current_frame_index() const noexcept {
     if (!m_initialized) return 0u;
     return as<u16>(rt_read32(kRtMfIndex) & 0x3FFFu);
@@ -321,7 +434,7 @@ bool XhciController::is_port_connected(u8 port_1based) const noexcept {
 void XhciController::handle_bios_handoff_and_protocols() noexcept {
     m_port_major_rev.fill(2u);
     usize off = as<usize>((m_hccparams1 >> 16) & 0xFFFFu) << 2;
-    for (u32 iter = 0u; off != 0u && iter < 64u; ++iter) {
+    for (u32 iter = 0u; off != 0u && off + 16u <= m_bar0_map_len && iter < 64u; ++iter) {
         const u32 dw0 = cap_read32(off);
         const u8 cap_id = as<u8>(dw0 & 0xFFu);
         const u8 next = as<u8>((dw0 >> 8) & 0xFFu);
@@ -334,9 +447,9 @@ void XhciController::handle_bios_handoff_and_protocols() noexcept {
                 if ((*legsup & (1u << 16)) == 0u) break;
                 sleep_us(500u);
             }
-            // Clear SMI enables in USBLEGCTLSTS (offset +4).
+            // Preserve RO status bits [20:16], clear SMI enables, and RW1C status bits [31:29].
             auto* legctl = reinterpret_cast<volatile u32*>(const_cast<u8*>(m_bar0) + off + 4u);
-            *legctl = 0u;
+            *legctl = (*legctl & 0x001F0000u) | 0xE0000000u;
         } else if (cap_id == 2u) {
             // Supported Protocol Capability.
             const u8 major_rev = as<u8>((dw0 >> 24) & 0xFFu);
@@ -359,19 +472,24 @@ void XhciController::handle_bios_handoff_and_protocols() noexcept {
 Error XhciController::init_pci(PageBitmapAllocator& pages,
                                PcieBus& pci,
                                const PcieDeviceInfo& dev) noexcept {
-    shutdown();
+    {
+        IrqSpinLockGuard guard(m_lock);
+        cleanup_hardware_locked();
+    }
     if (dev.bars[0].phys_addr == 0u || !dev.bars[0].is_mmio || dev.bars[0].size < 0x1000u) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
 
     pci.enable_bus_master_mmio(dev.bdf);
-    const usize map_len = (dev.bars[0].size < 0x10000u) ? as<usize>(dev.bars[0].size) : 0x10000u;
+    // Map up to 1 MiB (0x100000) so AMD Ryzen and USB4/Thunderbolt xHCI BAR0 registers above 64 KiB never fault.
+    const usize map_len = (dev.bars[0].size < 0x100000ULL) ? as<usize>(dev.bars[0].size) : 0x100000u;
     auto bar_r = mmu_map_mmio(dev.bars[0].phys_addr, map_len);
     if (bar_r.is_err()) {
         return bar_r.error();
     }
 
     m_pages = &pages;
+    m_profile = find_xhci_controller_profile(dev.vendor_id, dev.device_id);
     m_bar0 = static_cast<volatile u8*>(bar_r.value());
     m_bar0_map_len = map_len;
 
@@ -388,11 +506,25 @@ Error XhciController::init_pci(PageBitmapAllocator& pages,
     m_max_slots_en = (m_max_slots_hw < kMaxSlots) ? m_max_slots_hw : as<u8>(kMaxSlots);
     m_ctx_size = ((m_hccparams1 & (1u << 2)) != 0u) ? 64u : 32u;
 
+    const bool op_ok = m_op_off < m_bar0_map_len &&
+                       (0x400u + as<usize>(m_max_ports) * 0x10u) <= (m_bar0_map_len - m_op_off);
+    const bool db_ok = m_db_off < m_bar0_map_len &&
+                       ((as<usize>(m_max_slots_en) + 1u) * 4u) <= (m_bar0_map_len - m_db_off);
+    const bool rt_ok = m_rt_off < m_bar0_map_len && 0x40u <= (m_bar0_map_len - m_rt_off);
+    if (!op_ok || !db_ok || !rt_ok) {
+        IrqSpinLockGuard guard(m_lock);
+        cleanup_hardware_locked();
+        return Error{ErrorCode::OutOfRange, 1};
+    }
+
     const u32 sp_hi = (hcsparams2 >> 21) & 0x1Fu;
     const u32 sp_lo = (hcsparams2 >> 27) & 0x1Fu;
     m_scratchpad_count = (sp_hi << 5) | sp_lo;
 
     handle_bios_handoff_and_protocols();
+    if (m_profile && m_profile->pre_reset) {
+        m_profile->pre_reset(pci, dev, m_bar0, m_bar0_map_len, m_op_off, m_hccparams1);
+    }
 
     // Halt controller.
     op_write32(kOpUsbCmd, op_read32(kOpUsbCmd) & ~kCmdRunStop);
@@ -405,7 +537,8 @@ Error XhciController::init_pci(PageBitmapAllocator& pages,
         sleep_us(200u);
     }
     if (!halted) {
-        shutdown();
+        IrqSpinLockGuard guard(m_lock);
+        cleanup_hardware_locked();
         return Error{ErrorCode::TimedOut, 1};
     }
 
@@ -422,8 +555,13 @@ Error XhciController::init_pci(PageBitmapAllocator& pages,
         sleep_us(500u);
     }
     if (!reset_done) {
-        shutdown();
+        IrqSpinLockGuard guard(m_lock);
+        cleanup_hardware_locked();
         return Error{ErrorCode::TimedOut, 2};
+    }
+
+    if (m_profile && m_profile->post_reset) {
+        m_profile->post_reset(pci, dev, m_bar0, m_bar0_map_len, m_op_off, m_hccparams1);
     }
 
     // Verify 4 KiB page size support (bit 0).
@@ -489,7 +627,7 @@ Error XhciController::init_pci(PageBitmapAllocator& pages,
     rt_write32(kRtIr0Erstsz, 1u);
     rt_write64(kRtIr0Erdp, m_evt_ring_dma.phys());
     rt_write64(kRtIr0Erstba, m_erst_dma.phys());
-    rt_write32(kRtIr0Imod, 4000u); // 1 ms moderation
+    rt_write32(kRtIr0Imod, m_msi_handle.active ? 400u : 4000u); // 100 us under MSI/MSI-X, 1 ms polling
     rt_write32(kRtIr0Iman, 2u);    // IE = 1
 
     dma_mb();
@@ -538,8 +676,7 @@ void XhciController::cleanup_slot_locked(u8 slot_id) noexcept {
     s.speed = UsbSpeed::Unknown;
 }
 
-void XhciController::shutdown() noexcept {
-    IrqSpinLockGuard guard(m_lock);
+void XhciController::cleanup_hardware_locked() noexcept {
     if (m_bar0) {
         op_write32(kOpUsbCmd, op_read32(kOpUsbCmd) & ~(kCmdRunStop | kCmdIntEnable));
         for (u32 i = 0u; i < 200u; ++i) {
@@ -569,11 +706,20 @@ void XhciController::shutdown() noexcept {
     m_bar0 = nullptr;
     m_bar0_map_len = 0u;
     m_pages = nullptr;
+    m_profile = nullptr;
     m_initialized = false;
+    m_port_change_seen = false;
+    m_port_change_mask = 0u;
     m_scratchpad_count = 0u;
 }
 
-void XhciController::poll_events_locked() noexcept {
+void XhciController::shutdown() noexcept {
+    disable_irq();
+    IrqSpinLockGuard guard(m_lock);
+    cleanup_hardware_locked();
+}
+
+void XhciController::poll_events_locked(u8 caller_slot, u8 caller_dci) noexcept {
     if (!m_evt_ring_dma.is_valid()) return;
     auto* evt = reinterpret_cast<volatile XhciTrb*>(m_evt_ring_dma.virt());
     bool progressed = false;
@@ -605,9 +751,19 @@ void XhciController::poll_events_locked() noexcept {
                     status & 0x00FFFFFFu,
                     cc,
                 });
+                if (caller_slot == 0u || slot_id != caller_slot || dci != caller_dci) {
+                    m_foreign_wake_pending.store(true, MemoryOrder::Release);
+                }
             }
         } else if (type == kTrbEventPortStatus) {
             m_port_change_seen = true;
+            const u8 port_id = as<u8>((param >> 24) & 0xFFu);
+            if (port_id >= 1u && port_id < 64u) {
+                m_port_change_mask |= (u64{1} << port_id);
+            }
+            if (caller_slot != 0u) {
+                m_foreign_wake_pending.store(true, MemoryOrder::Release);
+            }
         }
 
         ++m_evt_deq_idx;
@@ -619,18 +775,23 @@ void XhciController::poll_events_locked() noexcept {
     }
 
     if (progressed || (rt_read32(kRtIr0Erdp) & (1u << 3)) != 0u) {
+        // xHCI 1.2 §4.17.2 Figure 4-22: clear EINT and IMAN.IP BEFORE clearing ERDP.EHB
+        // so any Event TRB posted concurrently immediately re-asserts IMAN.IP.
+        op_write32(kOpUsbSts, kStsEint);
+        rt_write32(kRtIr0Iman, (rt_read32(kRtIr0Iman) & ~1u) | 0x3u);
         const u64 deq_phys = m_evt_ring_dma.phys() +
                              as<u64>(m_evt_deq_idx) * as<u64>(sizeof(XhciTrb));
-        rt_write64(kRtIr0Erdp, deq_phys | (1ULL << 3)); // Clear EHB
-        op_write32(kOpUsbSts, kStsEint);
-        rt_write32(kRtIr0Iman, rt_read32(kRtIr0Iman) | 1u); // Clear IP
+        rt_write64(kRtIr0Erdp, deq_phys | (1ULL << 3)); // Clear EHB last
     }
 }
 
 void XhciController::poll_events() noexcept {
-    IrqSpinLockGuard guard(m_lock);
-    if (!m_initialized) return;
-    poll_events_locked();
+    {
+        IrqSpinLockGuard guard(m_lock);
+        if (!m_initialized) return;
+        poll_events_locked();
+    }
+    flush_foreign_wakeup();
 }
 
 bool XhciController::ack_pending_irq() noexcept {
@@ -699,7 +860,7 @@ Error XhciController::wait_ep_completion_locked(u8 slot_id,
     const u64 start_ns = monotonic_ns();
     const u64 limit_ns = as<u64>(timeout_ms) * 1000000ULL;
     for (;;) {
-        poll_events_locked();
+        poll_events_locked(slot_id, dci);
         if (ep.pop_event(out)) {
             return Error::ok();
         }
@@ -1190,6 +1351,12 @@ Error XhciController::reset_halted_endpoint(u8 slot_id, u8 ep_addr) noexcept {
     if (dci < 1u || dci >= kMaxEndpointsPerSlot) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
+    struct ForeignWakeGuard {
+        XhciController* self = nullptr;
+        ~ForeignWakeGuard() noexcept {
+            if (self) self->flush_foreign_wakeup();
+        }
+    } wake_guard{this};
     IrqSpinLockGuard guard(m_lock);
     EpState& ep = m_slots[slot_id].eps[dci];
     if (!ep.configured) {
@@ -1257,6 +1424,12 @@ Result<usize> XhciController::control_transfer(u8 slot_id,
         return Error{ErrorCode::OutOfRange, 0};
     }
 
+    struct ForeignWakeGuard {
+        XhciController* self = nullptr;
+        ~ForeignWakeGuard() noexcept {
+            if (self) self->flush_foreign_wakeup();
+        }
+    } wake_guard{this};
     IrqSpinLockGuard guard(m_lock);
     SlotState& s = m_slots[slot_id];
     EpState& ep0 = s.eps[1];
@@ -1350,6 +1523,12 @@ Result<usize> XhciController::bulk_transfer(u8 slot_id,
         return usize{0u};
     }
 
+    struct ForeignWakeGuard {
+        XhciController* self = nullptr;
+        ~ForeignWakeGuard() noexcept {
+            if (self) self->flush_foreign_wakeup();
+        }
+    } wake_guard{this};
     IrqSpinLockGuard guard(m_lock);
     SlotState& s = m_slots[slot_id];
     EpState& ep = s.eps[dci];
@@ -1413,6 +1592,12 @@ Error XhciController::send_bulk_zlp(u8 slot_id, u8 ep_addr, u32 timeout_ms) noex
     if (dci < 2u || dci >= kMaxEndpointsPerSlot) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
+    struct ForeignWakeGuard {
+        XhciController* self = nullptr;
+        ~ForeignWakeGuard() noexcept {
+            if (self) self->flush_foreign_wakeup();
+        }
+    } wake_guard{this};
     IrqSpinLockGuard guard(m_lock);
     EpState& ep = m_slots[slot_id].eps[dci];
     if (!ep.configured) {
@@ -1446,6 +1631,12 @@ Result<u64> XhciController::submit_async_transfer(u8 slot_id,
     if (dci < 2u || dci >= kMaxEndpointsPerSlot) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
+    struct ForeignWakeGuard {
+        XhciController* self = nullptr;
+        ~ForeignWakeGuard() noexcept {
+            if (self) self->flush_foreign_wakeup();
+        }
+    } wake_guard{this};
     IrqSpinLockGuard guard(m_lock);
     EpState& ep = m_slots[slot_id].eps[dci];
     if (!ep.configured) {
@@ -1491,17 +1682,21 @@ bool XhciController::poll_endpoint_completion(u8 slot_id,
     if (dci < 2u || dci >= kMaxEndpointsPerSlot) {
         return false;
     }
-    IrqSpinLockGuard guard(m_lock);
-    poll_events_locked();
-    CompletionEntry ce{};
-    if (!m_slots[slot_id].eps[dci].pop_event(ce)) {
-        return false;
+    bool found = false;
+    {
+        IrqSpinLockGuard guard(m_lock);
+        poll_events_locked(slot_id, dci);
+        CompletionEntry ce{};
+        if (m_slots[slot_id].eps[dci].pop_event(ce)) {
+            out.trb_phys = ce.trb_phys;
+            out.residual_bytes = ce.residual;
+            out.cc = ce.cc;
+            out.actual_bytes = (ce.residual <= requested_len) ? (requested_len - ce.residual) : 0u;
+            found = true;
+        }
     }
-    out.trb_phys = ce.trb_phys;
-    out.residual_bytes = ce.residual;
-    out.cc = ce.cc;
-    out.actual_bytes = (ce.residual <= requested_len) ? (requested_len - ce.residual) : 0u;
-    return true;
+    flush_foreign_wakeup();
+    return found;
 }
 
 #endif // KEEL_FREESTANDING

@@ -1,9 +1,11 @@
 #pragma once
 
 #include "keel/array.h"
+#include "keel/atomic.h"
 #include "keel/bare/dma.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/pcie.h"
+#include "keel/bare/sched.h"
 #include "keel/bare/spinlock.h"
 #include "keel/bare/usb.h"
 #include "keel/core.h"
@@ -11,8 +13,11 @@
 #include "keel/ref.h"
 #include "keel/result.h"
 #include "keel/static_array.h"
+#include "keel/string.h"
 
 namespace keel::bare {
+
+struct XhciControllerProfile;
 
 // xHCI TRB (Transfer Request Block) wire layout (16 bytes).
 struct XhciTrb {
@@ -167,11 +172,29 @@ public:
     void shutdown() noexcept;
 
     [[nodiscard]] bool is_initialized() const noexcept { return m_initialized; }
+    [[nodiscard]] StringRef controller_profile_name() const noexcept;
     [[nodiscard]] u8 root_port_count() const noexcept { return m_max_ports; }
     [[nodiscard]] usize context_size() const noexcept { return m_ctx_size; }
     [[nodiscard]] u32 scratchpad_count() const noexcept { return m_scratchpad_count; }
     [[nodiscard]] bool is_usb3_port(u8 port_1based) const noexcept;
     [[nodiscard]] bool is_port_connected(u8 port_1based) const noexcept;
+
+    // Hardware MSI/MSI-X IRQ binding and WaitQueue wakeup for RT audio/USB workers.
+    [[nodiscard]] Error enable_irq(PcieBus& pci,
+                                   const PcieDeviceInfo& dev,
+                                   u32 target_cpu) noexcept;
+    void disable_irq() noexcept;
+    [[nodiscard]] bool is_irq_enabled() const noexcept { return m_msi_handle.active; }
+    [[nodiscard]] u32 irq_vector() const noexcept { return m_msi_handle.irq_num; }
+    [[nodiscard]] u32 irq_target_cpu() const noexcept { return m_irq_target_cpu; }
+    [[nodiscard]] u64 irq_count() const noexcept { return m_irq_count.load(MemoryOrder::Acquire); }
+    [[nodiscard]] u32 current_irq_seq() const noexcept { return m_irq_seq.load(MemoryOrder::Acquire); }
+    void wait_for_event(u32& io_seen_seq, u64 timeout_ns) noexcept;
+    void wake_event_waiters() noexcept;
+
+    // Per-port status change tracking for live USB hot-plug / unplug.
+    [[nodiscard]] bool query_and_ack_port_change(u8 port_1based, bool& out_connected) noexcept;
+    void flag_port_change(u8 port_1based) noexcept;
 
     [[nodiscard]] Error reset_and_enable_root_port(u8 port_1based, UsbSpeed& out_speed) noexcept;
 
@@ -287,7 +310,8 @@ private:
     [[nodiscard]] usize port_reg_off(u8 port_1based) const noexcept;
 
     void handle_bios_handoff_and_protocols() noexcept;
-    void poll_events_locked() noexcept;
+    void poll_events_locked(u8 caller_slot = 0u, u8 caller_dci = 0u) noexcept;
+    void flush_foreign_wakeup() noexcept;
     [[nodiscard]] Error send_command_locked(u64 param,
                                             u32 status,
                                             u32 control_no_cycle,
@@ -301,8 +325,11 @@ private:
     [[nodiscard]] Error stop_endpoint_locked(u8 slot_id, u8 dci) noexcept;
     void recover_halted_ep0_locked(u8 slot_id) noexcept;
     void cleanup_slot_locked(u8 slot_id) noexcept;
+    void cleanup_hardware_locked() noexcept;
+    static void msi_isr_thunk(u32 irq_num, void* ctx) noexcept;
 
     PageBitmapAllocator* m_pages = nullptr;
+    const XhciControllerProfile* m_profile = nullptr;
     volatile u8* m_bar0 = nullptr;
     usize m_bar0_map_len = 0u;
     usize m_op_off = 0u;
@@ -316,6 +343,15 @@ private:
     u32 m_scratchpad_count = 0u;
     bool m_initialized = false;
     bool m_port_change_seen = false;
+    u64 m_port_change_mask = 0u;
+
+    PcieBus* m_irq_pci = nullptr;
+    PcieMsiHandle m_msi_handle{};
+    u32 m_irq_target_cpu = 0u;
+    WaitQueue m_irq_wq{};
+    Atomic<u32> m_irq_seq{0u};
+    Atomic<u64> m_irq_count{0u};
+    Atomic<bool> m_foreign_wake_pending{false};
 
     StaticArray<u8, 64> m_port_major_rev{}; // 1-based index -> 2 or 3
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "keel/array.h"
 #include "keel/bare/fdt.h"
 #include "keel/bare/irq.h"
 #include "keel/core.h"
@@ -67,7 +68,7 @@ struct PcieConfigOps {
 // Portable PCIe ECAM configuration space scanner, BAR size prober, and MMIO aperture allocator.
 class PcieBus {
 public:
-    static constexpr usize kMaxDevices = 32u;
+    static constexpr usize kMaxDevices = 256u;
 
     constexpr PcieBus() noexcept = default;
     PcieBus(const PcieBus&) = delete;
@@ -98,6 +99,7 @@ public:
     void write_cfg32(PcieBdf bdf, u16 reg, u32 val) const noexcept;
 
     [[nodiscard]] Result<usize> enumerate() noexcept;
+    void reset() noexcept;
 
     void enable_bus_master_mmio(PcieBdf bdf) const noexcept;
 
@@ -110,7 +112,7 @@ public:
     void disable_msi_or_msix(PcieMsiHandle& handle) noexcept;
 
     [[nodiscard]] ArrayRef<PcieDeviceInfo> devices() const noexcept {
-        return ArrayRef<PcieDeviceInfo>(m_devices.data(), m_device_count);
+        return ArrayRef<PcieDeviceInfo>(m_devices.data(), m_devices.size());
     }
 
     [[nodiscard]] const PcieDeviceInfo* find_by_class(u8 cls,
@@ -140,8 +142,7 @@ private:
     PcieAperture m_mmio64{};
     u64 m_mmio32_cursor = 0u;
     u64 m_mmio64_cursor = 0u;
-    StaticArray<PcieDeviceInfo, kMaxDevices> m_devices{};
-    usize m_device_count = 0u;
+    Array<PcieDeviceInfo> m_devices{};
 };
 
 } // namespace keel::bare

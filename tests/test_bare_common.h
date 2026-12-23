@@ -25,6 +25,7 @@
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/partition.h"
 #include "keel/bare/pcie.h"
+#include "keel/bare/ps2_kbd.h"
 #include "keel/bare/random.h"
 #include "keel/bare/sched.h"
 #include "keel/bare/smp.h"
@@ -40,6 +41,7 @@
 #include "keel/bare/virtio_blk.h"
 #include "keel/bare/virtio_net.h"
 #include "keel/bare/xhci.h"
+#include "keel/bare/xhci_controller_profile.h"
 #include "keel/format.h"
 #include "keel/fs.h"
 #include "keel/hash_map.h"
@@ -1833,6 +1835,7 @@ inline void test_hardware_disks_and_keel_fs_pal(PageBitmapAllocator& pages, Test
 
     nvme_dev.shutdown();
     virtio_dev.shutdown();
+    pci.reset();
     sched_reap_detached();
 
     const usize free_pages_after = pages.free_pages();
@@ -3120,6 +3123,7 @@ inline void test_hardware_net_and_ftp_pal(PageBitmapAllocator& pages, TestStats&
     vstack.shutdown();
     e1000_net.shutdown();
     virtio_net.shutdown();
+    pci.reset();
     sched_reap_detached();
 
     const usize free_pages_after = pages.free_pages();
@@ -3556,6 +3560,7 @@ inline void test_m6_framebuffer_and_usb(PageBitmapAllocator& pages,
         }
         xhci.shutdown();
     }
+    pci.reset();
 
     sched_reap_detached();
     const usize free_pages_after = pages.free_pages();
@@ -3969,6 +3974,237 @@ inline void test_m7_1_realtime_and_msi(PageBitmapAllocator& pages, TestStats& st
     keel::println("[PASS] M7.1 BoardProfile + Full RAM ({}MiB) + O(1) Slab Heap + RT SMP Affinity + Live PCIe MSI/MSI-X",
                   (pages.total_pages() * kPageSize) / (1024u * 1024u));
 }
+
+inline void test_m7_2_irq_usbaudio_and_hotplug(PageBitmapAllocator& pages, TestStats& st) {
+    sched_reap_detached();
+    const usize free_pages_before = pages.free_pages();
+    const usize heap_free_before = freestanding_heap_free_bytes();
+
+    // 1. Safe non-blocking PS/2 keyboard probe (never hangs on AArch64 or PS/2-less x86_64).
+    {
+        Ps2Keyboard ps2;
+        keel::discard(ps2.init());
+        keel::discard(ps2.poll_ascii());
+        st.check(true, "m7_2.ps2_probe_nonblocking");
+    }
+
+    // 2. Discover PCIe xHCI, bind MSI/MSI-X via XhciController::enable_irq, enumerate UsbBus.
+    PcieBus pci;
+    bool pci_ok = false;
+    void* ecam_virt = nullptr;
+    usize ecam_bytes = 0u;
+#if defined(__aarch64__)
+    const FdtSummary& fdt = aarch64_fdt_summary();
+    if (fdt.pcie_ecam_base != 0u && fdt.pcie_ecam_size != 0u) {
+        ecam_bytes = 0x1000000u;
+        auto ecam_r = mmu_map_mmio(fdt.pcie_ecam_base, ecam_bytes);
+        if (ecam_r.is_ok()) {
+            ecam_virt = ecam_r.value();
+            pci_ok = pci.init_ecam(ecam_virt, 0u, 15u, fdt.pcie_mmio32, fdt.pcie_mmio64).is_ok() &&
+                     pci.enumerate().is_ok();
+        }
+    }
+#elif defined(__x86_64__)
+    const AcpiInfo& acpi = x86_64_acpi_info();
+    if (acpi.pcie_ecam_phys != 0u) {
+        const usize bus_cnt = as<usize>(as<u32>(acpi.pcie_bus_end - acpi.pcie_bus_start) + 1u);
+        ecam_bytes = bus_cnt * (1024u * 1024u);
+        auto ecam_r = mmu_map_mmio(acpi.pcie_ecam_phys, ecam_bytes);
+        if (ecam_r.is_ok()) {
+            ecam_virt = ecam_r.value();
+            pci_ok = pci.init_ecam(ecam_virt, acpi.pcie_bus_start, acpi.pcie_bus_end).is_ok() &&
+                     pci.enumerate().is_ok();
+        }
+    }
+#endif
+    const PcieDeviceInfo* xhci_dev = pci_ok ? pci.find_by_class(0x0Cu, 0x03u, 0x30u) : nullptr;
+    st.check(xhci_dev != nullptr, "m7_2.find_xhci");
+    if (xhci_dev) {
+        const u32 rt_cpu = (online_cpu_count() > 1u) ? (online_cpu_count() - 1u) : 0u;
+        XhciController xhci;
+        const Error ierr = xhci.enable_irq(pci, *xhci_dev, rt_cpu);
+        st.check(ierr.is_ok() && xhci.is_irq_enabled(), "m7_2.xhci_irq_enabled");
+
+        const Error xerr = xhci.init_pci(pages, pci, *xhci_dev);
+        st.check(xerr.is_ok() && xhci.controller_profile_name() == "generic-xhci",
+                 "m7_2.xhci_init_profile");
+        if (xerr.is_ok()) {
+            UsbBus bus;
+            auto enum_r = bus.enumerate(pages, xhci);
+            st.check(enum_r.is_ok() && enum_r.value() >= 1u, "m7_2.usb_enum_ok");
+
+            u8 audio_root_port = 0u;
+            const auto devs = bus.devices();
+            for (usize i = 0u; i < devs.size(); ++i) {
+                if (is_usb_audio_device(devs[i])) {
+                    audio_root_port = devs[i].root_port;
+                    break;
+                }
+            }
+            st.check(audio_root_port > 0u, "m7_2.found_usb_audio_port");
+
+#if defined(KEEL_BARE_HAS_KEEL_AUDIODEVICE)
+            auto attach_r = usb_audio_attach_bus(pages, bus);
+            st.check(attach_r.is_ok() && attach_r.value() >= 1u, "m7_2.usb_audio_attached");
+            if (attach_r.is_ok() && attach_r.value() >= 1u && audio_root_port > 0u) {
+                auto ctx_r = keel::audiodevice::AudioContext::create(
+                    keel::audiodevice::Backend::UsbAudio, default_allocator());
+                st.check(ctx_r.is_ok(), "m7_2.audiodev_ctx_ok");
+                if (ctx_r.is_ok()) {
+                    auto& ctx = ctx_r.value();
+                    Atomic<u32> added_events{0u};
+                    Atomic<u32> removed_events{0u};
+                    keel::discard(ctx.set_device_change_callback(
+                        [&added_events, &removed_events](keel::audiodevice::DeviceEvent ev, StringRef) noexcept {
+                            if (ev == keel::audiodevice::DeviceEvent::Added) {
+                                added_events.fetch_add(1u, MemoryOrder::Release);
+                            } else if (ev == keel::audiodevice::DeviceEvent::Removed) {
+                                removed_events.fetch_add(1u, MemoryOrder::Release);
+                            }
+                        }));
+
+                    // 3. IRQ-driven Real-Time pinned USB Audio stream test.
+                    auto adevs_r = ctx.enumerate_devices(default_allocator());
+                    st.check(adevs_r.is_ok() && adevs_r.value().size() >= 1u, "m7_2.enum_initial_audio");
+                    if (adevs_r.is_ok() && !adevs_r.value().empty()) {
+                        keel::audiodevice::StreamConfig cfg{};
+                        cfg.output.device_id = adevs_r.value()[0].id.as_ref();
+                        cfg.output.channels = 2u;
+                        cfg.sample_rate = 48000u;
+                        cfg.buffer_frames = 128u;
+                        cfg.format = keel::audiodevice::SampleFormat::F32;
+                        cfg.layout = keel::audiodevice::ChannelLayout::Planar;
+                        cfg.detect_rt_allocations = true;
+
+                        const u64 irqs_before = xhci.irq_count();
+                        Atomic<u32> wrong_cpu{0u};
+                        f32 phase = 0.0f;
+                        auto sr = ctx.open_stream(
+                            cfg,
+                            [rt_cpu, &wrong_cpu, &phase](keel::audiodevice::ProcessContext& pctx) noexcept {
+                                if (current_cpu_id() != rt_cpu) {
+                                    wrong_cpu.fetch_add(1u, MemoryOrder::Relaxed);
+                                }
+                                auto l = pctx.out_channel<f32>(0u);
+                                auto r = pctx.out_channel<f32>(1u);
+                                constexpr f32 kStep = 440.0f / 48000.0f;
+                                for (u32 f = 0u; f < pctx.frame_count; ++f) {
+                                    const f32 u = (phase < 0.5f) ? (phase * 4.0f - 1.0f)
+                                                                 : (3.0f - phase * 4.0f);
+                                    l[f] = 0.15f * u;
+                                    r[f] = 0.15f * u;
+                                    phase += kStep;
+                                    if (phase >= 1.0f) phase -= 1.0f;
+                                }
+                                return keel::audiodevice::CallbackResult::Continue;
+                            },
+                            default_allocator());
+                        st.check(sr.is_ok(), "m7_2.irq_stream_open");
+                        if (sr.is_ok()) {
+                            auto& stream = sr.value();
+                            st.check(stream.start().is_ok(), "m7_2.irq_stream_start");
+                            const u64 dl = monotonic_ns() + u64{1500000000};
+                            while (monotonic_ns() < dl) {
+                                if (stream.metrics().frames_processed >= 1440u) break;
+                                keel::sleep_ms(10u);
+                            }
+                            const auto m = stream.metrics();
+                            const u64 irqs_delta = xhci.irq_count() - irqs_before;
+                            keel::println("[M7.2] IRQ-driven RT audio cpu={} frames={} cbs={} irqs={} wrong_cpu={} rt_alloc_viols={}",
+                                          rt_cpu, m.frames_processed, m.callback_count, irqs_delta,
+                                          wrong_cpu.load(MemoryOrder::Acquire), m.rt_alloc_violations);
+                            st.check(m.frames_processed >= 960u, "m7_2.irq_driven_stream_frames");
+                            st.check(irqs_delta >= 1u, "m7_2.xhci_hw_irqs_fired");
+                            st.check(wrong_cpu.load(MemoryOrder::Acquire) == 0u, "m7_2.rt_worker_pinned_cpu");
+                            st.check(m.rt_alloc_violations == 0u, "m7_2.zero_rt_alloc_violations");
+                            st.check(stream.stop().is_ok(), "m7_2.irq_stream_stop");
+                            stream.close();
+                        }
+                    }
+
+                    // 4. Live USB hot-unplug & hot-replug cycle with AudioContext DeviceChangeCallback.
+                    const usize dis = bus.disconnect_root_port(audio_root_port);
+                    const UsbHotplugSummary hp_rem = usb_audio_sync_bus(pages, bus);
+                    auto after_rem_r = ctx.enumerate_devices(default_allocator());
+                    keel::println("[M7.2] Hot-unplug port={} bus_removed={} audio_removed={} ev_rem={}",
+                                  audio_root_port, dis, hp_rem.removed,
+                                  removed_events.load(MemoryOrder::Acquire));
+                    st.check(dis >= 1u && hp_rem.removed == 1u &&
+                                 removed_events.load(MemoryOrder::Acquire) == 1u &&
+                                 after_rem_r.is_ok() && after_rem_r.value().empty(),
+                             "m7_2.hotplug_removed_event");
+
+                    xhci.flag_port_change(audio_root_port);
+                    const UsbHotplugSummary bus_add = bus.poll_hotplug(pages);
+                    const UsbHotplugSummary hp_add = usb_audio_sync_bus(pages, bus);
+                    auto after_add_r = ctx.enumerate_devices(default_allocator());
+                    keel::println("[M7.2] Hot-replug port={} bus_added={} audio_added={} ev_add={}",
+                                  audio_root_port, bus_add.added, hp_add.added,
+                                  added_events.load(MemoryOrder::Acquire));
+                    st.check(bus_add.added >= 1u && hp_add.added == 1u &&
+                                 added_events.load(MemoryOrder::Acquire) == 1u &&
+                                 after_add_r.is_ok() && after_add_r.value().size() == 1u,
+                             "m7_2.hotplug_added_event");
+
+                    // 5. Stream audio on the freshly hot-replugged USB audio card.
+                    if (after_add_r.is_ok() && after_add_r.value().size() == 1u) {
+                        keel::audiodevice::StreamConfig cfg2{};
+                        cfg2.output.device_id = after_add_r.value()[0].id.as_ref();
+                        cfg2.output.channels = 2u;
+                        cfg2.sample_rate = 48000u;
+                        cfg2.buffer_frames = 128u;
+                        cfg2.format = keel::audiodevice::SampleFormat::F32;
+                        cfg2.layout = keel::audiodevice::ChannelLayout::Planar;
+                        cfg2.detect_rt_allocations = true;
+                        auto sr2 = ctx.open_stream(
+                            cfg2,
+                            [](keel::audiodevice::ProcessContext& pctx) noexcept {
+                                auto l = pctx.out_channel<f32>(0u);
+                                auto r = pctx.out_channel<f32>(1u);
+                                for (u32 f = 0u; f < pctx.frame_count; ++f) {
+                                    l[f] = 0.0f;
+                                    r[f] = 0.0f;
+                                }
+                                return keel::audiodevice::CallbackResult::Continue;
+                            },
+                            default_allocator());
+                        st.check(sr2.is_ok(), "m7_2.post_hotplug_open");
+                        if (sr2.is_ok()) {
+                            auto& stream2 = sr2.value();
+                            st.check(stream2.start().is_ok(), "m7_2.post_hotplug_start");
+                            const u64 dl2 = monotonic_ns() + u64{1000000000};
+                            while (monotonic_ns() < dl2) {
+                                if (stream2.metrics().frames_processed >= 480u) break;
+                                keel::sleep_ms(10u);
+                            }
+                            const auto m2 = stream2.metrics();
+                            st.check(m2.frames_processed >= 480u && m2.rt_alloc_violations == 0u,
+                                     "m7_2.post_hotplug_stream_ok");
+                            keel::discard(stream2.stop());
+                            stream2.close();
+                        }
+                    }
+                }
+            }
+            usb_audio_detach_bus();
+#endif
+            bus.shutdown();
+        }
+        xhci.shutdown();
+    }
+    if (ecam_virt) {
+        mmu_unmap_mmio(ecam_virt, ecam_bytes);
+    }
+    pci.reset();
+
+    sched_reap_detached();
+    const usize free_pages_after = pages.free_pages();
+    const usize heap_free_after = freestanding_heap_free_bytes();
+    st.check(free_pages_after == free_pages_before, "m7_2.zero_page_leaks");
+    st.check(heap_free_after == heap_free_before, "m7_2.zero_heap_leaks");
+
+    keel::println("[PASS] M7.2 XhciControllerProfile + IRQ-driven RT USB Audio + Live Hot-Plug + PS/2 Probe");
+}
 #endif
 
 inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
@@ -4006,6 +4242,7 @@ inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     test_hardware_net_and_ftp_pal(pages, st);
     test_m6_framebuffer_and_usb(pages, fb, st);
     test_m7_1_realtime_and_msi(pages, st);
+    test_m7_2_irq_usbaudio_and_hotplug(pages, st);
     const u64 t1 = monotonic_ticks();
     st.check(t1 >= t0, "clock.monotonic");
     st.check(freq > 0u, "clock.calibrated_freq");

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "keel/atomic.h"
 #include "keel/bare/dma.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/usb.h"
@@ -320,8 +321,19 @@ public:
     void shutdown() noexcept;
 
     [[nodiscard]] bool is_initialized() const noexcept { return m_initialized; }
+    [[nodiscard]] bool is_stream_open() const noexcept { return m_stream_open; }
     [[nodiscard]] bool is_streaming() const noexcept { return m_streaming; }
+    [[nodiscard]] bool is_disconnected() const noexcept { return m_disconnected.load(MemoryOrder::Acquire); }
+    void mark_disconnected() noexcept {
+        m_disconnected.store(true, MemoryOrder::Release);
+        m_streaming = false;
+    }
+    [[nodiscard]] const UsbBus* bus() const noexcept { return m_bus; }
+    [[nodiscard]] XhciController* controller() const noexcept { return m_bus ? m_bus->controller() : nullptr; }
     [[nodiscard]] u8 slot_id() const noexcept { return m_slot_id; }
+    [[nodiscard]] u8 root_port() const noexcept { return m_dev_record.root_port; }
+    [[nodiscard]] u16 vendor_id() const noexcept { return m_dev_record.dev_desc.vendor_id; }
+    [[nodiscard]] u16 product_id() const noexcept { return m_dev_record.dev_desc.product_id; }
     [[nodiscard]] StringRef device_id() const noexcept { return m_device_id.as_ref(); }
     [[nodiscard]] StringRef display_name() const noexcept { return m_display_name.as_ref(); }
     [[nodiscard]] const UsbAudioTopology* topology() const noexcept { return m_topo.get(); }
@@ -408,6 +420,7 @@ private:
 
     PageBitmapAllocator* m_pages = nullptr;
     UsbBus* m_bus = nullptr;
+    UsbDeviceRecord m_dev_record{};
     const UsbDeviceRecord* m_dev = nullptr;
     u8 m_slot_id = 0u;
     UsbSpeed m_speed = UsbSpeed::Unknown;
@@ -419,6 +432,7 @@ private:
     bool m_initialized = false;
     bool m_stream_open = false;
     bool m_streaming = false;
+    Atomic<bool> m_disconnected{false};
     Mutex m_lifecycle_mu{};
 
     u32 m_active_rate = 48000u;
@@ -433,8 +447,14 @@ private:
 };
 
 // Thread-safe kernel registry of active USB audio devices attached on a UsbBus (used by keel::audiodevice PAL).
+using UsbAudioHotplugListener = void (*)(bool added, StringRef device_id) noexcept;
 [[nodiscard]] Result<usize> usb_audio_attach_bus(PageBitmapAllocator& pages, UsbBus& bus) noexcept;
+[[nodiscard]] Result<usize> usb_audio_attach_buses(PageBitmapAllocator& pages, ArrayRef<UsbBus*> buses) noexcept;
+[[nodiscard]] UsbHotplugSummary usb_audio_sync_bus(PageBitmapAllocator& pages, UsbBus& bus) noexcept;
+[[nodiscard]] UsbHotplugSummary usb_audio_sync_buses(PageBitmapAllocator& pages, ArrayRef<UsbBus*> buses) noexcept;
 void usb_audio_detach_bus() noexcept;
+[[nodiscard]] bool usb_audio_is_bus_attached() noexcept;
+void usb_audio_set_hotplug_listener(UsbAudioHotplugListener fn) noexcept;
 [[nodiscard]] usize usb_audio_device_count() noexcept;
 [[nodiscard]] UsbAudioDevice* usb_audio_device_at(usize index) noexcept;
 [[nodiscard]] UsbAudioDevice* usb_audio_find_device(StringRef device_id) noexcept;

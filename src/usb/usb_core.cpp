@@ -461,6 +461,120 @@ Result<usize> UsbBus::register_device(u8 parent_slot_id,
     return idx;
 }
 
+usize UsbBus::disconnect_root_port(u8 root_port) noexcept {
+    if (root_port == 0u) return 0u;
+    if (root_port < m_port_fail_strikes.size()) {
+        m_port_fail_strikes[root_port] = 0u;
+    }
+
+    // Disable xHCI slots in descending tier order (leaf devices first, then parent hubs).
+    for (i32 tier = 8; tier >= 1; --tier) {
+        for (usize i = 0u; i < m_devices.size(); ++i) {
+            if (m_devices[i].root_port == root_port && as<i32>(m_devices[i].tier) == tier) {
+                if (m_xhci && m_xhci->is_initialized() && m_devices[i].slot_id != 0u) {
+                    keel::discard(m_xhci->disable_slot(m_devices[i].slot_id));
+                }
+            }
+        }
+    }
+
+    usize write_idx = 0u;
+    usize removed = 0u;
+    for (usize i = 0u; i < m_devices.size(); ++i) {
+        if (m_devices[i].root_port == root_port) {
+            ++removed;
+            continue;
+        }
+        if (write_idx != i) {
+            m_devices[write_idx] = keel::move(m_devices[i]);
+        }
+        ++write_idx;
+    }
+    if (removed > 0u) {
+        m_devices.resize(write_idx);
+    }
+    return removed;
+}
+
+UsbHotplugSummary UsbBus::poll_hotplug(PageBitmapAllocator& pages) {
+    UsbHotplugSummary summary{};
+    if (!m_xhci || !m_xhci->is_initialized()) {
+        return summary;
+    }
+    m_xhci->poll_events();
+
+    const bool force_all = m_force_rescan;
+    m_force_rescan = false;
+
+    const u8 ports = m_xhci->root_port_count();
+    for (u8 p = 1u; p <= ports; ++p) {
+        bool has_existing = false;
+        for (usize i = 0u; i < m_devices.size(); ++i) {
+            if (m_devices[i].root_port == p) {
+                has_existing = true;
+                break;
+            }
+        }
+
+        bool connected = false;
+        const bool changed = m_xhci->query_and_ack_port_change(p, connected);
+        if (!changed) {
+            connected = m_xhci->is_port_connected(p);
+        }
+        if ((!connected || changed) && p < m_port_fail_strikes.size()) {
+            m_port_fail_strikes[p] = 0u;
+        }
+
+        if (has_existing && (!connected || changed)) {
+            summary.removed += disconnect_root_port(p);
+            has_existing = false;
+        }
+
+        const bool retry_pending = (p < m_port_fail_strikes.size()) &&
+                                   (m_port_fail_strikes[p] > 0u) &&
+                                   (m_port_fail_strikes[p] < 3u);
+        if (!has_existing && connected && (changed || force_all || retry_pending)) {
+            // 25 ms debounce for real USB-C / XMOS DSP hot-plug bounce before port reset.
+            if (changed || retry_pending) {
+                if (sched_is_active()) {
+                    sched_sleep_ns(25000000ULL);
+                } else {
+                    sleep_us(25000u);
+                }
+                if (!m_xhci->is_port_connected(p)) {
+                    continue;
+                }
+            }
+
+            bool enum_ok = false;
+            UsbSpeed speed = UsbSpeed::Unknown;
+            if (m_xhci->reset_and_enable_root_port(p, speed).is_ok() && speed != UsbSpeed::Unknown) {
+                const usize before = m_devices.size();
+                auto idx_r = register_device(0u, p, 0u, 1u, 0u, speed, 0u, 0u);
+                if (idx_r.is_ok()) {
+                    enum_ok = true;
+                    const usize dev_idx = idx_r.value();
+                    if (m_devices[dev_idx].is_hub()) {
+                        keel::discard(usb_enumerate_hub_children(pages, *m_xhci, *this, dev_idx));
+                    }
+                    summary.added += (m_devices.size() - before);
+                }
+            }
+            if (p < m_port_fail_strikes.size()) {
+                if (enum_ok) {
+                    m_port_fail_strikes[p] = 0u;
+                } else if (m_port_fail_strikes[p] < 3u) {
+                    ++m_port_fail_strikes[p];
+                }
+            }
+            // Clear any CSC raised by the port reset itself so the next poll stays quiet.
+            bool ack_conn = false;
+            keel::discard(m_xhci->query_and_ack_port_change(p, ack_conn));
+        }
+    }
+    return summary;
+}
+
 Result<usize> UsbBus::enumerate(PageBitmapAllocator& pages, XhciController& xhci) {
     shutdown();
     if (!xhci.is_initialized()) {
@@ -470,17 +584,27 @@ Result<usize> UsbBus::enumerate(PageBitmapAllocator& pages, XhciController& xhci
 
     const u8 ports = xhci.root_port_count();
     for (u8 p = 1u; p <= ports; ++p) {
-        if (!xhci.is_port_connected(p)) continue;
+        if (!xhci.is_port_connected(p)) {
+            bool dummy = false;
+            keel::discard(xhci.query_and_ack_port_change(p, dummy));
+            continue;
+        }
         UsbSpeed speed = UsbSpeed::Unknown;
         if (xhci.reset_and_enable_root_port(p, speed).is_err() || speed == UsbSpeed::Unknown) {
+            bool dummy = false;
+            keel::discard(xhci.query_and_ack_port_change(p, dummy));
             continue;
         }
         auto idx_r = register_device(0u, p, 0u, 1u, 0u, speed, 0u, 0u);
-        if (idx_r.is_err()) continue;
-        const usize dev_idx = idx_r.value();
-        if (m_devices[dev_idx].is_hub()) {
-            keel::discard(usb_enumerate_hub_children(pages, xhci, *this, dev_idx));
+        if (idx_r.is_ok()) {
+            const usize dev_idx = idx_r.value();
+            if (m_devices[dev_idx].is_hub()) {
+                keel::discard(usb_enumerate_hub_children(pages, xhci, *this, dev_idx));
+            }
         }
+        // Clear initial boot CSC / latched Port Status Change so the first poll_hotplug stays idle.
+        bool dummy = false;
+        keel::discard(xhci.query_and_ack_port_change(p, dummy));
     }
     return m_devices.size();
 }
@@ -495,6 +619,8 @@ void UsbBus::shutdown() noexcept {
     }
     m_devices.clear();
     m_devices.shrink_to_fit();
+    m_port_fail_strikes.fill(0u);
+    m_force_rescan = false;
     m_xhci = nullptr;
 }
 

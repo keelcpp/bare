@@ -1,5 +1,10 @@
 #include "audiodevice_internal.h"
+#include "keel/bare/cpu.h"
+#include "keel/bare/sched.h"
+#include "keel/bare/smp.h"
+#include "keel/bare/spinlock.h"
 #include "keel/bare/usb_audio.h"
+#include "keel/bare/xhci.h"
 #include "keel/format.h"
 #include "keel/thread.h"
 #include "keel/time.h"
@@ -13,6 +18,32 @@ struct UsbAudioContext {
     Mutex cb_mutex;
     DeviceChangeCallback change_cb;
 };
+
+constexpr usize kMaxLiveAudioContexts = 8u;
+constinit bare::IrqSpinLock g_ctx_reg_lock{};
+constinit StaticArray<UsbAudioContext*, kMaxLiveAudioContexts> g_live_contexts{};
+constinit bool g_hotplug_hook_installed = false;
+
+void on_bare_usb_audio_hotplug(bool added, StringRef device_id) noexcept {
+    StaticArray<UsbAudioContext*, kMaxLiveAudioContexts> snapshot{};
+    usize count = 0u;
+    {
+        bare::IrqSpinLockGuard guard(g_ctx_reg_lock);
+        for (usize i = 0u; i < kMaxLiveAudioContexts; ++i) {
+            if (g_live_contexts[i]) {
+                snapshot[count++] = g_live_contexts[i];
+            }
+        }
+    }
+    const DeviceEvent ev = added ? DeviceEvent::Added : DeviceEvent::Removed;
+    for (usize i = 0u; i < count; ++i) {
+        UsbAudioContext* ctx = snapshot[i];
+        LockGuard<Mutex> lock(ctx->cb_mutex);
+        if (ctx->change_cb) {
+            ctx->change_cb(ev, device_id);
+        }
+    }
+}
 
 struct UsbAudioStream {
     Allocator* alloc = nullptr;
@@ -28,6 +59,8 @@ struct UsbAudioStream {
     PlanarFifo cap_fifo_f32;
     PlanarF64Fifo cap_fifo_f64;
     Atomic<bool> stop_flag{false};
+    u64 rt_handle = 0u;
+    bool has_rt_handle = false;
     Thread worker;
 };
 
@@ -99,19 +132,44 @@ struct UsbAudioStream {
 }
 
 Result<void*> usbaudio_create_context(Allocator* alloc) {
-    if (bare::usb_audio_device_count() == 0u) {
+    if (bare::usb_audio_device_count() == 0u && !bare::usb_audio_is_bus_attached()) {
         return Error(ErrorCode::NotFound);
     }
     void* mem = alloc->try_alloc_bytes(sizeof(UsbAudioContext), alignof(UsbAudioContext));
     if (!mem) return Error(ErrorCode::Overflow);
     auto* ctx = ::new (mem) UsbAudioContext{};
     ctx->alloc = alloc;
+    bool need_hook = false;
+    {
+        bare::IrqSpinLockGuard guard(g_ctx_reg_lock);
+        for (usize i = 0u; i < kMaxLiveAudioContexts; ++i) {
+            if (!g_live_contexts[i]) {
+                g_live_contexts[i] = ctx;
+                break;
+            }
+        }
+        if (!g_hotplug_hook_installed) {
+            g_hotplug_hook_installed = true;
+            need_hook = true;
+        }
+    }
+    if (need_hook) {
+        bare::usb_audio_set_hotplug_listener(&on_bare_usb_audio_hotplug);
+    }
     return static_cast<void*>(ctx);
 }
 
 void usbaudio_destroy_context(void* raw_ctx, Allocator* alloc) {
     if (!raw_ctx) return;
     auto* ctx = static_cast<UsbAudioContext*>(raw_ctx);
+    {
+        bare::IrqSpinLockGuard guard(g_ctx_reg_lock);
+        for (usize i = 0u; i < kMaxLiveAudioContexts; ++i) {
+            if (g_live_contexts[i] == ctx) {
+                g_live_contexts[i] = nullptr;
+            }
+        }
+    }
     ctx->~UsbAudioContext();
     alloc->free_bytes(ctx, sizeof(UsbAudioContext), alignof(UsbAudioContext));
 }
@@ -216,6 +274,142 @@ Result<void*> usbaudio_open_stream(void* /*raw_ctx*/, StreamRuntime* rt, const S
     return static_cast<void*>(s);
 }
 
+void usbaudio_rt_worker_entry(void* arg) noexcept {
+    auto* s = static_cast<UsbAudioStream*>(arg);
+    while (!s->stop_flag.load(MemoryOrder::Acquire)) {
+        // Snapshot xHCI IRQ sequence BEFORE polling completions so no wakeup edge is missed.
+        bare::XhciController* xhci = s->dev ? s->dev->controller() : nullptr;
+        u32 seen_seq = xhci ? xhci->current_irq_seq() : 0u;
+
+        bare::UsbAudioPumpStatus pst{};
+        s->dev->service_feedback_and_clock_capture(pst);
+        if (pst.device_error) {
+            s->stop_flag.store(true, MemoryOrder::Release);
+            s->rt->state.store(StreamState::Stopped, MemoryOrder::Release);
+            break;
+        }
+        bool did_work = false;
+
+        if (s->rt->input_channels > 0u && s->rt->output_channels == 0u) {
+            if (s->high_precision) {
+                while (s->dev->poll_completed_in(
+                    nullptr, s->in_f64.planes, s->rt->input_channels, s->max_in_frames, pst)) {
+                    did_work = true;
+                    const CallbackResult r = s->rt->process_hardware_f64_planar(
+                        s->in_f64.planes, nullptr, pst.in_frames, to_stream_status(pst), monotonic_ns());
+                    if (r != CallbackResult::Continue) {
+                        s->stop_flag.store(true, MemoryOrder::Release);
+                        s->rt->state.store(StreamState::Stopped, MemoryOrder::Release);
+                        break;
+                    }
+                    pst = bare::UsbAudioPumpStatus{};
+                }
+            } else {
+                while (s->dev->poll_completed_in(
+                    s->in_f32.planes, nullptr, s->rt->input_channels, s->max_in_frames, pst)) {
+                    did_work = true;
+                    const CallbackResult r = s->rt->process_hardware_f32_planar(
+                        s->in_f32.planes, nullptr, pst.in_frames, to_stream_status(pst), monotonic_ns());
+                    if (r != CallbackResult::Continue) {
+                        s->stop_flag.store(true, MemoryOrder::Release);
+                        s->rt->state.store(StreamState::Stopped, MemoryOrder::Release);
+                        break;
+                    }
+                    pst = bare::UsbAudioPumpStatus{};
+                }
+            }
+        } else if (s->rt->output_channels > 0u) {
+            auto drain_capture = [&]() noexcept {
+                if (s->rt->input_channels == 0u) return;
+                if (s->high_precision) {
+                    while (s->dev->poll_completed_in(
+                        nullptr, s->in_f64.planes, s->rt->input_channels, s->max_in_frames, pst)) {
+                        if (pst.in_frames > 0u) {
+                            const u32 pushed = s->cap_fifo_f64.push(s->in_f64.planes, pst.in_frames);
+                            if (pushed < pst.in_frames) pst.input_overflow = true;
+                        }
+                        did_work = true;
+                    }
+                } else {
+                    while (s->dev->poll_completed_in(
+                        s->in_f32.planes, nullptr, s->rt->input_channels, s->max_in_frames, pst)) {
+                        if (pst.in_frames > 0u) {
+                            const u32 pushed = s->cap_fifo_f32.push(s->in_f32.planes, pst.in_frames);
+                            if (pushed < pst.in_frames) pst.input_overflow = true;
+                        }
+                        did_work = true;
+                    }
+                }
+            };
+
+            drain_capture();
+            for (u32 iter = 0u; iter < 8u; ++iter) {
+                if (s->stop_flag.load(MemoryOrder::Acquire)) break;
+                const u32 out_frames = s->dev->next_out_slot_frames(pst);
+                if (out_frames == 0u) break;
+                did_work = true;
+                drain_capture();
+
+                if (s->rt->input_channels > 0u) {
+                    if (s->high_precision) {
+                        const u32 popped = s->cap_fifo_f64.pop(s->in_f64.planes, out_frames);
+                        if (popped < out_frames) {
+                            for (u32 c = 0u; c < s->rt->input_channels; ++c) {
+                                mem_zero(s->in_f64.planes[c] + popped,
+                                         as<usize>(out_frames - popped) * sizeof(f64));
+                            }
+                        }
+                    } else {
+                        const u32 popped = s->cap_fifo_f32.pop(s->in_f32.planes, out_frames);
+                        if (popped < out_frames) {
+                            for (u32 c = 0u; c < s->rt->input_channels; ++c) {
+                                mem_zero(s->in_f32.planes[c] + popped,
+                                         as<usize>(out_frames - popped) * sizeof(f32));
+                            }
+                        }
+                    }
+                }
+
+                CallbackResult r = CallbackResult::Continue;
+                if (s->high_precision) {
+                    r = s->rt->process_hardware_f64_planar(
+                        s->rt->input_channels > 0u ? s->in_f64.planes : nullptr,
+                        s->out_f64.planes,
+                        out_frames,
+                        to_stream_status(pst),
+                        monotonic_ns());
+                    keel::discard(s->dev->submit_out_slot(
+                        nullptr, s->out_f64.planes, s->rt->output_channels, out_frames, pst));
+                } else {
+                    r = s->rt->process_hardware_f32_planar(
+                        s->rt->input_channels > 0u ? s->in_f32.planes : nullptr,
+                        s->out_f32.planes,
+                        out_frames,
+                        to_stream_status(pst),
+                        monotonic_ns());
+                    keel::discard(s->dev->submit_out_slot(
+                        s->out_f32.planes, nullptr, s->rt->output_channels, out_frames, pst));
+                }
+                if (r != CallbackResult::Continue) {
+                    s->stop_flag.store(true, MemoryOrder::Release);
+                    s->rt->state.store(StreamState::Stopped, MemoryOrder::Release);
+                    break;
+                }
+                pst = bare::UsbAudioPumpStatus{};
+            }
+        }
+
+        if (!did_work && !s->stop_flag.load(MemoryOrder::Acquire)) {
+            if (xhci) {
+                const u64 wait_ns = xhci->is_irq_enabled() ? u64{2000000} : u64{250000};
+                xhci->wait_for_event(seen_seq, wait_ns);
+            } else {
+                sleep_ns(u64{250000});
+            }
+        }
+    }
+}
+
 Error usbaudio_start_stream(void* raw_stream) {
     auto* s = static_cast<UsbAudioStream*>(raw_stream);
     s->rt->reset_rt_state();
@@ -228,130 +422,31 @@ Error usbaudio_start_stream(void* raw_stream) {
     s->stop_flag.store(false, MemoryOrder::Release);
     s->rt->state.store(StreamState::Running, MemoryOrder::Release);
 
+    if (bare::sched_is_active()) {
+        bare::XhciController* xhci = s->dev ? s->dev->controller() : nullptr;
+        const u32 default_cpu = (bare::online_cpu_count() > 1u) ? (bare::online_cpu_count() - 1u) : 0u;
+        const u32 target_cpu = (xhci && xhci->is_irq_enabled()) ? xhci->irq_target_cpu() : default_cpu;
+
+        bare::SchedThreadOptions opts{};
+        opts.name = StringRef("keel_usbaudio_rt");
+        opts.stack_pages = 16u;
+        opts.priority = bare::SchedPriority::RealTime;
+        opts.cpu_affinity_mask = u64{1} << target_cpu;
+        auto hr = bare::sched_spawn_thread_ex(&usbaudio_rt_worker_entry, s, opts);
+        if (hr.is_err()) {
+            s->dev->stop_stream();
+            s->rt->state.store(StreamState::Stopped, MemoryOrder::Release);
+            return hr.error();
+        }
+        s->rt_handle = hr.value();
+        s->has_rt_handle = true;
+        return Error::ok();
+    }
+
     auto thr_r = Thread::spawn(
-        [s]() {
-            while (!s->stop_flag.load(MemoryOrder::Acquire)) {
-                bare::UsbAudioPumpStatus pst{};
-                s->dev->service_feedback_and_clock_capture(pst);
-                bool did_work = false;
-
-                if (s->rt->input_channels > 0u && s->rt->output_channels == 0u) {
-                    if (s->high_precision) {
-                        while (s->dev->poll_completed_in(
-                            nullptr, s->in_f64.planes, s->rt->input_channels, s->max_in_frames, pst)) {
-                            did_work = true;
-                            const CallbackResult r = s->rt->process_hardware_f64_planar(
-                                s->in_f64.planes, nullptr, pst.in_frames, to_stream_status(pst), monotonic_ns());
-                            if (r != CallbackResult::Continue) {
-                                s->stop_flag.store(true, MemoryOrder::Release);
-                                s->rt->state.store(StreamState::Stopped, MemoryOrder::Release);
-                                break;
-                            }
-                            pst = bare::UsbAudioPumpStatus{};
-                        }
-                    } else {
-                        while (s->dev->poll_completed_in(
-                            s->in_f32.planes, nullptr, s->rt->input_channels, s->max_in_frames, pst)) {
-                            did_work = true;
-                            const CallbackResult r = s->rt->process_hardware_f32_planar(
-                                s->in_f32.planes, nullptr, pst.in_frames, to_stream_status(pst), monotonic_ns());
-                            if (r != CallbackResult::Continue) {
-                                s->stop_flag.store(true, MemoryOrder::Release);
-                                s->rt->state.store(StreamState::Stopped, MemoryOrder::Release);
-                                break;
-                            }
-                            pst = bare::UsbAudioPumpStatus{};
-                        }
-                    }
-                } else if (s->rt->output_channels > 0u) {
-                    auto drain_capture = [&]() noexcept {
-                        if (s->rt->input_channels == 0u) return;
-                        if (s->high_precision) {
-                            while (s->dev->poll_completed_in(
-                                nullptr, s->in_f64.planes, s->rt->input_channels, s->max_in_frames, pst)) {
-                                if (pst.in_frames > 0u) {
-                                    const u32 pushed = s->cap_fifo_f64.push(s->in_f64.planes, pst.in_frames);
-                                    if (pushed < pst.in_frames) pst.input_overflow = true;
-                                }
-                                did_work = true;
-                            }
-                        } else {
-                            while (s->dev->poll_completed_in(
-                                s->in_f32.planes, nullptr, s->rt->input_channels, s->max_in_frames, pst)) {
-                                if (pst.in_frames > 0u) {
-                                    const u32 pushed = s->cap_fifo_f32.push(s->in_f32.planes, pst.in_frames);
-                                    if (pushed < pst.in_frames) pst.input_overflow = true;
-                                }
-                                did_work = true;
-                            }
-                        }
-                    };
-
-                    drain_capture();
-                    for (u32 iter = 0u; iter < 8u; ++iter) {
-                        if (s->stop_flag.load(MemoryOrder::Acquire)) break;
-                        const u32 out_frames = s->dev->next_out_slot_frames(pst);
-                        if (out_frames == 0u) break;
-                        did_work = true;
-                        drain_capture();
-
-                        if (s->rt->input_channels > 0u) {
-                            if (s->high_precision) {
-                                const u32 popped = s->cap_fifo_f64.pop(s->in_f64.planes, out_frames);
-                                if (popped < out_frames) {
-                                    for (u32 c = 0u; c < s->rt->input_channels; ++c) {
-                                        mem_zero(s->in_f64.planes[c] + popped,
-                                                 as<usize>(out_frames - popped) * sizeof(f64));
-                                    }
-                                }
-                            } else {
-                                const u32 popped = s->cap_fifo_f32.pop(s->in_f32.planes, out_frames);
-                                if (popped < out_frames) {
-                                    for (u32 c = 0u; c < s->rt->input_channels; ++c) {
-                                        mem_zero(s->in_f32.planes[c] + popped,
-                                                 as<usize>(out_frames - popped) * sizeof(f32));
-                                    }
-                                }
-                            }
-                        }
-
-                        CallbackResult r = CallbackResult::Continue;
-                        if (s->high_precision) {
-                            r = s->rt->process_hardware_f64_planar(
-                                s->rt->input_channels > 0u ? s->in_f64.planes : nullptr,
-                                s->out_f64.planes,
-                                out_frames,
-                                to_stream_status(pst),
-                                monotonic_ns());
-                            keel::discard(s->dev->submit_out_slot(
-                                nullptr, s->out_f64.planes, s->rt->output_channels, out_frames, pst));
-                        } else {
-                            r = s->rt->process_hardware_f32_planar(
-                                s->rt->input_channels > 0u ? s->in_f32.planes : nullptr,
-                                s->out_f32.planes,
-                                out_frames,
-                                to_stream_status(pst),
-                                monotonic_ns());
-                            keel::discard(s->dev->submit_out_slot(
-                                s->out_f32.planes, nullptr, s->rt->output_channels, out_frames, pst));
-                        }
-                        if (r != CallbackResult::Continue) {
-                            s->stop_flag.store(true, MemoryOrder::Release);
-                            s->rt->state.store(StreamState::Stopped, MemoryOrder::Release);
-                            break;
-                        }
-                        pst = bare::UsbAudioPumpStatus{};
-                    }
-                }
-
-                if (!did_work && !s->stop_flag.load(MemoryOrder::Acquire)) {
-                    sleep_ns(u64{250000}); // 250 us yield keeps SMP responsive between Isoch service intervals.
-                }
-            }
-        },
+        [s]() { usbaudio_rt_worker_entry(s); },
         "keel_usbaudio_rt",
         s->alloc);
-
     if (thr_r.is_err()) {
         s->dev->stop_stream();
         s->rt->state.store(StreamState::Stopped, MemoryOrder::Release);
@@ -365,7 +460,14 @@ Error usbaudio_stop_stream(void* raw_stream) {
     auto* s = static_cast<UsbAudioStream*>(raw_stream);
     s->rt->state.store(StreamState::Stopping, MemoryOrder::Release);
     s->stop_flag.store(true, MemoryOrder::Release);
-    if (s->worker.joinable()) {
+    if (bare::XhciController* xhci = s->dev ? s->dev->controller() : nullptr) {
+        xhci->wake_event_waiters();
+    }
+    if (s->has_rt_handle) {
+        keel::discard(bare::sched_join_thread(s->rt_handle));
+        s->rt_handle = 0u;
+        s->has_rt_handle = false;
+    } else if (s->worker.joinable()) {
         s->worker.join();
     }
     s->dev->stop_stream();

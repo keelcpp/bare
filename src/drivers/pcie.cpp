@@ -106,8 +106,15 @@ Error PcieBus::init(PcieConfigOps ops,
         m_mmio32_cursor += 0x100000ULL;
     }
     m_mmio64_cursor = mmio64.pci_bus_base;
-    m_device_count = 0u;
+    m_devices.clear();
     return Error::ok();
+}
+
+void PcieBus::reset() noexcept {
+    m_devices.clear();
+    m_devices.shrink_to_fit();
+    m_ops = PcieConfigOps{};
+    m_ecam_ctx = EcamCtx{};
 }
 
 Error PcieBus::init_ecam(void* ecam_virt_base,
@@ -130,7 +137,7 @@ Error PcieBus::init_ecam(void* ecam_virt_base,
         m_mmio32_cursor += 0x100000ULL;
     }
     m_mmio64_cursor = mmio64.pci_bus_base;
-    m_device_count = 0u;
+    m_devices.clear();
     return Error::ok();
 }
 
@@ -244,7 +251,8 @@ Result<usize> PcieBus::enumerate() noexcept {
     if (!is_initialized()) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
-    m_device_count = 0u;
+    m_devices.clear();
+    m_devices.reserve(32u);
     m_mmio32_cursor = m_mmio32.pci_bus_base;
     if (m_mmio32.size > 0x100000ULL && m_mmio32_cursor == 0u) {
         m_mmio32_cursor += 0x100000ULL;
@@ -270,7 +278,7 @@ Result<usize> PcieBus::enumerate() noexcept {
                 if (vid == 0xFFFFu || vid == 0x0000u) {
                     continue;
                 }
-                if (m_device_count >= kMaxDevices) {
+                if (m_devices.size() >= kMaxDevices) {
                     break;
                 }
 
@@ -292,67 +300,101 @@ Result<usize> PcieBus::enumerate() noexcept {
 
                 if ((info.header_type & 0x7Fu) == 0u) {
                     const u16 orig_cmd = read_cfg16(bdf, 0x04u);
-                    // Disable I/O & Memory decode while probing BAR sizes.
-                    write_cfg16(bdf, 0x04u, as<u16>(orig_cmd & ~0x0003u));
+                    // Never disable Memory Space decode or probe 0xFFFFFFFF on active Display Controllers
+                    // (would blank live UEFI GOP eDP panel scanout) or System Bridges.
+                    const bool preserve_active_bars =
+                        (info.class_code == 0x03u || info.class_code == 0x06u) &&
+                        ((orig_cmd & 0x0002u) != 0u);
 
-                    for (u32 i = 0u; i < 6u; ++i) {
-                        const u16 bar_reg = as<u16>(0x10u + i * 4u);
-                        const u32 orig_lo = read_cfg32(bdf, bar_reg);
-                        if ((orig_lo & 1u) != 0u) {
-                            continue; // I/O BAR
+                    if (preserve_active_bars) {
+                        for (u32 i = 0u; i < 6u; ++i) {
+                            const u16 bar_reg = as<u16>(0x10u + i * 4u);
+                            const u32 orig_lo = read_cfg32(bdf, bar_reg);
+                            if ((orig_lo & 1u) != 0u) {
+                                continue; // I/O BAR
+                            }
+                            const u32 type = (orig_lo >> 1) & 0x03u;
+                            const bool is_64 = (type == 0x02u) && (i < 5u);
+                            const bool prefetch = (orig_lo & 0x08u) != 0u;
+                            const u32 orig_hi = is_64 ? read_cfg32(bdf, as<u16>(bar_reg + 4u)) : 0u;
+                            const u64 bus_addr = (as<u64>(orig_hi) << 32) | as<u64>(orig_lo & 0xFFFFFFF0u);
+                            if (bus_addr != 0u) {
+                                PcieBar bar{};
+                                bar.is_mmio = true;
+                                bar.is_64bit = is_64;
+                                bar.prefetchable = prefetch;
+                                bar.size = 0u; // Active firmware BAR preserved without destructive sizing
+                                bar.pci_bus_addr = bus_addr;
+                                bar.phys_addr = translate_bus_to_phys(bus_addr, is_64);
+                                info.bars[i] = bar;
+                            }
+                            if (is_64) {
+                                ++i;
+                            }
                         }
-                        const u32 type = (orig_lo >> 1) & 0x03u;
-                        const bool is_64 = (type == 0x02u) && (i < 5u);
-                        const bool prefetch = (orig_lo & 0x08u) != 0u;
-                        const u32 orig_hi = is_64 ? read_cfg32(bdf, as<u16>(bar_reg + 4u)) : 0u;
+                    } else {
+                        // Disable I/O & Memory decode while probing BAR sizes.
+                        write_cfg16(bdf, 0x04u, as<u16>(orig_cmd & ~0x0003u));
 
-                        write_cfg32(bdf, bar_reg, 0xFFFFFFFFu);
-                        if (is_64) {
-                            write_cfg32(bdf, as<u16>(bar_reg + 4u), 0xFFFFFFFFu);
-                        }
-                        const u32 mask_lo = read_cfg32(bdf, bar_reg);
-                        const u32 mask_hi = is_64 ? read_cfg32(bdf, as<u16>(bar_reg + 4u)) : 0xFFFFFFFFu;
+                        for (u32 i = 0u; i < 6u; ++i) {
+                            const u16 bar_reg = as<u16>(0x10u + i * 4u);
+                            const u32 orig_lo = read_cfg32(bdf, bar_reg);
+                            if ((orig_lo & 1u) != 0u) {
+                                continue; // I/O BAR
+                            }
+                            const u32 type = (orig_lo >> 1) & 0x03u;
+                            const bool is_64 = (type == 0x02u) && (i < 5u);
+                            const bool prefetch = (orig_lo & 0x08u) != 0u;
+                            const u32 orig_hi = is_64 ? read_cfg32(bdf, as<u16>(bar_reg + 4u)) : 0u;
 
-                        // Restore original BAR value.
-                        write_cfg32(bdf, bar_reg, orig_lo);
-                        if (is_64) {
-                            write_cfg32(bdf, as<u16>(bar_reg + 4u), orig_hi);
+                            write_cfg32(bdf, bar_reg, 0xFFFFFFFFu);
+                            if (is_64) {
+                                write_cfg32(bdf, as<u16>(bar_reg + 4u), 0xFFFFFFFFu);
+                            }
+                            const u32 mask_lo = read_cfg32(bdf, bar_reg);
+                            const u32 mask_hi = is_64 ? read_cfg32(bdf, as<u16>(bar_reg + 4u)) : 0xFFFFFFFFu;
+
+                            // Restore original BAR value.
+                            write_cfg32(bdf, bar_reg, orig_lo);
+                            if (is_64) {
+                                write_cfg32(bdf, as<u16>(bar_reg + 4u), orig_hi);
+                            }
+
+                            const u64 full_mask = (as<u64>(mask_hi) << 32) | as<u64>(mask_lo & 0xFFFFFFF0u);
+                            if (full_mask == 0u || full_mask == Limits<u64>::kMax) {
+                                if (is_64) ++i;
+                                continue;
+                            }
+                            const u64 size = (~full_mask) + 1ULL;
+                            const u64 bus_addr = (as<u64>(orig_hi) << 32) | as<u64>(orig_lo & 0xFFFFFFF0u);
+                            if (bus_addr != 0u) {
+                                reserve_preassigned_bar(bus_addr, size);
+                            }
+
+                            PcieBar bar{};
+                            bar.is_mmio = true;
+                            bar.is_64bit = is_64;
+                            bar.prefetchable = prefetch;
+                            bar.size = size;
+                            bar.pci_bus_addr = bus_addr;
+                            bar.phys_addr = translate_bus_to_phys(bus_addr, is_64);
+                            info.bars[i] = bar;
+                            if (is_64) {
+                                ++i;
+                            }
                         }
 
-                        const u64 full_mask = (as<u64>(mask_hi) << 32) | as<u64>(mask_lo & 0xFFFFFFF0u);
-                        if (full_mask == 0u || full_mask == Limits<u64>::kMax) {
-                            if (is_64) ++i;
-                            continue;
-                        }
-                        const u64 size = (~full_mask) + 1ULL;
-                        const u64 bus_addr = (as<u64>(orig_hi) << 32) | as<u64>(orig_lo & 0xFFFFFFF0u);
-                        if (bus_addr != 0u) {
-                            reserve_preassigned_bar(bus_addr, size);
-                        }
-
-                        PcieBar bar{};
-                        bar.is_mmio = true;
-                        bar.is_64bit = is_64;
-                        bar.prefetchable = prefetch;
-                        bar.size = size;
-                        bar.pci_bus_addr = bus_addr;
-                        bar.phys_addr = translate_bus_to_phys(bus_addr, is_64);
-                        info.bars[i] = bar;
-                        if (is_64) {
-                            ++i;
-                        }
+                        write_cfg16(bdf, 0x04u, orig_cmd);
                     }
-
-                    write_cfg16(bdf, 0x04u, orig_cmd);
                 }
 
-                m_devices[m_device_count++] = info;
+                m_devices.push_back(info);
             }
         }
     }
 
     // Pass 2: Assign addresses for any unassigned MMIO BARs strictly above reserved firmware ranges.
-    for (usize d_idx = 0u; d_idx < m_device_count; ++d_idx) {
+    for (usize d_idx = 0u; d_idx < m_devices.size(); ++d_idx) {
         PcieDeviceInfo& info = m_devices[d_idx];
         if ((info.header_type & 0x7Fu) != 0u) continue;
         bool has_unassigned = false;
@@ -385,7 +427,7 @@ Result<usize> PcieBus::enumerate() noexcept {
         write_cfg16(info.bdf, 0x04u, orig_cmd);
     }
 
-    return m_device_count;
+    return m_devices.size();
 }
 
 void PcieBus::enable_bus_master_mmio(PcieBdf bdf) const noexcept {
@@ -600,7 +642,7 @@ void PcieBus::disable_msi_or_msix(PcieMsiHandle& handle) noexcept {
 
 const PcieDeviceInfo* PcieBus::find_by_class(u8 cls, u8 sub, u8 prog_if, usize index) const noexcept {
     usize seen = 0u;
-    for (usize i = 0u; i < m_device_count; ++i) {
+    for (usize i = 0u; i < m_devices.size(); ++i) {
         const auto& d = m_devices[i];
         if (d.class_code == cls && d.subclass == sub && d.prog_if == prog_if) {
             if (seen == index) return &d;
@@ -612,7 +654,7 @@ const PcieDeviceInfo* PcieBus::find_by_class(u8 cls, u8 sub, u8 prog_if, usize i
 
 const PcieDeviceInfo* PcieBus::find_by_vendor(u16 vendor_id, Optional<u16> device_id, usize index) const noexcept {
     usize seen = 0u;
-    for (usize i = 0u; i < m_device_count; ++i) {
+    for (usize i = 0u; i < m_devices.size(); ++i) {
         const auto& d = m_devices[i];
         if (d.vendor_id == vendor_id && (!device_id.has_value() || d.device_id == *device_id)) {
             if (seen == index) return &d;

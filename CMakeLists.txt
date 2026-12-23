@@ -34,6 +34,7 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/elf/elf_format.cpp
     src/elf/kmod_loader.cpp
     src/drivers/e1000.cpp
+    src/drivers/input/ps2_kbd_x86.cpp
     src/drivers/nvme.cpp
     src/drivers/pcie.cpp
     src/drivers/ram_block_device.cpp
@@ -52,6 +53,8 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/video/builtin_mono_ttf.cpp
     src/video/fb_console.cpp
     src/usb/xhci.cpp
+    src/usb/xhci_controller_registry.cpp
+    src/usb/controllers/xhci_intel_pch.cpp
     src/usb/usb_core.cpp
     src/usb/usb_hub.cpp
     src/usb/usb_hid.cpp
@@ -127,13 +130,16 @@ if(NOT KEEL_BARE_FREESTANDING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/kernel"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/boards"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/input"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/elf"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/fs"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/net_stack"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/user"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/video"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/usb"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/usb/controllers"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/usb/cards"
+                "${CMAKE_CURRENT_SOURCE_DIR}/apps/live"
             STANDALONE_HEADERS ${KEEL_BARE_BUILD_TESTS}
             TEST_NAME test_guidelines_headers
             WARNINGS ON
@@ -576,6 +582,34 @@ else()
             )
             add_custom_target(bare_kernel_image ALL DEPENDS "${_KERNEL_IMG}")
 
+            # Standalone interactive live boot image (does not disturb bare_boot_test / ctest).
+            add_executable(keel_bare_live
+                src/arch/aarch64/boot.S
+                src/arch/aarch64/gic_timer_aarch64.cpp
+                src/arch/aarch64/mmu_aarch64.cpp
+                src/arch/aarch64/platform.cpp
+                src/arch/aarch64/smp_aarch64.cpp
+                apps/live/live_main.cpp
+            )
+            set_target_properties(keel_bare_live PROPERTIES SUFFIX ".elf")
+            target_link_libraries(keel_bare_live PRIVATE ${_KEEL_BARE_EXTRA_LIBS} keel_bare keel_bare_runtime)
+            target_compile_options(keel_bare_live PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+            if(KEEL_BARE_WARNINGS_AS_ERRORS)
+                target_compile_options(keel_bare_live PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Werror>)
+            endif()
+            target_link_options(keel_bare_live PRIVATE "-Wl,-T,${_LINKER_SCRIPT}" "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/keel_bare_live.map")
+            set_property(TARGET keel_bare_live APPEND PROPERTY LINK_DEPENDS "${_LINKER_SCRIPT}")
+
+            set(_LIVE_KERNEL_IMG "${CMAKE_CURRENT_BINARY_DIR}/keel_bare_live.img")
+            add_custom_command(
+                OUTPUT "${_LIVE_KERNEL_IMG}"
+                COMMAND "${CMAKE_OBJCOPY}" -O binary "$<TARGET_FILE:keel_bare_live>" "${_LIVE_KERNEL_IMG}"
+                DEPENDS keel_bare_live
+                COMMENT "Generating AArch64 live image keel_bare_live.img"
+                VERBATIM
+            )
+            add_custom_target(bare_live_kernel_image ALL DEPENDS "${_LIVE_KERNEL_IMG}")
+
             find_program(QEMU_AARCH64_EXE NAMES qemu-system-aarch64 qemu-system-aarch64.exe HINTS "C:/Program Files/qemu")
             if(QEMU_AARCH64_EXE)
                 set(_AARCH64_VIRTIO_IMG "${CMAKE_CURRENT_BINARY_DIR}/disk_virtio.img")
@@ -630,6 +664,37 @@ else()
                 VERBATIM
             )
             add_custom_target(bare_esp_image ALL DEPENDS "${_ESP_BOOT_EFI}")
+
+            # Standalone interactive UEFI live boot image ready for FAT32 USB flash drive on real x86_64 laptops.
+            add_executable(keel_bare_live
+                src/arch/x86_64/gdt_idt.cpp
+                src/arch/x86_64/lapic_timer_x86_64.cpp
+                src/arch/x86_64/mmu_x86_64.cpp
+                src/arch/x86_64/platform_uefi.cpp
+                src/arch/x86_64/smp_x86_64.cpp
+                apps/live/live_main.cpp
+            )
+            set_target_properties(keel_bare_live PROPERTIES
+                OUTPUT_NAME "KEEL_BARE_LIVE"
+                SUFFIX ".efi"
+            )
+            target_link_libraries(keel_bare_live PRIVATE ${_KEEL_BARE_EXTRA_LIBS} keel_bare keel_bare_runtime)
+            target_compile_options(keel_bare_live PRIVATE -Wall -Wextra -Wpedantic)
+            if(KEEL_BARE_WARNINGS_AS_ERRORS)
+                target_compile_options(keel_bare_live PRIVATE -Werror)
+            endif()
+
+            set(_LIVE_ESP_DIR "${CMAKE_CURRENT_BINARY_DIR}/live_esp")
+            set(_LIVE_ESP_BOOT_EFI "${_LIVE_ESP_DIR}/EFI/BOOT/BOOTX64.EFI")
+            add_custom_command(
+                OUTPUT "${_LIVE_ESP_BOOT_EFI}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${_LIVE_ESP_DIR}/EFI/BOOT"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:keel_bare_live>" "${_LIVE_ESP_BOOT_EFI}"
+                DEPENDS keel_bare_live
+                COMMENT "Staging live UEFI image live_esp/EFI/BOOT/BOOTX64.EFI"
+                VERBATIM
+            )
+            add_custom_target(bare_live_esp_image ALL DEPENDS "${_LIVE_ESP_BOOT_EFI}")
 
             find_program(QEMU_X86_64_EXE NAMES qemu-system-x86_64 qemu-system-x86_64.exe HINTS "C:/Program Files/qemu")
             set(_OVMF_CODE "C:/Program Files/qemu/share/edk2-x86_64-code.fd")

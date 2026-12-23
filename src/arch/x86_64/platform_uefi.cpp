@@ -471,13 +471,23 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
     if (bs->locate_protocol(&keel::bare::kGopGuid, nullptr, &gop_raw) == keel::bare::kEfiSuccess && gop_raw) {
         auto* gop = static_cast<keel::bare::EfiGraphicsOutputProtocol*>(gop_raw);
         if (gop->mode && gop->mode->info && gop->mode->frame_buffer_base != 0u) {
+            const auto* info = gop->mode->info;
             fb_info.phys_base = gop->mode->frame_buffer_base;
-            fb_info.width = gop->mode->info->horizontal_resolution;
-            fb_info.height = gop->mode->info->vertical_resolution;
-            fb_info.pitch_bytes = gop->mode->info->pixels_per_scan_line * 4u;
-            fb_info.format = (gop->mode->info->pixel_format == 0u)
-                                 ? keel::bare::PixelFormat::Rgba8888
-                                 : keel::bare::PixelFormat::Bgra8888;
+            fb_info.width = info->horizontal_resolution;
+            fb_info.height = info->vertical_resolution;
+            fb_info.pitch_bytes = info->pixels_per_scan_line * 4u;
+            if (info->pixel_format == 0u) {
+                fb_info.format = keel::bare::PixelFormat::Rgba8888;
+            } else if (info->pixel_format == 1u) {
+                fb_info.format = keel::bare::PixelFormat::Bgra8888;
+            } else if (info->pixel_format == 2u) {
+                keel::discard(fb_info.configure_bitmasks(
+                    info->pixel_bitmask[0], info->pixel_bitmask[1],
+                    info->pixel_bitmask[2], info->pixel_bitmask[3]));
+            } else {
+                // PixelBltOnly (>= 3) has no linear framebuffer base.
+                fb_info.format = keel::bare::PixelFormat::Unknown;
+            }
             has_gop = fb_info.is_valid();
         }
     }

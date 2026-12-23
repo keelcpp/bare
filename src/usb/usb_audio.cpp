@@ -82,12 +82,15 @@ void write_le32(u8* p, u32 v) noexcept {
 
 struct UsbAudioRegistryState {
     Mutex mu;
+    bool bus_attached = false;
     Array<UniquePtr<UsbAudioDevice>> devices{};
+    Array<UniquePtr<UsbAudioDevice>> retired_devices{};
 };
 
 constinit IrqSpinLock g_reg_init_lock{};
 constinit UsbAudioRegistryState* g_registry = nullptr;
 alignas(UsbAudioRegistryState) u8 g_registry_storage[sizeof(UsbAudioRegistryState)]{};
+constinit UsbAudioHotplugListener g_hotplug_listener = nullptr;
 
 [[nodiscard]] UsbAudioRegistryState& ensure_registry() noexcept {
     IrqSpinLockGuard guard(g_reg_init_lock);
@@ -95,6 +98,24 @@ alignas(UsbAudioRegistryState) u8 g_registry_storage[sizeof(UsbAudioRegistryStat
         g_registry = ::new (static_cast<void*>(g_registry_storage)) UsbAudioRegistryState{};
     }
     return *g_registry;
+}
+
+void copy_device_record_metadata(UsbDeviceRecord& dst, const UsbDeviceRecord& src) noexcept {
+    dst.slot_id = src.slot_id;
+    dst.parent_slot_id = src.parent_slot_id;
+    dst.root_port = src.root_port;
+    dst.hub_port = src.hub_port;
+    dst.tier = src.tier;
+    dst.tt_hub_slot = src.tt_hub_slot;
+    dst.tt_port = src.tt_port;
+    dst.route_string = src.route_string;
+    dst.speed = src.speed;
+    dst.dev_desc = src.dev_desc;
+    dst.manufacturer = src.manufacturer;
+    dst.product = src.product;
+    dst.serial = src.serial;
+    dst.active_config = src.active_config;
+    dst.raw_config_bytes.clear();
 }
 
 } // namespace
@@ -217,9 +238,11 @@ Error UsbAudioDevice::init(PageBitmapAllocator& pages,
 
     m_pages = &pages;
     m_bus = &bus;
-    m_dev = &dev;
+    copy_device_record_metadata(m_dev_record, dev);
+    m_dev = &m_dev_record;
     m_slot_id = dev.slot_id;
     m_speed = dev.speed;
+    m_disconnected.store(false, MemoryOrder::Release);
     m_quirks = UsbAudioQuirkFlags{};
     m_profile = find_usb_audio_card_profile(dev);
 
@@ -246,11 +269,18 @@ Error UsbAudioDevice::init(PageBitmapAllocator& pages,
         return Error{ErrorCode::Overflow, 0};
     }
 
-    // Build stable device identifier ("usb:slot<N>") and friendly display name.
+    // Build stable device identifier ("usb:slot<N>" on bus 0, "usb:b<B>:slot<N>" on secondary buses).
     {
         char num_buf[16]{};
+        if (bus.bus_id() == 0u) {
+            m_device_id.assign("usb:slot");
+        } else {
+            const usize bn = format_u64(as<u64>(bus.bus_id()), num_buf, sizeof(num_buf));
+            m_device_id.assign("usb:b");
+            m_device_id.append(StringRef(num_buf, bn));
+            m_device_id.append(":slot");
+        }
         const usize n = format_u64(as<u64>(m_slot_id), num_buf, sizeof(num_buf));
-        m_device_id.assign("usb:slot");
         m_device_id.append(StringRef(num_buf, n));
     }
     {
@@ -289,10 +319,12 @@ void UsbAudioDevice::shutdown() noexcept {
     m_device_id.clear();
     m_display_name.clear();
     m_dev = nullptr;
+    m_dev_record = UsbDeviceRecord{};
     m_bus = nullptr;
     m_pages = nullptr;
     m_slot_id = 0u;
     m_speed = UsbSpeed::Unknown;
+    m_disconnected.store(false, MemoryOrder::Release);
     m_initialized = false;
 }
 
@@ -766,6 +798,10 @@ UsbAudioPcmFormat UsbAudioDevice::active_format(bool is_input) const noexcept {
 }
 
 void UsbAudioDevice::service_feedback_and_clock_capture(UsbAudioPumpStatus& status) noexcept {
+    if (is_disconnected()) {
+        status.device_error = true;
+        return;
+    }
     if (!m_streaming || !m_bus || !m_bus->controller()) return;
     XhciController& xhci = *m_bus->controller();
 
@@ -855,6 +891,10 @@ bool UsbAudioDevice::poll_completed_in(f32* const* dst_f32,
                                        u32 user_ch,
                                        u32 max_frames,
                                        UsbAudioPumpStatus& status) noexcept {
+    if (is_disconnected()) {
+        status.device_error = true;
+        return false;
+    }
     if (!m_streaming || !m_in_pipe.active || m_in_pipe.hidden_clock_driver || !m_bus || !m_bus->controller()) {
         return false;
     }
@@ -932,6 +972,10 @@ bool UsbAudioDevice::poll_completed_in(f32* const* dst_f32,
 }
 
 u32 UsbAudioDevice::next_out_slot_frames(UsbAudioPumpStatus& status) noexcept {
+    if (is_disconnected()) {
+        status.device_error = true;
+        return 0u;
+    }
     if (!m_streaming || !m_out_pipe.active || !m_bus || !m_bus->controller()) {
         return 0u;
     }
@@ -977,6 +1021,10 @@ bool UsbAudioDevice::submit_out_slot(const f32* const* src_f32,
                                      u32 user_ch,
                                      u32 frames,
                                      UsbAudioPumpStatus& status) noexcept {
+    if (is_disconnected()) {
+        status.device_error = true;
+        return false;
+    }
     if (!m_streaming || !m_out_pipe.active || frames == 0u || m_out_pipe.in_flight >= kIsochRingSlots) {
         return false;
     }
@@ -1021,7 +1069,7 @@ bool UsbAudioDevice::submit_out_slot(const f32* const* src_f32,
 void UsbAudioDevice::stop_stream() noexcept {
     if (!m_streaming) return;
     m_streaming = false;
-    if (m_bus && m_bus->controller()) {
+    if (!is_disconnected() && m_bus && m_bus->controller()) {
         XhciController& xhci = *m_bus->controller();
         if (m_out_pipe.active) {
             keel::discard(xhci.stop_endpoint(m_slot_id, m_out_pipe.fmt.data_ep_addr));
@@ -1051,7 +1099,7 @@ void UsbAudioDevice::stop_stream() noexcept {
 }
 
 void UsbAudioDevice::release_stream_resources() noexcept {
-    if (m_bus && m_bus->controller()) {
+    if (!is_disconnected() && m_bus && m_bus->controller()) {
         XhciController& xhci = *m_bus->controller();
         StaticArray<u8, 3> eps{};
         usize n = 0u;
@@ -1095,29 +1143,157 @@ void UsbAudioDevice::close_stream() noexcept {
 // Thread-Safe Kernel USB Audio Bus Registry
 // ============================================================================
 
-Result<usize> usb_audio_attach_bus(PageBitmapAllocator& pages, UsbBus& bus) noexcept {
+Result<usize> usb_audio_attach_buses(PageBitmapAllocator& pages, ArrayRef<UsbBus*> buses) noexcept {
     usb_audio_detach_bus();
     UsbAudioRegistryState& reg = ensure_registry();
     LockGuard<Mutex> guard(reg.mu);
+    reg.bus_attached = true;
 
-    const ArrayRef<UsbDeviceRecord> devs = bus.devices();
     usize attached = 0u;
-    for (usize i = 0u; i < devs.size(); ++i) {
-        if (!is_usb_audio_device(devs[i])) continue;
-        UniquePtr<UsbAudioDevice> dev = make_unique<UsbAudioDevice>();
-        if (!dev) return Error{ErrorCode::Overflow, 0};
-        const Error ierr = dev->init(pages, bus, devs[i]);
-        if (ierr.is_ok()) {
-            reg.devices.push_back(keel::move(dev));
-            ++attached;
+    for (usize bi = 0u; bi < buses.size(); ++bi) {
+        UsbBus* bus_ptr = buses[bi];
+        if (!bus_ptr) continue;
+        const ArrayRef<UsbDeviceRecord> devs = bus_ptr->devices();
+        for (usize i = 0u; i < devs.size(); ++i) {
+            if (!is_usb_audio_device(devs[i])) continue;
+            UniquePtr<UsbAudioDevice> dev = make_unique<UsbAudioDevice>();
+            if (!dev) return Error{ErrorCode::Overflow, 0};
+            const Error ierr = dev->init(pages, *bus_ptr, devs[i]);
+            if (ierr.is_ok()) {
+                reg.devices.push_back(keel::move(dev));
+                ++attached;
+            }
         }
     }
     return attached;
 }
 
+Result<usize> usb_audio_attach_bus(PageBitmapAllocator& pages, UsbBus& bus) noexcept {
+    UsbBus* ptr = &bus;
+    return usb_audio_attach_buses(pages, ArrayRef<UsbBus*>(&ptr, 1u));
+}
+
+UsbHotplugSummary usb_audio_sync_buses(PageBitmapAllocator& pages, ArrayRef<UsbBus*> buses) noexcept {
+    UsbHotplugSummary summary{};
+    StaticArray<FixedString<32>, 16> removed_ids{};
+    usize removed_id_count = 0u;
+    StaticArray<FixedString<32>, 16> added_ids{};
+    usize added_id_count = 0u;
+    UsbAudioHotplugListener listener = nullptr;
+
+    {
+        UsbAudioRegistryState& reg = ensure_registry();
+        LockGuard<Mutex> guard(reg.mu);
+        reg.bus_attached = true;
+        listener = g_hotplug_listener;
+
+        // Reap any previously unplugged devices whose streams have now been closed.
+        usize rw = 0u;
+        for (usize i = 0u; i < reg.retired_devices.size(); ++i) {
+            if (reg.retired_devices[i] && reg.retired_devices[i]->is_stream_open()) {
+                if (rw != i) {
+                    reg.retired_devices[rw] = keel::move(reg.retired_devices[i]);
+                }
+                ++rw;
+            } else if (reg.retired_devices[i]) {
+                reg.retired_devices[i]->shutdown();
+            }
+        }
+        reg.retired_devices.resize(rw);
+
+        // 1. Detect and detach removed devices across all attached USB buses.
+        usize dw = 0u;
+        for (usize i = 0u; i < reg.devices.size(); ++i) {
+            UniquePtr<UsbAudioDevice>& entry = reg.devices[i];
+            if (!entry) continue;
+            bool still_present = false;
+            for (usize bi = 0u; bi < buses.size() && !still_present; ++bi) {
+                const UsbBus* bus_ptr = buses[bi];
+                if (!bus_ptr || entry->bus() != bus_ptr) continue;
+                const ArrayRef<UsbDeviceRecord> bus_devs = bus_ptr->devices();
+                for (usize b = 0u; b < bus_devs.size(); ++b) {
+                    const UsbDeviceRecord& rec = bus_devs[b];
+                    if (rec.slot_id == entry->slot_id() &&
+                        rec.root_port == entry->root_port() &&
+                        rec.dev_desc.vendor_id == entry->vendor_id() &&
+                        rec.dev_desc.product_id == entry->product_id() &&
+                        is_usb_audio_device(rec)) {
+                        still_present = true;
+                        break;
+                    }
+                }
+            }
+            if (still_present) {
+                if (dw != i) {
+                    reg.devices[dw] = keel::move(entry);
+                }
+                ++dw;
+                continue;
+            }
+            if (removed_id_count < removed_ids.size()) {
+                removed_ids[removed_id_count++].assign(entry->device_id());
+            }
+            entry->mark_disconnected();
+            if (entry->is_stream_open()) {
+                reg.retired_devices.push_back(keel::move(entry));
+            } else {
+                entry->shutdown();
+            }
+            ++summary.removed;
+        }
+        reg.devices.resize(dw);
+
+        // 2. Detect and attach newly plugged USB audio devices across all buses.
+        for (usize bi = 0u; bi < buses.size(); ++bi) {
+            UsbBus* bus_ptr = buses[bi];
+            if (!bus_ptr) continue;
+            const ArrayRef<UsbDeviceRecord> bus_devs = bus_ptr->devices();
+            for (usize b = 0u; b < bus_devs.size(); ++b) {
+                const UsbDeviceRecord& rec = bus_devs[b];
+                if (!is_usb_audio_device(rec)) continue;
+                bool already = false;
+                for (usize i = 0u; i < reg.devices.size(); ++i) {
+                    if (reg.devices[i] && reg.devices[i]->bus() == bus_ptr &&
+                        reg.devices[i]->slot_id() == rec.slot_id) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (already) continue;
+                UniquePtr<UsbAudioDevice> dev = make_unique<UsbAudioDevice>();
+                if (!dev) break;
+                if (dev->init(pages, *bus_ptr, rec).is_ok()) {
+                    if (added_id_count < added_ids.size()) {
+                        added_ids[added_id_count++].assign(dev->device_id());
+                    }
+                    reg.devices.push_back(keel::move(dev));
+                    ++summary.added;
+                }
+            }
+        }
+    }
+
+    // Invoke hot-plug listener outside registry lock to prevent lock-order inversions.
+    if (listener) {
+        for (usize i = 0u; i < removed_id_count; ++i) {
+            listener(false, removed_ids[i].as_ref());
+        }
+        for (usize i = 0u; i < added_id_count; ++i) {
+            listener(true, added_ids[i].as_ref());
+        }
+    }
+    return summary;
+}
+
+UsbHotplugSummary usb_audio_sync_bus(PageBitmapAllocator& pages, UsbBus& bus) noexcept {
+    UsbBus* ptr = &bus;
+    return usb_audio_sync_buses(pages, ArrayRef<UsbBus*>(&ptr, 1u));
+}
+
 void usb_audio_detach_bus() noexcept {
     UsbAudioRegistryState& reg = ensure_registry();
     LockGuard<Mutex> guard(reg.mu);
+    reg.bus_attached = false;
     for (usize i = 0u; i < reg.devices.size(); ++i) {
         if (reg.devices[i]) {
             reg.devices[i]->shutdown();
@@ -1125,6 +1301,25 @@ void usb_audio_detach_bus() noexcept {
     }
     reg.devices.clear();
     reg.devices.shrink_to_fit();
+    for (usize i = 0u; i < reg.retired_devices.size(); ++i) {
+        if (reg.retired_devices[i]) {
+            reg.retired_devices[i]->shutdown();
+        }
+    }
+    reg.retired_devices.clear();
+    reg.retired_devices.shrink_to_fit();
+}
+
+bool usb_audio_is_bus_attached() noexcept {
+    UsbAudioRegistryState& reg = ensure_registry();
+    LockGuard<Mutex> guard(reg.mu);
+    return reg.bus_attached;
+}
+
+void usb_audio_set_hotplug_listener(UsbAudioHotplugListener fn) noexcept {
+    UsbAudioRegistryState& reg = ensure_registry();
+    LockGuard<Mutex> guard(reg.mu);
+    g_hotplug_listener = fn;
 }
 
 usize usb_audio_device_count() noexcept {

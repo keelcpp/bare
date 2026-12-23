@@ -205,6 +205,11 @@ struct UsbDeviceRecord {
                                                class UsbBus& bus,
                                                usize hub_dev_index);
 
+struct UsbHotplugSummary {
+    usize added = 0u;
+    usize removed = 0u;
+};
+
 class UsbBus {
 public:
     static constexpr usize kMaxDevices = 32u;
@@ -215,7 +220,19 @@ public:
 
     // Enumerates all root hub ports and recursively enumerates external USB Hubs.
     [[nodiscard]] Result<usize> enumerate(PageBitmapAllocator& pages, XhciController& xhci);
+    // Polls xHCI root ports for connect/disconnect changes and updates m_devices dynamically.
+    [[nodiscard]] UsbHotplugSummary poll_hotplug(PageBitmapAllocator& pages);
+    // Forces a retry on any connected root port that has not yet enumerated cleanly.
+    void request_rescan() noexcept {
+        m_force_rescan = true;
+        m_port_fail_strikes.fill(0u);
+    }
+    // Tears down all devices attached behind `root_port` (descending tier order) and disables their slots.
+    usize disconnect_root_port(u8 root_port) noexcept;
     void shutdown() noexcept;
+
+    void set_bus_id(u8 id) noexcept { m_bus_id = id; }
+    [[nodiscard]] u8 bus_id() const noexcept { return m_bus_id; }
 
     [[nodiscard]] XhciController* controller() const noexcept { return m_xhci; }
     [[nodiscard]] ArrayRef<UsbDeviceRecord> devices() const noexcept {
@@ -244,6 +261,9 @@ public:
 
 private:
     XhciController* m_xhci = nullptr;
+    u8 m_bus_id = 0u;
+    bool m_force_rescan = false;
+    StaticArray<u8, 64> m_port_fail_strikes{};
     Array<UsbDeviceRecord> m_devices{};
 };
 
