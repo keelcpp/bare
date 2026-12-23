@@ -263,6 +263,7 @@ private:
     XhciController* m_xhci = nullptr;
     u8 m_bus_id = 0u;
     bool m_force_rescan = false;
+    u32 m_hotplug_idle_ticks = 0u;
     StaticArray<u8, 64> m_port_fail_strikes{};
     Array<UsbDeviceRecord> m_devices{};
 };

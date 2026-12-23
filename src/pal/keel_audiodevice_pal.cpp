@@ -234,9 +234,9 @@ Result<void*> usbaudio_open_stream(void* /*raw_ctx*/, StreamRuntime* rt, const S
         dev->close_stream();
         return Error(ErrorCode::Overflow);
     }
-    rt->input_latency_frames.store(cfg.input.channels > 0u ? (cfg.buffer_frames + max_in * 4u) : 0u,
+    rt->input_latency_frames.store(cfg.input.channels > 0u ? (cfg.buffer_frames + dev->target_queue_frames(true)) : 0u,
                                    MemoryOrder::Relaxed);
-    rt->output_latency_frames.store(cfg.output.channels > 0u ? (cfg.buffer_frames + max_out * 4u) : 0u,
+    rt->output_latency_frames.store(cfg.output.channels > 0u ? (cfg.buffer_frames + dev->target_queue_frames(false)) : 0u,
                                     MemoryOrder::Relaxed);
 
     Allocator* alloc = rt->alloc;
@@ -343,7 +343,7 @@ void usbaudio_rt_worker_entry(void* arg) noexcept {
             };
 
             drain_capture();
-            for (u32 iter = 0u; iter < 8u; ++iter) {
+            for (u32 iter = 0u; iter < 48u; ++iter) {
                 if (s->stop_flag.load(MemoryOrder::Acquire)) break;
                 const u32 out_frames = s->dev->next_out_slot_frames(pst);
                 if (out_frames == 0u) break;

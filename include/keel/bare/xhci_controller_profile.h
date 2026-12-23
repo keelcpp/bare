@@ -22,6 +22,8 @@ struct XhciControllerProfile {
     StringRef name{};
     u32 match_priority = 100u; // Higher priority wins; exact device_id adds +1000 bonus
     ArrayRef<XhciControllerMatch> matches{};
+    bool use_explicit_isoch_frame_id = false;
+    bool is_virtualized = false;
 
 #if defined(KEEL_FREESTANDING)
     void (*pre_reset)(PcieBus& pci,
@@ -46,6 +48,7 @@ void register_builtin_xhci_controller_profiles() noexcept;
 
 // Built-in isolated xHCI controller profiles (src/usb/controllers/xhci_*.cpp).
 [[nodiscard]] const XhciControllerProfile& xhci_profile_intel_pch() noexcept;
+[[nodiscard]] const XhciControllerProfile& xhci_profile_qemu() noexcept;
 
 // Portable, host-testable Intel PCH xHCI helpers.
 [[nodiscard]] bool intel_xhci_is_switchable_pci_id(u16 device_id) noexcept;

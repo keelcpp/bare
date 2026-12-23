@@ -1662,9 +1662,77 @@ void test_m7_2_host_subsystems(keel::bare::tests::TestStats& st) {
     // 1. XhciControllerProfile lookup & Intel PCH quirks.
     {
         const XhciControllerProfile* intel = find_xhci_controller_profile(0x8086u, 0x9D2Fu);
-        st.check(intel != nullptr && intel->name == "intel-pch-xhci", "m7_2.xhci_prof_intel");
+        st.check(intel != nullptr && intel->name == "intel-pch-xhci" && !intel->is_virtualized,
+                 "m7_2.xhci_prof_intel");
         const XhciControllerProfile* qemu = find_xhci_controller_profile(0x1B36u, 0x000Du);
-        st.check(qemu == nullptr, "m7_2.xhci_prof_generic_null");
+        st.check(qemu != nullptr && qemu->name == "qemu-xhci" &&
+                     qemu->use_explicit_isoch_frame_id && qemu->is_virtualized,
+                 "m7_2.xhci_prof_qemu");
+        const XhciControllerProfile* generic = find_xhci_controller_profile(0x1022u, 0x1639u);
+        st.check(generic == nullptr, "m7_2.xhci_prof_generic_null");
+
+        // Adaptive Isochronous queue depth (virtualized vs physical hardware).
+        st.check(usb_audio_compute_target_in_flight(1000u, true) == 32u,
+                 "m7_2.isoch_depth_virt_fs");
+        st.check(usb_audio_compute_target_in_flight(1000u, false) == 8u,
+                 "m7_2.isoch_depth_phys_fs");
+        st.check(usb_audio_compute_target_in_flight(8000u, false) == 32u,
+                 "m7_2.isoch_depth_phys_hs_125us");
+        st.check(usb_audio_compute_target_in_flight(4000u, false) == 16u,
+                 "m7_2.isoch_depth_phys_hs_250us");
+
+        // Self-healing Isochronous Frame ID scheduler (bypass, seed, wrap guard, stall re-seed).
+        {
+            bool seeded = false;
+            u16 next_fid = 0u;
+            const auto b0 = usb_audio_schedule_isoch_frame(
+                false, false, UsbSpeed::Full, 1u, 800u, 0u, seeded, next_fid);
+            const auto b1 = usb_audio_schedule_isoch_frame(
+                true, true, UsbSpeed::Full, 1u, 800u, 0u, seeded, next_fid);
+            const auto b2 = usb_audio_schedule_isoch_frame(
+                true, false, UsbSpeed::High, 1u, 800u, 0u, seeded, next_fid);
+            st.check(b0.sia && b0.frame_id == 0u &&
+                         b1.sia && b1.frame_id == 0u &&
+                         b2.sia && b2.frame_id == 0u &&
+                         !seeded,
+                     "m7_2.isoch_sched_bypass");
+
+            const auto s0 = usb_audio_schedule_isoch_frame(
+                true, false, UsbSpeed::Full, 1u, 800u, 0u, seeded, next_fid);
+            const auto s1 = usb_audio_schedule_isoch_frame(
+                true, false, UsbSpeed::Full, 1u, 800u, 1u, seeded, next_fid);
+            st.check(!s0.sia && s0.frame_id == 104u &&
+                         !s1.sia && s1.frame_id == 105u &&
+                         seeded,
+                     "m7_2.isoch_sched_seed_and_step");
+
+            // Wrap boundary guard: fid=2000 explicit, 2001..2047 and 0..15 (63 pkts) guarded SIA=1, fid=16 resumes explicit.
+            bool wrap_seeded = false;
+            u16 wrap_fid = 0u;
+            const auto w0 = usb_audio_schedule_isoch_frame(
+                true, false, UsbSpeed::Full, 1u, as<u16>(1996u << 3), 0u, wrap_seeded, wrap_fid);
+            bool guard_all_sia = true;
+            for (u32 i = 0u; i < 63u; ++i) {
+                const u16 mf = as<u16>(((1997u + i) & 0x07FFu) << 3);
+                const auto g = usb_audio_schedule_isoch_frame(
+                    true, false, UsbSpeed::Full, 1u, mf, 4u, wrap_seeded, wrap_fid);
+                if (!g.sia || g.frame_id != 0u) guard_all_sia = false;
+            }
+            const auto w_resume = usb_audio_schedule_isoch_frame(
+                true, false, UsbSpeed::Full, 1u, as<u16>(12u << 3), 4u, wrap_seeded, wrap_fid);
+            st.check(!w0.sia && w0.frame_id == 2000u &&
+                         guard_all_sia &&
+                         !w_resume.sia && w_resume.frame_id == 16u,
+                     "m7_2.isoch_sched_wrap_guard");
+
+            // Host VM stall re-seed: cur_fid jumps 300 ahead of next_fid (200) -> ahead=1748 > 512.
+            bool stall_seeded = true;
+            u16 stall_fid = 200u;
+            const auto r0 = usb_audio_schedule_isoch_frame(
+                true, false, UsbSpeed::Full, 1u, as<u16>(500u << 3), 4u, stall_seeded, stall_fid);
+            st.check(!r0.sia && r0.frame_id == 504u,
+                     "m7_2.isoch_sched_stall_reseed");
+        }
 
         const u16 switchable_ids[] = {0x1E31u, 0x8C31u, 0x8CB1u, 0x9C31u, 0x9CB1u, 0x0F35u, 0x22B5u};
         bool all_sw = true;

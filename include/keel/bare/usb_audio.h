@@ -219,6 +219,29 @@ struct UsbAudioTopology {
                                             u8 binterval,
                                             UsbAudioVersion ver) noexcept;
 
+struct UsbAudioIsochScheduleDecision {
+    bool sia = true;
+    u16 frame_id = 0u;
+};
+
+// Computes target in-flight Isochronous packets bounded to [8, 32]:
+// - Virtualized xHCI (QEMU TCG): 32 ms target (capped to 32 slots -> 32 ms FS, 4 ms HS).
+// - Physical xHCI (MSI/MSI-X): 8 ms for Full-Speed (< 2000 pkt/s -> 8 slots),
+//   4 ms for High/Super-Speed (>= 2000 pkt/s -> 32 slots @ 8000 pkt/s, 16 slots @ 4000 pkt/s).
+[[nodiscard]] usize usb_audio_compute_target_in_flight(u32 packets_per_sec,
+                                                       bool is_virtualized) noexcept;
+
+// Portable xHCI 1.2 §4.11.2.5 Isochronous Frame ID scheduler with wrap guard and stall re-seed.
+[[nodiscard]] UsbAudioIsochScheduleDecision usb_audio_schedule_isoch_frame(
+    bool use_explicit_frame_id,
+    bool is_input,
+    UsbSpeed speed,
+    u8 ep_binterval,
+    u16 cur_mfindex_14bit,
+    usize current_in_flight,
+    bool& io_seeded,
+    u16& io_next_frame_id) noexcept;
+
 // Decodes a USB Audio explicit feedback endpoint packet (3-byte 10.14 LE on Full-Speed,
 // 4-byte 16.16 LE on High/Super/SuperPlus) into Q16.16 frames per packet.
 [[nodiscard]] u32 decode_usb_feedback_q16(ByteRef raw_pkt, UsbSpeed speed) noexcept;
@@ -305,7 +328,7 @@ struct UsbAudioPumpStatus {
 // Supports UAC 1.0, UAC 2.0, explicit/implicit async feedback, and isolated per-card profiles.
 class UsbAudioDevice {
 public:
-    static constexpr usize kIsochRingSlots = 16u;
+    static constexpr usize kIsochRingSlots = 64u;
     static constexpr usize kIsochInitialFill = 8u;
     static constexpr usize kFbRingSlots = 8u;
 
@@ -354,6 +377,8 @@ public:
     [[nodiscard]] u32 max_frames_per_packet(bool is_input) const noexcept;
     [[nodiscard]] u32 active_hw_channels(bool is_input) const noexcept;
     [[nodiscard]] UsbAudioPcmFormat active_format(bool is_input) const noexcept;
+    [[nodiscard]] usize target_in_flight_packets(bool is_input) const noexcept;
+    [[nodiscard]] u32 target_queue_frames(bool is_input) const noexcept;
 
     [[nodiscard]] bool poll_completed_in(f32* const* dst_f32,
                                          f64* const* dst_f64,
@@ -388,6 +413,9 @@ private:
         usize head = 0u;
         usize tail = 0u;
         usize in_flight = 0u;
+        usize target_in_flight = kIsochInitialFill;
+        u16 next_frame_id = 0u;
+        bool frame_id_seeded = false;
         StaticArray<InFlightSlot, kIsochRingSlots> slots{};
         UsbAudioPacketizer packetizer{};
         u32 user_first_channel = 0u;

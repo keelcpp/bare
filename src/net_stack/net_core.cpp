@@ -739,7 +739,7 @@ Error NetStack::start_worker() noexcept {
         [self]() {
             while (!self->m_state->worker_stop.load(MemoryOrder::Acquire)) {
                 self->step();
-                sleep_us(1000u);
+                sleep_us(2000u);
             }
             self->m_state->worker_running.store(false, MemoryOrder::Release);
         },

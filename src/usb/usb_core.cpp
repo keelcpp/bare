@@ -501,12 +501,32 @@ UsbHotplugSummary UsbBus::poll_hotplug(PageBitmapAllocator& pages) {
     if (!m_xhci || !m_xhci->is_initialized()) {
         return summary;
     }
+
+    const u8 ports = m_xhci->root_port_count();
+    if (!m_force_rescan && m_xhci->is_irq_enabled() && !m_xhci->has_port_change_pending()) {
+        bool any_retry = false;
+        for (u8 p = 1u; p <= ports; ++p) {
+            if (p < m_port_fail_strikes.size() &&
+                m_port_fail_strikes[p] > 0u &&
+                m_port_fail_strikes[p] < 3u) {
+                any_retry = true;
+                break;
+            }
+        }
+        if (!any_retry) {
+            ++m_hotplug_idle_ticks;
+            if ((m_hotplug_idle_ticks & 15u) != 0u) {
+                return summary;
+            }
+        }
+    } else {
+        m_hotplug_idle_ticks = 0u;
+    }
     m_xhci->poll_events();
 
     const bool force_all = m_force_rescan;
     m_force_rescan = false;
 
-    const u8 ports = m_xhci->root_port_count();
     for (u8 p = 1u; p <= ports; ++p) {
         bool has_existing = false;
         for (usize i = 0u; i < m_devices.size(); ++i) {
@@ -581,6 +601,7 @@ Result<usize> UsbBus::enumerate(PageBitmapAllocator& pages, XhciController& xhci
         return Error{ErrorCode::InvalidArgument, 0};
     }
     m_xhci = &xhci;
+    m_hotplug_idle_ticks = 0u;
 
     const u8 ports = xhci.root_port_count();
     for (u8 p = 1u; p <= ports; ++p) {
@@ -621,6 +642,7 @@ void UsbBus::shutdown() noexcept {
     m_devices.shrink_to_fit();
     m_port_fail_strikes.fill(0u);
     m_force_rescan = false;
+    m_hotplug_idle_ticks = 0u;
     m_xhci = nullptr;
 }
 

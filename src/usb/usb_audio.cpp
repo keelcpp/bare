@@ -9,6 +9,41 @@
 
 namespace keel::bare {
 
+usize usb_audio_compute_target_in_flight(u32 packets_per_sec, bool is_virtualized) noexcept {
+    if (packets_per_sec == 0u) return 8u;
+    const u32 target_ms = is_virtualized ? 32u : ((packets_per_sec >= 2000u) ? 4u : 8u);
+    u32 slots = (packets_per_sec * target_ms + 999u) / 1000u;
+    if (slots < 8u) slots = 8u;
+    if (slots > 32u) slots = 32u;
+    return as<usize>(slots);
+}
+
+UsbAudioIsochScheduleDecision usb_audio_schedule_isoch_frame(
+    bool use_explicit_frame_id,
+    bool is_input,
+    UsbSpeed speed,
+    u8 ep_binterval,
+    u16 cur_mfindex_14bit,
+    usize current_in_flight,
+    bool& io_seeded,
+    u16& io_next_frame_id) noexcept {
+    if (!use_explicit_frame_id || is_input || speed != UsbSpeed::Full || ep_binterval > 1u) {
+        return UsbAudioIsochScheduleDecision{true, 0u};
+    }
+    const u16 cur_fid = as<u16>((cur_mfindex_14bit >> 3) & 0x07FFu);
+    const u16 ahead = as<u16>((io_next_frame_id - cur_fid) & 0x07FFu);
+    if (!io_seeded || current_in_flight == 0u || ahead > 512u) {
+        io_next_frame_id = as<u16>((cur_fid + 4u) & 0x07FFu);
+        io_seeded = true;
+    }
+    const u16 fid = io_next_frame_id;
+    io_next_frame_id = as<u16>((fid + 1u) & 0x07FFu);
+    if (fid >= 16u && fid <= 2000u) {
+        return UsbAudioIsochScheduleDecision{false, fid};
+    }
+    return UsbAudioIsochScheduleDecision{true, 0u};
+}
+
 #if defined(KEEL_FREESTANDING)
 
 namespace {
@@ -499,6 +534,11 @@ Error UsbAudioDevice::alloc_isoch_pipe(IsochPipe& pipe,
     pipe.head = 0u;
     pipe.tail = 0u;
     pipe.in_flight = 0u;
+    const bool virt_xhci = (m_bus != nullptr && m_bus->controller() != nullptr &&
+                            m_bus->controller()->is_virtualized());
+    pipe.target_in_flight = usb_audio_compute_target_in_flight(pps, virt_xhci);
+    pipe.next_frame_id = 0u;
+    pipe.frame_id_seeded = false;
     pipe.slots = StaticArray<InFlightSlot, kIsochRingSlots>{};
     pipe.packetizer.configure(sample_rate, pps, pipe.max_frames_per_pkt);
     return Error::ok();
@@ -556,9 +596,12 @@ Error UsbAudioDevice::open_stream(const UsbAudioStreamConfig& cfg) noexcept {
     }
 
     m_active_rate = cfg.sample_rate;
-    const Error rate_err = set_sample_rate(cfg.sample_rate, out_fmt, in_fmt);
-    if (rate_err.is_err()) {
-        return rate_err;
+    const bool is_uac2 = (m_topo->version == UsbAudioVersion::Uac2);
+    if (is_uac2) {
+        const Error rate_err = set_sample_rate(cfg.sample_rate, out_fmt, in_fmt);
+        if (rate_err.is_err()) {
+            return rate_err;
+        }
     }
 
     StaticArray<XhciEndpointConfig, 3> ep_cfgs{};
@@ -650,6 +693,13 @@ Error UsbAudioDevice::open_stream(const UsbAudioStreamConfig& cfg) noexcept {
             return ierr;
         }
     }
+    if (!is_uac2) {
+        const Error rate_err = set_sample_rate(cfg.sample_rate, out_fmt, in_fmt);
+        if (rate_err.is_err()) {
+            release_stream_resources();
+            return rate_err;
+        }
+    }
 
     m_stream_open = true;
     return Error::ok();
@@ -663,8 +713,18 @@ bool UsbAudioDevice::submit_pipe_slot_raw(IsochPipe& pipe,
         return false;
     }
     const u64 phys = pipe.dma.phys() + as<u64>(slot_idx) * as<u64>(pipe.slot_stride_bytes);
-    auto sr = m_bus->controller()->submit_async_transfer(
-        m_slot_id, pipe.fmt.data_ep_addr, phys, bytes, true, true, 0u
+    XhciController& xhci = *m_bus->controller();
+    const UsbAudioIsochScheduleDecision sched = usb_audio_schedule_isoch_frame(
+        xhci.use_explicit_isoch_frame_id(),
+        pipe.is_input,
+        m_speed,
+        pipe.fmt.data_ep_interval,
+        xhci.current_frame_index(),
+        pipe.in_flight,
+        pipe.frame_id_seeded,
+        pipe.next_frame_id);
+    auto sr = xhci.submit_async_transfer(
+        m_slot_id, pipe.fmt.data_ep_addr, phys, bytes, true, sched.sia, sched.frame_id
     );
     if (sr.is_err()) {
         return false;
@@ -727,11 +787,13 @@ Error UsbAudioDevice::start_stream() noexcept {
         m_in_pipe.head = 0u;
         m_in_pipe.tail = 0u;
         m_in_pipe.in_flight = 0u;
+        m_in_pipe.next_frame_id = 0u;
+        m_in_pipe.frame_id_seeded = false;
         const u32 frame_bytes = as<u32>(m_in_pipe.fmt.channels) * as<u32>(m_in_pipe.fmt.subslot_bytes);
         const u32 pkt_bytes = (m_in_pipe.rx_req_bytes > 0u)
                                   ? m_in_pipe.rx_req_bytes
                                   : (m_in_pipe.max_frames_per_pkt * frame_bytes);
-        for (usize i = 0u; i < kIsochInitialFill; ++i) {
+        for (usize i = 0u; i < m_in_pipe.target_in_flight; ++i) {
             const usize idx = m_in_pipe.tail;
             mem_zero(m_in_pipe.dma.virt() + idx * m_in_pipe.slot_stride_bytes, pkt_bytes);
             dma_wmb();
@@ -765,8 +827,10 @@ Error UsbAudioDevice::start_stream() noexcept {
         m_out_pipe.head = 0u;
         m_out_pipe.tail = 0u;
         m_out_pipe.in_flight = 0u;
+        m_out_pipe.next_frame_id = 0u;
+        m_out_pipe.frame_id_seeded = false;
         const u32 frame_bytes = as<u32>(m_out_pipe.fmt.channels) * as<u32>(m_out_pipe.fmt.subslot_bytes);
-        for (usize i = 0u; i < kIsochInitialFill; ++i) {
+        for (usize i = 0u; i < m_out_pipe.target_in_flight; ++i) {
             const u32 frames = m_out_pipe.packetizer.next_packet_frames();
             const u32 bytes = frames * frame_bytes;
             const usize idx = m_out_pipe.tail;
@@ -797,6 +861,19 @@ UsbAudioPcmFormat UsbAudioDevice::active_format(bool is_input) const noexcept {
     return p.active ? p.fmt.format : UsbAudioPcmFormat::Unknown;
 }
 
+usize UsbAudioDevice::target_in_flight_packets(bool is_input) const noexcept {
+    const IsochPipe& p = is_input ? m_in_pipe : m_out_pipe;
+    return p.active ? p.target_in_flight : 0u;
+}
+
+u32 UsbAudioDevice::target_queue_frames(bool is_input) const noexcept {
+    const IsochPipe& p = is_input ? m_in_pipe : m_out_pipe;
+    if (!p.active) return 0u;
+    const u32 pps = p.packetizer.packets_per_sec();
+    if (pps == 0u) return p.max_frames_per_pkt * as<u32>(p.target_in_flight);
+    return as<u32>((as<u64>(p.packetizer.sample_rate()) * as<u64>(p.target_in_flight) + as<u64>(pps - 1u)) / as<u64>(pps));
+}
+
 void UsbAudioDevice::service_feedback_and_clock_capture(UsbAudioPumpStatus& status) noexcept {
     if (is_disconnected()) {
         status.device_error = true;
@@ -811,9 +888,12 @@ void UsbAudioDevice::service_feedback_and_clock_capture(UsbAudioPumpStatus& stat
                                   : 4u;
         XhciAsyncCompletion ce{};
         while (xhci.poll_endpoint_completion(m_slot_id, m_fb_pipe.ep_addr, req_bytes, ce)) {
-            if (ce.cc == kXhciCcRingOverrun || ce.cc == kXhciCcMissedService) {
+            if (ce.cc == kXhciCcRingOverrun) {
                 status.clock_drift = true;
                 continue;
+            }
+            if (ce.cc == kXhciCcMissedService) {
+                status.clock_drift = true;
             }
             usize matched = kFbRingSlots;
             for (usize i = 0u; i < kFbRingSlots; ++i) {
@@ -853,9 +933,13 @@ void UsbAudioDevice::service_feedback_and_clock_capture(UsbAudioPumpStatus& stat
                                   : (m_in_pipe.max_frames_per_pkt * frame_bytes);
         XhciAsyncCompletion ce{};
         while (xhci.poll_endpoint_completion(m_slot_id, m_in_pipe.fmt.data_ep_addr, pkt_bytes, ce)) {
-            if (ce.cc == kXhciCcRingOverrun || ce.cc == kXhciCcMissedService) {
+            if (ce.cc == kXhciCcRingOverrun) {
                 status.input_overflow = true;
                 continue;
+            }
+            const bool missed_service = (ce.cc == kXhciCcMissedService);
+            if (missed_service) {
+                status.input_overflow = true;
             }
             usize matched = kIsochRingSlots;
             for (usize i = 0u; i < kIsochRingSlots; ++i) {
@@ -874,7 +958,7 @@ void UsbAudioDevice::service_feedback_and_clock_capture(UsbAudioPumpStatus& stat
                 const u32 actual_bytes = (ce.residual_bytes <= slot.submitted_bytes)
                                              ? (slot.submitted_bytes - ce.residual_bytes)
                                              : 0u;
-                if (frame_bytes > 0u && actual_bytes >= frame_bytes) {
+                if (!missed_service && frame_bytes > 0u && actual_bytes >= frame_bytes) {
                     push_implicit_fb_frames(actual_bytes / frame_bytes);
                 }
                 mem_zero(m_in_pipe.dma.virt() + matched * m_in_pipe.slot_stride_bytes, pkt_bytes);
@@ -906,9 +990,13 @@ bool UsbAudioDevice::poll_completed_in(f32* const* dst_f32,
 
     XhciAsyncCompletion ce{};
     while (xhci.poll_endpoint_completion(m_slot_id, m_in_pipe.fmt.data_ep_addr, pkt_bytes, ce)) {
-        if (ce.cc == kXhciCcRingOverrun || ce.cc == kXhciCcMissedService) {
+        if (ce.cc == kXhciCcRingOverrun) {
             status.input_overflow = true;
             continue;
+        }
+        const bool missed_service = (ce.cc == kXhciCcMissedService);
+        if (missed_service) {
+            status.input_overflow = true;
         }
         usize matched = kIsochRingSlots;
         for (usize i = 0u; i < kIsochRingSlots; ++i) {
@@ -927,6 +1015,14 @@ bool UsbAudioDevice::poll_completed_in(f32* const* dst_f32,
         const InFlightSlot slot = m_in_pipe.slots[matched];
         m_in_pipe.slots[matched].active = false;
         if (m_in_pipe.in_flight > 0u) --m_in_pipe.in_flight;
+
+        if (missed_service) {
+            mem_zero(m_in_pipe.dma.virt() + matched * m_in_pipe.slot_stride_bytes, pkt_bytes);
+            dma_wmb();
+            keel::discard(submit_pipe_slot_raw(m_in_pipe, matched, pkt_bytes, m_in_pipe.max_frames_per_pkt));
+            m_in_pipe.head = (matched + 1u) % kIsochRingSlots;
+            continue;
+        }
 
         const u32 actual_bytes = (ce.residual_bytes <= slot.submitted_bytes)
                                      ? (slot.submitted_bytes - ce.residual_bytes)
@@ -985,9 +1081,13 @@ u32 UsbAudioDevice::next_out_slot_frames(UsbAudioPumpStatus& status) noexcept {
 
     XhciAsyncCompletion ce{};
     while (xhci.poll_endpoint_completion(m_slot_id, m_out_pipe.fmt.data_ep_addr, max_bytes, ce)) {
-        if (ce.cc == kXhciCcRingUnderrun || ce.cc == kXhciCcMissedService) {
+        if (ce.cc == kXhciCcRingUnderrun) {
             status.output_underflow = true;
+            m_out_pipe.frame_id_seeded = false;
             continue;
+        }
+        if (ce.cc == kXhciCcMissedService) {
+            status.output_underflow = true;
         }
         usize matched = kIsochRingSlots;
         for (usize i = 0u; i < kIsochRingSlots; ++i) {
@@ -1006,7 +1106,7 @@ u32 UsbAudioDevice::next_out_slot_frames(UsbAudioPumpStatus& status) noexcept {
         }
     }
 
-    if (m_out_pipe.in_flight >= kIsochInitialFill) {
+    if (m_out_pipe.in_flight >= m_out_pipe.target_in_flight) {
         return 0u;
     }
     const u32 nominal = m_out_pipe.packetizer.next_packet_frames();

@@ -304,6 +304,14 @@ StringRef XhciController::controller_profile_name() const noexcept {
     return m_profile ? m_profile->name : StringRef("generic-xhci");
 }
 
+bool XhciController::use_explicit_isoch_frame_id() const noexcept {
+    return m_profile != nullptr && m_profile->use_explicit_isoch_frame_id;
+}
+
+bool XhciController::is_virtualized() const noexcept {
+    return m_profile != nullptr && m_profile->is_virtualized;
+}
+
 void XhciController::msi_isr_thunk(u32 /*irq_num*/, void* ctx) noexcept {
     auto* self = static_cast<XhciController*>(ctx);
     if (!self) return;
@@ -378,6 +386,29 @@ void XhciController::wait_for_event(u32& io_seen_seq, u64 timeout_ns) noexcept {
     }
 }
 
+bool XhciController::has_port_change_pending() const noexcept {
+    auto* self = const_cast<XhciController*>(this);
+    bool drained = false;
+    bool pending = false;
+    {
+        IrqSpinLockGuard guard(self->m_lock);
+        if (!m_initialized) return false;
+        if (!m_port_change_seen && m_port_change_mask == 0u && m_evt_ring_dma.is_valid()) {
+            dma_rmb();
+            const auto* evt = reinterpret_cast<const volatile XhciTrb*>(m_evt_ring_dma.virt());
+            if ((evt[m_evt_deq_idx].control & kTrbCycleBit) == as<u32>(m_evt_ccs)) {
+                self->poll_events_locked();
+                drained = true;
+            }
+        }
+        pending = m_port_change_seen || (m_port_change_mask != 0u);
+    }
+    if (drained) {
+        self->flush_foreign_wakeup();
+    }
+    return pending;
+}
+
 bool XhciController::query_and_ack_port_change(u8 port_1based, bool& out_connected) noexcept {
     out_connected = false;
     bool changed = false;
@@ -393,6 +424,9 @@ bool XhciController::query_and_ack_port_change(u8 port_1based, bool& out_connect
         const u64 bit = (port_1based < 64u) ? (u64{1} << port_1based) : 0u;
         changed = ((m_port_change_mask & bit) != 0u) || ((portsc & kPortScCsc) != 0u);
         m_port_change_mask &= ~bit;
+        if (m_port_change_mask == 0u) {
+            m_port_change_seen = false;
+        }
         if ((portsc & kPortScCsc) != 0u) {
             // Acknowledge CSC only without writing 1 to PED (RW1C) or other change bits.
             op_write32(off, (portsc & ~kPortScRw1cMask) | kPortScCsc);

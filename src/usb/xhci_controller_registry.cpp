@@ -29,6 +29,7 @@ void ensure_builtins_locked() noexcept {
     if (g_xhci_builtins_registered) return;
     g_xhci_builtins_registered = true;
     register_profile_locked(xhci_profile_intel_pch());
+    register_profile_locked(xhci_profile_qemu());
 }
 
 } // namespace

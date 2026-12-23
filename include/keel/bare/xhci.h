@@ -173,6 +173,8 @@ public:
 
     [[nodiscard]] bool is_initialized() const noexcept { return m_initialized; }
     [[nodiscard]] StringRef controller_profile_name() const noexcept;
+    [[nodiscard]] bool use_explicit_isoch_frame_id() const noexcept;
+    [[nodiscard]] bool is_virtualized() const noexcept;
     [[nodiscard]] u8 root_port_count() const noexcept { return m_max_ports; }
     [[nodiscard]] usize context_size() const noexcept { return m_ctx_size; }
     [[nodiscard]] u32 scratchpad_count() const noexcept { return m_scratchpad_count; }
@@ -193,6 +195,7 @@ public:
     void wake_event_waiters() noexcept;
 
     // Per-port status change tracking for live USB hot-plug / unplug.
+    [[nodiscard]] bool has_port_change_pending() const noexcept;
     [[nodiscard]] bool query_and_ack_port_change(u8 port_1based, bool& out_connected) noexcept;
     void flag_port_change(u8 port_1based) noexcept;
 

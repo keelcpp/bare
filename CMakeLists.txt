@@ -55,6 +55,7 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/usb/xhci.cpp
     src/usb/xhci_controller_registry.cpp
     src/usb/controllers/xhci_intel_pch.cpp
+    src/usb/controllers/xhci_qemu.cpp
     src/usb/usb_core.cpp
     src/usb/usb_hub.cpp
     src/usb/usb_hid.cpp

@@ -100,6 +100,8 @@ constinit const XhciControllerProfile kIntelPchProfile = {
     StringRef("intel-pch-xhci"),
     50u,
     ArrayRef<XhciControllerMatch>(kIntelPchMatches, sizeof(kIntelPchMatches) / sizeof(kIntelPchMatches[0])),
+    false,
+    false,
 #if defined(KEEL_FREESTANDING)
     &intel_pch_pre_reset,
     &intel_pch_post_reset,

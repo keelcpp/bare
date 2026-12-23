@@ -4026,7 +4026,10 @@ inline void test_m7_2_irq_usbaudio_and_hotplug(PageBitmapAllocator& pages, TestS
         st.check(ierr.is_ok() && xhci.is_irq_enabled(), "m7_2.xhci_irq_enabled");
 
         const Error xerr = xhci.init_pci(pages, pci, *xhci_dev);
-        st.check(xerr.is_ok() && xhci.controller_profile_name() == "generic-xhci",
+        st.check(xerr.is_ok() &&
+                     xhci.controller_profile_name() == "qemu-xhci" &&
+                     xhci.use_explicit_isoch_frame_id() &&
+                     xhci.is_virtualized(),
                  "m7_2.xhci_init_profile");
         if (xerr.is_ok()) {
             UsbBus bus;
@@ -4114,6 +4117,7 @@ inline void test_m7_2_irq_usbaudio_and_hotplug(PageBitmapAllocator& pages, TestS
                                           rt_cpu, m.frames_processed, m.callback_count, irqs_delta,
                                           wrong_cpu.load(MemoryOrder::Acquire), m.rt_alloc_violations);
                             st.check(m.frames_processed >= 960u, "m7_2.irq_driven_stream_frames");
+                            st.check(m.output_latency_frames >= 128u + 1500u, "m7_2.output_latency_frames");
                             st.check(irqs_delta >= 1u, "m7_2.xhci_hw_irqs_fired");
                             st.check(wrong_cpu.load(MemoryOrder::Acquire) == 0u, "m7_2.rt_worker_pinned_cpu");
                             st.check(m.rt_alloc_violations == 0u, "m7_2.zero_rt_alloc_violations");
