@@ -175,6 +175,49 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
     }
 #endif
 
+    if (cfg.map_framebuffer && cfg.prefer_virtio_gpu) {
+        const u32 pref_w = (fb && fb->width >= 1024u) ? fb->width : 1280u;
+        const u32 pref_h = (fb && fb->height >= 600u) ? fb->height : 800u;
+        bool vgpu_ok = false;
+        if (m_pci_ok) {
+            if (const PcieDeviceInfo* vgpu_pci = m_pci.find_by_vendor(kVirtioGpuPciVendorId, kVirtioGpuPciDeviceId)) {
+                const Error ve = m_vgpu.init_pci(phys_pages, m_pci, *vgpu_pci, pref_w, pref_h);
+                vgpu_ok = ve.is_ok();
+                if (!vgpu_ok) {
+                    keel::println("[KEEL-BARE] VirtIO-GPU PCI init failed: code={}",
+                                  as<i32>(ve.code));
+                }
+            }
+        }
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+        if (!vgpu_ok) {
+            for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
+                if (m_vgpu.init_mmio(phys_pages, fdt.virtio_mmio_bases[i], pref_w, pref_h).is_ok()) {
+                    vgpu_ok = true;
+                    break;
+                }
+            }
+        }
+#endif
+        if (vgpu_ok && m_vgpu.is_initialized()) {
+            if (m_fb_mapped && m_fb_mapped_bytes > 0u) {
+                mmu_unmap_wc(m_fb_mapped, m_fb_mapped_bytes);
+                m_fb_mapped = nullptr;
+                m_fb_mapped_bytes = 0u;
+            }
+            m_fb = m_vgpu.framebuffer_info();
+            m_vram_wc = m_vgpu.scanout_bytes();
+            m_has_fb = true;
+            keel::println("[KEEL-BARE] VirtIO-GPU: {}x{} virgl={} virgl2={} capset_id={} capset_ver={} capset_bytes={}",
+                          m_vgpu.width(), m_vgpu.height(),
+                          m_vgpu.has_virgl() ? "yes" : "no",
+                          m_vgpu.has_virgl2() ? "yes" : "no",
+                          m_vgpu.virgl_capset_id(),
+                          m_vgpu.virgl_capset_version(),
+                          m_vgpu.virgl_caps_bytes().size());
+        }
+    }
+
     if (m_pci_ok && (cfg.init_input || cfg.init_network)) {
         const u32 rt_cpu = (online_cpu_count() > 1u) ? (online_cpu_count() - 1u) : 0u;
         for (usize idx = 0u; idx < kMaxXhciSlots; ++idx) {
@@ -411,6 +454,7 @@ void SystemSession::shutdown() noexcept {
     }
     m_active_bus_count = 0u;
 
+    m_vgpu.shutdown();
     m_pci.reset();
     m_pci_ok = false;
     if (m_ecam_virt && m_ecam_bytes > 0u) {

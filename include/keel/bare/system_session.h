@@ -18,6 +18,7 @@
 #include "keel/bare/partition.h"
 #include "keel/bare/pcie.h"
 #include "keel/bare/virtio_blk.h"
+#include "keel/bare/virtio_gpu.h"
 #include "keel/bare/virtio_net.h"
 #include "keel/bare/xhci.h"
 #include "keel/bare/usb_net.h"
@@ -27,6 +28,7 @@ namespace keel::bare {
 
 struct SystemSessionConfig {
     bool map_framebuffer = true;
+    bool prefer_virtio_gpu = true;
     bool init_input = true;
     bool mount_data_vfs = true;
     bool format_blank_data_disk = true;
@@ -66,6 +68,10 @@ public:
     [[nodiscard]] bool has_framebuffer() const noexcept { return m_has_fb; }
     [[nodiscard]] const FramebufferInfo& framebuffer_info() const noexcept { return m_fb; }
     [[nodiscard]] MutByteRef vram_wc() const noexcept { return m_vram_wc; }
+
+    [[nodiscard]] bool has_virtio_gpu() const noexcept { return m_vgpu.is_initialized(); }
+    [[nodiscard]] VirtioGpuDevice& virtio_gpu() noexcept { return m_vgpu; }
+    [[nodiscard]] const VirtioGpuDevice& virtio_gpu() const noexcept { return m_vgpu; }
 
     UsbSessionHotplugSummary poll_usb_hotplug() noexcept;
     [[nodiscard]] usize poll_usb_keyboards(MutArrayRef<UsbKeyEvent> out_events) noexcept;
@@ -114,6 +120,7 @@ private:
     void* m_fb_mapped = nullptr;
     usize m_fb_mapped_bytes = 0u;
     MutByteRef m_vram_wc{};
+    VirtioGpuDevice m_vgpu{};
 
     Ps2Keyboard m_ps2_kbd{};
 

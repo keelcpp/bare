@@ -17,6 +17,8 @@
 #include "keel/bare/usb_hid.h"
 #include "keel/bare/usb_msc.h"
 #include "keel/bare/usb_net.h"
+#include "keel/bare/virtio_gpu.h"
+#include "keel/bare/virgl_gles3.h"
 #include "keel/bare/xhci.h"
 #include "keel/bare/xhci_controller_profile.h"
 #include "test_bare_common.h"
@@ -2130,6 +2132,250 @@ void test_m7_2_host_subsystems(keel::bare::tests::TestStats& st) {
     keel::println("[PASS] M7.2 Host subsystems (XhciControllerProfile Intel PCH, GOP BitMask, PS/2 Set 1 decoder, PcieBus 256+GPU safe)");
 }
 
+void test_virtio_gpu_wire_layout(keel::bare::tests::TestStats& st) {
+    using namespace keel::bare;
+    st.check(sizeof(VirtioGpuCtrlHdr) == 24u, "vgpu.ctrl_hdr_size");
+    st.check(sizeof(VirtioGpuRect) == 16u, "vgpu.rect_size");
+    st.check(sizeof(VirtioGpuBox) == 24u, "vgpu.box_size");
+    st.check(sizeof(VirtioGpuDisplayOne) == 24u, "vgpu.display_one_size");
+    st.check(sizeof(VirtioGpuRespDisplayInfo) == 408u, "vgpu.resp_display_info_size");
+    st.check(sizeof(VirtioGpuResourceCreate2d) == 40u, "vgpu.res_create_2d_size");
+    st.check(sizeof(VirtioGpuResourceUnref) == 32u, "vgpu.res_unref_size");
+    st.check(sizeof(VirtioGpuSetScanout) == 48u, "vgpu.set_scanout_size");
+    st.check(sizeof(VirtioGpuResourceFlush) == 48u, "vgpu.res_flush_size");
+    st.check(sizeof(VirtioGpuTransferToHost2d) == 56u, "vgpu.transfer_2d_size");
+    st.check(sizeof(VirtioGpuMemEntry) == 16u, "vgpu.mem_entry_size");
+    st.check(sizeof(VirtioGpuResourceAttachBacking) == 32u, "vgpu.attach_backing_size");
+    st.check(sizeof(VirtioGpuResourceDetachBacking) == 32u, "vgpu.detach_backing_size");
+    st.check(sizeof(VirtioGpuCursorPos) == 16u, "vgpu.cursor_pos_size");
+    st.check(sizeof(VirtioGpuUpdateCursor) == 56u, "vgpu.update_cursor_size");
+    st.check(sizeof(VirtioGpuGetCapsetInfo) == 32u, "vgpu.get_capset_info_size");
+    st.check(sizeof(VirtioGpuRespCapsetInfo) == 40u, "vgpu.resp_capset_info_size");
+    st.check(sizeof(VirtioGpuGetCapset) == 32u, "vgpu.get_capset_size");
+    st.check(sizeof(VirtioGpuCtxCreate) == 96u, "vgpu.ctx_create_size");
+    st.check(sizeof(VirtioGpuCtxDestroy) == 24u, "vgpu.ctx_destroy_size");
+    st.check(sizeof(VirtioGpuCtxResource) == 32u, "vgpu.ctx_resource_size");
+    st.check(sizeof(VirtioGpuResourceCreate3d) == 72u, "vgpu.res_create_3d_size");
+    st.check(sizeof(VirtioGpuTransferHost3d) == 72u, "vgpu.transfer_3d_size");
+    st.check(sizeof(VirtioGpuCmdSubmit) == 32u, "vgpu.cmd_submit_size");
+    VirtioGpuDevice dev{};
+    st.check(!dev.is_initialized() && !dev.has_virgl() && dev.virgl_glsl_level() == 0u, "vgpu.host_default_uninit");
+    keel::println("[PASS] VirtIO-GPU 2D/3D/Cursor wire layout checks");
+}
+
+bool check_tgsi_structure(keel::StringRef tgsi, keel::StringRef header) {
+    if (!tgsi.starts_with(header)) return false;
+    if (tgsi.find("\nEND\n") == keel::StringRef::npos && !tgsi.ends_with("END\n")) return false;
+    keel::i32 depth = 0;
+    keel::usize pos = 0u;
+    while (pos < tgsi.size()) {
+        const keel::usize ls = pos;
+        while (pos < tgsi.size() && tgsi[pos] != '\n') ++pos;
+        const keel::StringRef line(tgsi.data() + ls, pos - ls);
+        if (pos < tgsi.size()) ++pos;
+        if (line.starts_with("UIF ") || line.starts_with("IF ")) ++depth;
+        else if (line == "ENDIF") --depth;
+        if (depth < 0) return false;
+    }
+    return depth == 0;
+}
+
+void test_virgl_glsl_to_tgsi(keel::bare::tests::TestStats& st) {
+    using namespace keel::bare;
+    // 1. Quad-like VS with gl_VertexID, layout(location), ternary, and varying outputs
+    const keel::StringRef vs1_src = R"(
+#version 300 es
+precision highp float;
+layout(location = 0) in vec4 a_Rect;
+layout(location = 2) in vec4 a_Fill;
+layout(location = 4) in vec4 a_Params;
+uniform vec2 u_Viewport;
+out vec2 v_LocalPx;
+out vec4 v_Fill;
+void main() {
+    vec2 corner;
+    if (gl_VertexID == 0)      corner = vec2(0.0, 0.0);
+    else if (gl_VertexID == 1) corner = vec2(1.0, 0.0);
+    else if (gl_VertexID == 2) corner = vec2(1.0, 1.0);
+    else                       corner = vec2(0.0, 1.0);
+    float pad = (a_Params.x > 0.0 || a_Params.y > 0.0) ? 1.5 : 0.0;
+    vec2 posPx = a_Rect.xy - vec2(pad) + corner * (a_Rect.zw + vec2(pad * 2.0));
+    v_LocalPx = posPx - (a_Rect.xy + a_Rect.zw * 0.5);
+    v_Fill = a_Fill;
+    vec2 ndc = (posPx / max(u_Viewport, vec2(1.0))) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+)";
+    // 2. Fragment shader with helper functions, uniform array, unrolled loop + break, discard, early return, texture
+    const keel::StringRef fs1_src = R"(
+#version 300 es
+precision highp float;
+in vec2 v_LocalPx;
+in vec4 v_Fill;
+uniform sampler2D u_Tex;
+uniform int u_ClipCount;
+uniform vec4 u_ClipRects[4];
+uniform vec4 u_ClipRadii;
+out vec4 FragColor;
+float sdRoundedBox(vec2 p, vec2 b, float r) {
+    float rr = min(r, min(b.x, b.y));
+    vec2 q = abs(p) - b + vec2(rr);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rr;
+}
+float clipRadiusAt(int idx) {
+    if (idx == 0) return u_ClipRadii.x;
+    if (idx == 1) return u_ClipRadii.y;
+    if (idx == 2) return u_ClipRadii.z;
+    return u_ClipRadii.w;
+}
+float computeRoundedClipCov() {
+    float cov = 1.0;
+    for (int i = 0; i < 4; ++i) {
+        if (i >= u_ClipCount) break;
+        float d = sdRoundedBox(v_LocalPx - u_ClipRects[i].xy, u_ClipRects[i].zw, clipRadiusAt(i));
+        cov = min(cov, 1.0 - smoothstep(-0.65, 0.65, d));
+    }
+    return cov;
+}
+void main() {
+    float clipCov = 1.0;
+    if (u_ClipCount > 0) {
+        clipCov = computeRoundedClipCov();
+        if (clipCov <= 0.001) discard;
+    }
+    vec4 t = texture(u_Tex, v_LocalPx * 0.01);
+    if (t.a <= 0.001) {
+        FragColor = vec4(v_Fill.rgb, v_Fill.a * clipCov);
+        return;
+    }
+    FragColor = vec4(t.rgb * v_Fill.rgb, t.a * v_Fill.a * clipCov);
+}
+)";
+    auto vs1 = glsl_to_tgsi(VirglShaderStage::Vertex, vs1_src);
+    auto fs1 = glsl_to_tgsi(VirglShaderStage::Fragment, fs1_src);
+    st.check(vs1.is_ok(), "tgsi.vs1_ok");
+    st.check(fs1.is_ok(), "tgsi.fs1_ok");
+    if (vs1.is_ok() && fs1.is_ok()) {
+        st.check(link_tgsi_varyings(vs1.value(), fs1.value()).is_ok(), "tgsi.link1_ok");
+        st.check(check_tgsi_structure(vs1.value().tgsi.as_ref(), "VERT\n"), "tgsi.vs1_struct");
+        st.check(check_tgsi_structure(fs1.value().tgsi.as_ref(), "FRAG\n"), "tgsi.fs1_struct");
+        st.check(vs1.value().uses_vertex_id, "tgsi.vs1_vertex_id");
+        st.check(vs1.value().tgsi.as_ref().find("VERTEXID") != keel::StringRef::npos, "tgsi.vs1_dcl_sv");
+        st.check(fs1.value().uses_discard, "tgsi.fs1_discard");
+        st.check(fs1.value().tgsi.as_ref().find("KILL_IF ") != keel::StringRef::npos, "tgsi.fs1_kill_if");
+        st.check(fs1.value().tgsi.as_ref().find("TEX ") != keel::StringRef::npos, "tgsi.fs1_tex");
+        st.check(fs1.value().sampler_count == 1u, "tgsi.fs1_samplers");
+        st.check(fs1.value().const_vec4_count >= 6u, "tgsi.fs1_consts");
+    }
+
+    // 3. Instanced gradient VS/FS with gl_InstanceID, bitops, flat int varying, texelFetch
+    const keel::StringRef vs2_src = R"(
+#version 300 es
+precision highp float;
+uniform vec2 u_Viewport;
+uniform highp int u_FirstGrad;
+uniform highp sampler2D u_GradData;
+flat out highp int v_GradIdx;
+out vec2 v_ScreenPx;
+void main() {
+    highp int gradIdx = u_FirstGrad + gl_InstanceID;
+    highp int row = gradIdx >> 6;
+    highp int baseX = (gradIdx & 63) << 4;
+    vec4 rect = texelFetch(u_GradData, ivec2(baseX, row), 0);
+    v_GradIdx = gradIdx;
+    v_ScreenPx = rect.xy;
+    vec2 ndc = (rect.xy / max(u_Viewport, vec2(1.0))) * 2.0 - 1.0;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+)";
+    const keel::StringRef fs2_src = R"(
+#version 300 es
+precision highp float;
+uniform highp sampler2D u_GradData;
+flat in highp int v_GradIdx;
+in vec2 v_ScreenPx;
+out vec4 FragColor;
+vec4 fetchGrad(highp int baseX, highp int row, highp int slot) {
+    return texelFetch(u_GradData, ivec2(baseX + slot, row), 0);
+}
+void main() {
+    highp int row = v_GradIdx >> 6;
+    highp int baseX = (v_GradIdx & 63) << 4;
+    vec4 c0 = fetchGrad(baseX, row, 4);
+    bool hasFill = (c0.a > 0.001);
+    if (!hasFill) discard;
+    FragColor = vec4(pow(max(c0.rgb, vec3(0.0)), vec3(1.0 / 1.8)), c0.a);
+}
+)";
+    auto vs2 = glsl_to_tgsi(VirglShaderStage::Vertex, vs2_src);
+    auto fs2 = glsl_to_tgsi(VirglShaderStage::Fragment, fs2_src);
+    st.check(vs2.is_ok(), "tgsi.vs2_ok");
+    st.check(fs2.is_ok(), "tgsi.fs2_ok");
+    if (vs2.is_ok() && fs2.is_ok()) {
+        st.check(link_tgsi_varyings(vs2.value(), fs2.value()).is_ok(), "tgsi.link2_ok");
+        st.check(check_tgsi_structure(vs2.value().tgsi.as_ref(), "VERT\n"), "tgsi.vs2_struct");
+        st.check(check_tgsi_structure(fs2.value().tgsi.as_ref(), "FRAG\n"), "tgsi.fs2_struct");
+        st.check(vs2.value().uses_instance_id, "tgsi.vs2_instance_id");
+        st.check(vs2.value().tgsi.as_ref().find("TXF ") != keel::StringRef::npos, "tgsi.vs2_txf");
+        st.check(fs2.value().tgsi.as_ref().find("TXF ") != keel::StringRef::npos, "tgsi.fs2_txf");
+        st.check(fs2.value().tgsi.as_ref().find("CONSTANT\n") != keel::StringRef::npos, "tgsi.fs2_flat_const");
+    }
+
+    // 4. Preprocessor #ifdef / #else / #define ES2-compat preamble
+    const keel::StringRef fs3_src = R"(
+#version 300 es
+precision highp float;
+#define varying in
+#define texture2D texture
+#define gl_FragColor frag_OutColor
+out vec4 frag_OutColor;
+uniform sampler2D u_DataTex;
+uniform vec4 u_Params[8];
+varying vec2 v_uv;
+void main() {
+    gl_FragColor = texture2D(u_DataTex, v_uv) + u_Params[0];
+}
+)";
+    auto fs3 = glsl_to_tgsi(VirglShaderStage::Fragment, fs3_src);
+    st.check(fs3.is_ok() && check_tgsi_structure(fs3.value().tgsi.as_ref(), "FRAG\n"), "tgsi.fs3_es2_macros");
+
+    // 5. Polar sonar fragment shader with atan(y, x), atan(x), mod, int cast, u_Params[8], early return
+    const keel::StringRef fs4_src = R"(
+#version 300 es
+precision highp float;
+#define varying in
+#define texture2D texture
+#define gl_FragColor frag_OutColor
+out vec4 frag_OutColor;
+varying vec2 v_uv;
+uniform vec4 u_PlotRect;
+uniform vec4 u_Params[8];
+uniform sampler2D u_DataTex;
+uniform sampler2D u_LutTex;
+void main() {
+    vec2 p = v_uv * 2.0 - 1.0;
+    float r = length(p);
+    if (r > 1.0) {
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    int mode = int(u_Params[0].x + 0.5);
+    float ang = mod(atan(p.x, p.y) + atan(r) + 6.2831853, 6.2831853);
+    vec4 data = texture2D(u_DataTex, vec2(r, ang * 0.1591549));
+    vec4 col = texture2D(u_LutTex, vec2(data.r + float(mode) * 0.0, 0.5));
+    gl_FragColor = vec4(col.rgb, 1.0);
+}
+)";
+    auto fs4 = glsl_to_tgsi(VirglShaderStage::Fragment, fs4_src);
+    st.check(fs4.is_ok(), "tgsi.fs4_sonar_atan_ok");
+    if (fs4.is_ok()) {
+        st.check(check_tgsi_structure(fs4.value().tgsi.as_ref(), "FRAG\n"), "tgsi.fs4_sonar_struct");
+        st.check(fs4.value().sampler_count == 2u, "tgsi.fs4_sonar_samplers");
+    }
+    keel::println("[PASS] VirGL GLSL ES 3.0/2.0 -> TGSI compiler tests");
+}
+
 } // namespace
 
 int main() {
@@ -2162,5 +2408,7 @@ int main() {
     test_m6_2_usb_audio_host(extra);
     test_m7_1_host_subsystems(extra);
     test_m7_2_host_subsystems(extra);
+    test_virtio_gpu_wire_layout(extra);
+    test_virgl_glsl_to_tgsi(extra);
     return (base_rc == 0 && extra.failed == 0u) ? 0 : 1;
 }
