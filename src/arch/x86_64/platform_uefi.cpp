@@ -2,6 +2,7 @@
 #include "keel/bare/arch.h"
 #include "keel/bare/board.h"
 #include "keel/bare/cpu.h"
+#include "keel/bare/edid.h"
 #include "keel/bare/framebuffer.h"
 #include "keel/bare/irq.h"
 #include "keel/bare/kmod.h"
@@ -215,6 +216,27 @@ constexpr EfiGuid kLoadedImageGuid{
     0x5B1B31A1u, 0x9562u, 0x11D2u,
     {0x8Eu, 0x3Fu, 0x00u, 0xA0u, 0xC9u, 0x69u, 0x72u, 0x3Bu}
 };
+constexpr EfiGuid kEdidActiveGuid{
+    0xBD8C1056u, 0x9F36u, 0x44ECu,
+    {0x92u, 0xA8u, 0xA6u, 0x33u, 0x7Fu, 0x81u, 0x79u, 0x86u}
+};
+constexpr EfiGuid kEdidDiscoveredGuid{
+    0x1C0C34F6u, 0xD380u, 0x41FAu,
+    {0xA0u, 0x49u, 0x8Au, 0xD0u, 0x6Cu, 0x1Au, 0x66u, 0xAAu}
+};
+constexpr EfiGuid kSmbios3Guid{
+    0xF2FD1544u, 0x9794u, 0x4A2Cu,
+    {0x99u, 0x2Eu, 0xE5u, 0xBBu, 0xCFu, 0x20u, 0xE3u, 0x94u}
+};
+constexpr EfiGuid kSmbiosGuid{
+    0xEB9D2D31u, 0x2D88u, 0x11D3u,
+    {0x9Au, 0x16u, 0x00u, 0x90u, 0x27u, 0x3Fu, 0xC1u, 0x4Du}
+};
+
+struct EfiEdidProtocol {
+    u32 size_of_edid;
+    u8* edid;
+};
 
 struct EfiLoadedImageProtocol {
     u32 revision;
@@ -285,6 +307,102 @@ void run_global_constructors() noexcept {
 
 constinit u64 g_tsc_freq_hz = 0u;
 constinit AcpiInfo g_acpi_info{};
+constinit FixedString<256> g_boot_cmdline{};
+
+void append_boot_cmdline_token(StringRef tok) noexcept {
+    if (tok.empty()) return;
+    if (!g_boot_cmdline.empty()) {
+        g_boot_cmdline.append(" ");
+    }
+    g_boot_cmdline.append(tok);
+}
+
+void harvest_smbios_oem_video_args(const EfiSystemTable* st) noexcept {
+    if (!st || !st->configuration_table) return;
+    const u8* table_ptr = nullptr;
+    usize table_len = 0u;
+    for (usize i = 0u; i < st->number_of_table_entries; ++i) {
+        const auto& e = st->configuration_table[i];
+        if (e.vendor_guid.equals(kSmbios3Guid) && e.vendor_table) {
+            const u8* ep = static_cast<const u8*>(e.vendor_table);
+            if (ep[0] == '_' && ep[1] == 'S' && ep[2] == 'M' && ep[3] == '3' && ep[4] == '_') {
+                u32 max_sz = 0u;
+                u64 addr = 0u;
+                mem_copy(&max_sz, ep + 12u, 4u);
+                mem_copy(&addr, ep + 16u, 8u);
+                if (addr != 0u && max_sz >= 4u) {
+                    table_ptr = reinterpret_cast<const u8*>(as<usize>(addr));
+                    table_len = (max_sz > 65536u) ? 65536u : as<usize>(max_sz);
+                    break;
+                }
+            }
+        }
+    }
+    if (!table_ptr) {
+        for (usize i = 0u; i < st->number_of_table_entries; ++i) {
+            const auto& e = st->configuration_table[i];
+            if (e.vendor_guid.equals(kSmbiosGuid) && e.vendor_table) {
+                const u8* ep = static_cast<const u8*>(e.vendor_table);
+                if (ep[0] == '_' && ep[1] == 'S' && ep[2] == 'M' && ep[3] == '_') {
+                    u16 max_sz = 0u;
+                    u32 addr = 0u;
+                    mem_copy(&max_sz, ep + 0x16u, 2u);
+                    mem_copy(&addr, ep + 0x18u, 4u);
+                    if (addr != 0u && max_sz >= 4u) {
+                        table_ptr = reinterpret_cast<const u8*>(as<usize>(addr));
+                        table_len = as<usize>(max_sz);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (!table_ptr || table_len < 4u) return;
+
+    usize pos = 0u;
+    while (pos + 4u <= table_len) {
+        const u8 stype = table_ptr[pos];
+        const usize flen = as<usize>(table_ptr[pos + 1u]);
+        if (flen < 4u || pos + flen > table_len) break;
+        const usize str_start = pos + flen;
+        usize cur = str_start;
+        if (stype == 11u) {
+            while (cur < table_len) {
+                if (table_ptr[cur] == 0u) {
+                    if (cur == str_start) {
+                        ++cur;
+                        break;
+                    }
+                    break;
+                }
+                const usize s0 = cur;
+                while (cur < table_len && table_ptr[cur] != 0u) {
+                    ++cur;
+                }
+                const StringRef s(reinterpret_cast<const char*>(table_ptr + s0), cur - s0);
+                if (s.starts_with("video=") || s.starts_with("keel.video=")) {
+                    append_boot_cmdline_token(s);
+                }
+                if (cur < table_len) ++cur;
+                if (cur < table_len && table_ptr[cur] == 0u) {
+                    ++cur;
+                    break;
+                }
+            }
+        } else {
+            while (cur + 1u < table_len) {
+                if (table_ptr[cur] == 0u && table_ptr[cur + 1u] == 0u) {
+                    cur += 2u;
+                    break;
+                }
+                ++cur;
+            }
+        }
+        if (stype == 127u) break;
+        if (cur <= pos) break;
+        pos = cur;
+    }
+}
 
 void calibrate_tsc_freq() noexcept {
     // 1. Fast path: CPUID leaf 0x15 (TSC / core crystal clock ratio).
@@ -368,6 +486,8 @@ constinit PageBitmapAllocator g_boot_pages{};
 } // namespace
 
 const AcpiInfo& x86_64_acpi_info() noexcept { return g_acpi_info; }
+
+StringRef boot_cmdline() noexcept { return g_boot_cmdline.as_ref(); }
 
 void console_write(StringRef text) noexcept {
     for (usize i = 0u; i < text.size(); ++i) {
@@ -455,7 +575,7 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         }
     }
 
-    // 2. Query loaded PE image base/size for strict per-section W^X.
+    // 2. Query loaded PE image base/size for strict per-section W^X and collect boot command line.
     keel::bare::X86PeImageRange kernel_pe{};
     void* loaded_raw = nullptr;
     if (bs->handle_protocol(image_handle, &keel::bare::kLoadedImageGuid, &loaded_raw) == keel::bare::kEfiSuccess &&
@@ -465,42 +585,105 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
             kernel_pe.image_base = reinterpret_cast<keel::u64>(loaded->image_base);
             kernel_pe.image_size = loaded->image_size;
         }
+        if (loaded->load_options && loaded->load_options_size >= 2u) {
+            const auto* wchars = static_cast<const keel::u16*>(loaded->load_options);
+            const keel::usize nchars = keel::as<keel::usize>(loaded->load_options_size) / 2u;
+            for (keel::usize i = 0u; i < nchars && keel::bare::g_boot_cmdline.size() < 255u; ++i) {
+                const keel::u16 ch = wchars[i];
+                if (ch == 0u) break;
+                if (ch >= 0x20u && ch <= 0x7Eu) {
+                    const char c = keel::as<char>(ch);
+                    keel::bare::g_boot_cmdline.append(keel::StringRef(&c, 1u));
+                }
+            }
+        }
+    }
+    keel::bare::harvest_smbios_oem_video_args(st);
+    const keel::bare::BootVideoOverride vid_ov =
+        keel::bare::parse_boot_video_cmdline(keel::bare::g_boot_cmdline.as_ref());
+
+    // 2b. Query UEFI EDID (real bare-metal display native resolution and physical mm).
+    keel::bare::EdidInfo uefi_edid{};
+    void* edid_raw = nullptr;
+    if (bs->locate_protocol(&keel::bare::kEdidActiveGuid, nullptr, &edid_raw) != keel::bare::kEfiSuccess || !edid_raw) {
+        keel::discard(bs->locate_protocol(&keel::bare::kEdidDiscoveredGuid, nullptr, &edid_raw));
+    }
+    if (edid_raw) {
+        auto* edid_proto = static_cast<keel::bare::EfiEdidProtocol*>(edid_raw);
+        if (edid_proto->edid && edid_proto->size_of_edid >= 128u) {
+            auto er = keel::bare::parse_edid(keel::ByteRef(edid_proto->edid, keel::as<keel::usize>(edid_proto->size_of_edid)));
+            if (er.is_ok()) {
+                uefi_edid = er.value();
+            }
+        }
     }
 
-    // 3. Query GOP framebuffer metadata (optional under -display none), upgrading low-res modes to widescreen desktop.
+    // 3. Query GOP framebuffer metadata (optional under -display none), upgrading to native 1:1 desktop mode.
     keel::bare::FramebufferInfo fb_info{};
     bool has_gop = false;
     void* gop_raw = nullptr;
     if (bs->locate_protocol(&keel::bare::kGopGuid, nullptr, &gop_raw) == keel::bare::kEfiSuccess && gop_raw) {
         auto* gop = static_cast<keel::bare::EfiGraphicsOutputProtocol*>(gop_raw);
-        if (gop->mode && gop->mode->info && gop->mode->info->horizontal_resolution < 1024u &&
+        if (gop->mode && gop->mode->info && gop->mode->info->pixel_format <= 2u &&
             gop->query_mode && gop->set_mode && gop->mode->max_mode > 0u) {
-            auto score_mode = [](keel::u32 w, keel::u32 h) noexcept -> keel::u32 {
-                if (w == 1280u && h == 800u) return 4u;
-                if (w == 1280u && h == 720u) return 3u;
-                if (w == 1024u && h == 768u) return 2u;
-                if (w >= 1024u && h >= 600u && w <= 1920u && h <= 1200u) return 1u;
-                return 0u;
-            };
-            keel::u32 best_score = 0u;
-            keel::u32 best_mode = gop->mode->mode;
-            for (keel::u32 m = 0u; m < gop->mode->max_mode; ++m) {
-                keel::usize info_sz = 0u;
-                keel::bare::EfiGraphicsOutputModeInformation* minfo = nullptr;
-                if (gop->query_mode(gop, m, &info_sz, &minfo) != keel::bare::kEfiSuccess || !minfo) {
-                    continue;
+            const keel::u32 want_w = vid_ov.has_resolution
+                ? vid_ov.width
+                : ((uefi_edid.preferred_width >= 640u && uefi_edid.preferred_height >= 480u)
+                       ? uefi_edid.preferred_width
+                       : 0u);
+            const keel::u32 want_h = vid_ov.has_resolution
+                ? vid_ov.height
+                : ((uefi_edid.preferred_width >= 640u && uefi_edid.preferred_height >= 480u)
+                       ? uefi_edid.preferred_height
+                       : 0u);
+            const keel::u32 cur_w = gop->mode->info->horizontal_resolution;
+            const keel::u32 cur_h = gop->mode->info->vertical_resolution;
+
+            if (want_w > 0u && want_h > 0u) {
+                if (cur_w != want_w || cur_h != want_h) {
+                    for (keel::u32 m = 0u; m < gop->mode->max_mode; ++m) {
+                        keel::usize info_sz = 0u;
+                        keel::bare::EfiGraphicsOutputModeInformation* minfo = nullptr;
+                        if (gop->query_mode(gop, m, &info_sz, &minfo) != keel::bare::kEfiSuccess || !minfo) {
+                            continue;
+                        }
+                        if (minfo->pixel_format <= 2u &&
+                            minfo->horizontal_resolution == want_w &&
+                            minfo->vertical_resolution == want_h) {
+                            if (m != gop->mode->mode) {
+                                keel::discard(gop->set_mode(gop, m));
+                            }
+                            break;
+                        }
+                    }
                 }
-                if (minfo->pixel_format > 2u) {
-                    continue;
+            } else if (cur_w < 1024u) {
+                keel::u64 best_score = 0u;
+                keel::u32 best_mode = gop->mode->mode;
+                for (keel::u32 m = 0u; m < gop->mode->max_mode; ++m) {
+                    keel::usize info_sz = 0u;
+                    keel::bare::EfiGraphicsOutputModeInformation* minfo = nullptr;
+                    if (gop->query_mode(gop, m, &info_sz, &minfo) != keel::bare::kEfiSuccess || !minfo) {
+                        continue;
+                    }
+                    if (minfo->pixel_format > 2u) {
+                        continue;
+                    }
+                    const keel::u32 mw = minfo->horizontal_resolution;
+                    const keel::u32 mh = minfo->vertical_resolution;
+                    if (mw < 1024u || mh < 600u || mw > 3840u || mh > 2400u) {
+                        continue;
+                    }
+                    const keel::u64 bonus = (mw >= 1280u && mh >= 720u) ? 100000000ULL : 0ULL;
+                    const keel::u64 sc = bonus + keel::as<keel::u64>(mw) * keel::as<keel::u64>(mh);
+                    if (sc > best_score) {
+                        best_score = sc;
+                        best_mode = m;
+                    }
                 }
-                const keel::u32 sc = score_mode(minfo->horizontal_resolution, minfo->vertical_resolution);
-                if (sc > best_score) {
-                    best_score = sc;
-                    best_mode = m;
+                if (best_score > 0u && best_mode != gop->mode->mode) {
+                    keel::discard(gop->set_mode(gop, best_mode));
                 }
-            }
-            if (best_score > 0u && best_mode != gop->mode->mode) {
-                keel::discard(gop->set_mode(gop, best_mode));
             }
         }
         if (gop->mode && gop->mode->info && gop->mode->frame_buffer_base != 0u) {
@@ -509,6 +692,15 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
             fb_info.width = info->horizontal_resolution;
             fb_info.height = info->vertical_resolution;
             fb_info.pitch_bytes = info->pixels_per_scan_line * 4u;
+            if (uefi_edid.preferred_width == fb_info.width && uefi_edid.preferred_height == fb_info.height) {
+                fb_info.width_mm = uefi_edid.width_mm;
+                fb_info.height_mm = uefi_edid.height_mm;
+            }
+            fb_info.dpi_hint = (vid_ov.dpi > 0u)
+                ? vid_ov.dpi
+                : ((uefi_edid.preferred_width == fb_info.width && uefi_edid.preferred_height == fb_info.height)
+                       ? uefi_edid.computed_dpi()
+                       : 0u);
             if (info->pixel_format == 0u) {
                 fb_info.format = keel::bare::PixelFormat::Rgba8888;
             } else if (info->pixel_format == 1u) {

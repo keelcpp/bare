@@ -185,6 +185,8 @@ void VirtioGpuDevice::shutdown() noexcept {
     m_cursor_img_uploaded = false;
     m_initialized = false;
     m_has_virgl = false;
+    m_has_edid = false;
+    m_dpi_hint = 0u;
     m_scanout_is_3d = false;
     m_scanout_format = kVirtioGpuFormatB8G8R8X8Unorm;
     m_capset_id = 0u;
@@ -358,10 +360,64 @@ void VirtioGpuDevice::post_cursor_cmd_locked(const VirtioGpuUpdateCursor& cmd) n
     m_cursor_last_used = used->idx;
 }
 
+bool VirtioGpuDevice::query_edid_locked(EdidInfo& out_edid) noexcept {
+    out_edid = EdidInfo{};
+    if (!m_has_edid) {
+        return false;
+    }
+    VirtioGpuCmdGetEdid req{};
+    req.hdr.type = kVirtioGpuCmdGetEdid;
+    req.scanout = 0u;
+    VirtioGpuRespEdid resp{};
+    u32 rt = 0u;
+    if (ctrl_cmd_locked(&req, sizeof(req), nullptr, 0u, &resp, sizeof(resp), false, &rt).is_err()) {
+        return false;
+    }
+    if (rt != kVirtioGpuRespOkEdid || resp.size < 128u) {
+        return false;
+    }
+    const usize avail = (as<usize>(resp.size) <= sizeof(resp.edid)) ? as<usize>(resp.size) : sizeof(resp.edid);
+    auto pr = parse_edid(ByteRef(resp.edid, avail));
+    if (pr.is_err()) {
+        return false;
+    }
+    out_edid = pr.value();
+    return true;
+}
+
+void VirtioGpuDevice::clear_display_event_locked() noexcept {
+    if (m_transport == Transport::PciModern) {
+        if (m_pci_device && m_pci_device_len >= 8u) {
+            mmio_write32(m_pci_device, 4u, kVirtioGpuEventDisplay);
+        }
+    } else if (m_transport == Transport::MmioV1 || m_transport == Transport::MmioV2) {
+        if (m_mmio_base && m_mmio_len >= 0x108u) {
+            mmio_write32(m_mmio_base, 0x104u, kVirtioGpuEventDisplay);
+        }
+    }
+}
+
+bool VirtioGpuDevice::has_display_event() const noexcept {
+    if (!m_initialized) return false;
+    if (m_transport == Transport::PciModern) {
+        return (m_pci_device && m_pci_device_len >= 8u)
+                   ? ((mmio_read32(m_pci_device, 0u) & kVirtioGpuEventDisplay) != 0u)
+                   : false;
+    }
+    if (m_transport == Transport::MmioV1 || m_transport == Transport::MmioV2) {
+        return (m_mmio_base && m_mmio_len >= 0x108u)
+                   ? ((mmio_read32(m_mmio_base, 0x100u) & kVirtioGpuEventDisplay) != 0u)
+                   : false;
+    }
+    return false;
+}
+
 Error VirtioGpuDevice::setup_display_and_caps_locked(PageBitmapAllocator& pages,
                                                      u32 pref_width,
-                                                     u32 pref_height) noexcept {
-    // 1. Allocate 3D/payload staging DMA buffer (256 KiB).
+                                                     u32 pref_height,
+                                                     bool force_pref_size,
+                                                     u32 pref_dpi) noexcept {
+    // 1. Allocate 3D/payload staging DMA buffer (2 MiB).
     auto sub_r = DmaBuffer::alloc(pages, kSubmitDmaPages, 1u);
     if (sub_r.is_err()) return sub_r.error();
     m_submit_dma = keel::move(sub_r.value());
@@ -375,13 +431,22 @@ Error VirtioGpuDevice::setup_display_and_caps_locked(PageBitmapAllocator& pages,
                                            &disp_resp, sizeof(disp_resp), false, &resp_type);
     u32 w = (pref_width >= 320u && pref_width <= 4096u) ? pref_width : 1280u;
     u32 h = (pref_height >= 240u && pref_height <= 4096u) ? pref_height : 800u;
-    if (disp_err.is_ok() && resp_type == kVirtioGpuRespOkDisplayInfo) {
+    if (!force_pref_size && disp_err.is_ok() && resp_type == kVirtioGpuRespOkDisplayInfo) {
         const auto& p0 = disp_resp.pmodes[0];
         if (p0.enabled != 0u && p0.r.width >= w && p0.r.height >= h &&
             p0.r.width <= 4096u && p0.r.height <= 4096u) {
             w = p0.r.width;
             h = p0.r.height;
         }
+    }
+
+    EdidInfo edid{};
+    const bool edid_ok = query_edid_locked(edid);
+    if (!force_pref_size && edid_ok &&
+        edid.preferred_width >= w && edid.preferred_height >= h &&
+        edid.preferred_width <= 4096u && edid.preferred_height <= 4096u) {
+        w = edid.preferred_width;
+        h = edid.preferred_height;
     }
 
     // 3. Probe VirGL capsets first if VIRTIO_GPU_F_VIRGL was negotiated, so
@@ -605,21 +670,173 @@ Error VirtioGpuDevice::setup_display_and_caps_locked(PageBitmapAllocator& pages,
 
     m_width = w;
     m_height = h;
+    m_dpi_hint = pref_dpi;
     m_scanout_ref = MutByteRef(m_scanout_dma.virt(), scanout_bytes);
     m_fb_info = FramebufferInfo{};
     m_fb_info.phys_base = m_scanout_dma.phys();
     m_fb_info.width = w;
     m_fb_info.height = h;
     m_fb_info.pitch_bytes = w * 4u;
+    if (edid_ok && edid.preferred_width == w && edid.preferred_height == h) {
+        m_fb_info.width_mm = edid.width_mm;
+        m_fb_info.height_mm = edid.height_mm;
+    }
+    m_fb_info.dpi_hint = (pref_dpi > 0u)
+        ? pref_dpi
+        : ((edid_ok && edid.preferred_width == w && edid.preferred_height == h)
+               ? edid.computed_dpi()
+               : 0u);
     m_fb_info.format = PixelFormat::Bgra8888;
+    clear_display_event_locked();
     m_initialized = true;
     return Error::ok();
+}
+
+bool VirtioGpuDevice::poll_display_resize(PageBitmapAllocator& pages,
+                                          bool defer_old_res_unref,
+                                          u32& out_old_scanout_res_id) noexcept {
+    out_old_scanout_res_id = 0u;
+    LockGuard<Mutex> clk(m_ctrl_mu);
+    if (!m_initialized || !has_display_event()) {
+        return false;
+    }
+    clear_display_event_locked();
+
+    VirtioGpuCtrlHdr disp_req{};
+    disp_req.type = kVirtioGpuCmdGetDisplayInfo;
+    VirtioGpuRespDisplayInfo disp_resp{};
+    u32 resp_type = 0u;
+    if (ctrl_cmd_locked(&disp_req, sizeof(disp_req), nullptr, 0u,
+                        &disp_resp, sizeof(disp_resp), false, &resp_type).is_err() ||
+        resp_type != kVirtioGpuRespOkDisplayInfo) {
+        return false;
+    }
+    const auto& p0 = disp_resp.pmodes[0];
+    const u32 nw = p0.r.width;
+    const u32 nh = p0.r.height;
+    if (p0.enabled == 0u || nw < 320u || nh < 240u || nw > 4096u || nh > 4096u ||
+        (nw == m_width && nh == m_height)) {
+        return false;
+    }
+    // Ignore stale UEFI boot placeholder echo after desktop mode is already active.
+    if (nw == 640u && nh == 480u && m_width > 640u) {
+        return false;
+    }
+
+    const usize scanout_bytes = as<usize>(nw) * as<usize>(nh) * 4u;
+    const usize scanout_pages = (scanout_bytes + kPageSize - 1u) / kPageSize;
+    auto so_r = DmaBuffer::alloc(pages, scanout_pages, 1u);
+    if (so_r.is_err()) {
+        return false;
+    }
+    DmaBuffer new_dma = keel::move(so_r.value());
+    mem_zero(new_dma.virt(), new_dma.size_bytes());
+
+    const u32 new_res_id = alloc_resource_id();
+    VirtioGpuCtrlHdr ok_resp{};
+    Error create_err{ErrorCode::IoError, 0};
+    if (m_scanout_is_3d) {
+        constexpr u32 kPipeTexture2d = 2u;
+        constexpr u32 kVirglBindScanout = (1u << 1) | (1u << 3) | (1u << 18);
+        VirtioGpuResourceCreate3d c3d{};
+        c3d.hdr.type = kVirtioGpuCmdResourceCreate3d;
+        c3d.resource_id = new_res_id;
+        c3d.target = kPipeTexture2d;
+        c3d.format = m_scanout_format;
+        c3d.bind = kVirglBindScanout;
+        c3d.width = nw;
+        c3d.height = nh;
+        c3d.depth = 1u;
+        c3d.array_size = 1u;
+        create_err = ctrl_cmd_locked(&c3d, sizeof(c3d), nullptr, 0u, &ok_resp, sizeof(ok_resp), false);
+    } else {
+        VirtioGpuResourceCreate2d c2d{};
+        c2d.hdr.type = kVirtioGpuCmdResourceCreate2d;
+        c2d.resource_id = new_res_id;
+        c2d.format = m_scanout_format;
+        c2d.width = nw;
+        c2d.height = nh;
+        create_err = ctrl_cmd_locked(&c2d, sizeof(c2d), nullptr, 0u, &ok_resp, sizeof(ok_resp), false);
+    }
+    if (create_err.is_err()) {
+        return false;
+    }
+
+    VirtioGpuResourceAttachBacking ab{};
+    ab.hdr.type = kVirtioGpuCmdResourceAttachBacking;
+    ab.resource_id = new_res_id;
+    ab.nr_entries = 1u;
+    VirtioGpuMemEntry entry{};
+    entry.addr = new_dma.phys();
+    entry.length = as<u32>(scanout_bytes);
+    if (ctrl_cmd_locked(&ab, sizeof(ab), &entry, sizeof(entry), &ok_resp, sizeof(ok_resp), false).is_err()) {
+        VirtioGpuResourceUnref unref{};
+        unref.hdr.type = kVirtioGpuCmdResourceUnref;
+        unref.resource_id = new_res_id;
+        keel::discard(ctrl_cmd_locked(&unref, sizeof(unref), nullptr, 0u, &ok_resp, sizeof(ok_resp), false));
+        return false;
+    }
+
+    VirtioGpuSetScanout ss{};
+    ss.hdr.type = kVirtioGpuCmdSetScanout;
+    ss.r = VirtioGpuRect{0u, 0u, nw, nh};
+    ss.scanout_id = 0u;
+    ss.resource_id = new_res_id;
+    if (ctrl_cmd_locked(&ss, sizeof(ss), nullptr, 0u, &ok_resp, sizeof(ok_resp), false).is_err()) {
+        VirtioGpuResourceDetachBacking db{};
+        db.hdr.type = kVirtioGpuCmdResourceDetachBacking;
+        db.resource_id = new_res_id;
+        keel::discard(ctrl_cmd_locked(&db, sizeof(db), nullptr, 0u, &ok_resp, sizeof(ok_resp), false));
+        VirtioGpuResourceUnref unref{};
+        unref.hdr.type = kVirtioGpuCmdResourceUnref;
+        unref.resource_id = new_res_id;
+        keel::discard(ctrl_cmd_locked(&unref, sizeof(unref), nullptr, 0u, &ok_resp, sizeof(ok_resp), false));
+        return false;
+    }
+
+    const u32 old_res_id = m_scanout_res_id;
+    if (defer_old_res_unref) {
+        out_old_scanout_res_id = old_res_id;
+    } else if (old_res_id != 0u) {
+        VirtioGpuResourceDetachBacking db{};
+        db.hdr.type = kVirtioGpuCmdResourceDetachBacking;
+        db.resource_id = old_res_id;
+        keel::discard(ctrl_cmd_locked(&db, sizeof(db), nullptr, 0u, &ok_resp, sizeof(ok_resp), false));
+        VirtioGpuResourceUnref unref{};
+        unref.hdr.type = kVirtioGpuCmdResourceUnref;
+        unref.resource_id = old_res_id;
+        keel::discard(ctrl_cmd_locked(&unref, sizeof(unref), nullptr, 0u, &ok_resp, sizeof(ok_resp), false));
+    }
+
+    m_scanout_dma = keel::move(new_dma);
+    m_scanout_res_id = new_res_id;
+    m_width = nw;
+    m_height = nh;
+    m_scanout_ref = MutByteRef(m_scanout_dma.virt(), scanout_bytes);
+    m_fb_info.phys_base = m_scanout_dma.phys();
+    m_fb_info.width = nw;
+    m_fb_info.height = nh;
+    m_fb_info.pitch_bytes = nw * 4u;
+    m_fb_info.width_mm = 0u;
+    m_fb_info.height_mm = 0u;
+    m_fb_info.dpi_hint = m_dpi_hint;
+    EdidInfo edid{};
+    if (query_edid_locked(edid) && edid.preferred_width == nw && edid.preferred_height == nh) {
+        m_fb_info.width_mm = edid.width_mm;
+        m_fb_info.height_mm = edid.height_mm;
+        if (m_dpi_hint == 0u) {
+            m_fb_info.dpi_hint = edid.computed_dpi();
+        }
+    }
+    return true;
 }
 
 Error VirtioGpuDevice::init_mmio(PageBitmapAllocator& pages,
                                   u64 mmio_phys,
                                   u32 pref_width,
-                                  u32 pref_height) noexcept {
+                                  u32 pref_height,
+                                  bool force_pref_size,
+                                  u32 pref_dpi) noexcept {
     shutdown();
     LockGuard<Mutex> clk(m_ctrl_mu);
     LockGuard<Mutex> cur_lk(m_cursor_mu);
@@ -655,6 +872,7 @@ Error VirtioGpuDevice::init_mmio(PageBitmapAllocator& pages,
     mmio_write32(base, 0x070u, kStatusAcknowledge | kStatusDriver);
 
     bool has_virgl = false;
+    bool has_edid = false;
     if (ver == 1u) {
         mmio_write32(base, 0x028u, as<u32>(kPageSize));
         const u32 dev_feat = mmio_read32(base, 0x010u);
@@ -662,6 +880,10 @@ Error VirtioGpuDevice::init_mmio(PageBitmapAllocator& pages,
         if ((dev_feat & kVirtioGpuFeatureVirgl) != 0u) {
             drv_feat |= kVirtioGpuFeatureVirgl;
             has_virgl = true;
+        }
+        if ((dev_feat & kVirtioGpuFeatureEdid) != 0u) {
+            drv_feat |= kVirtioGpuFeatureEdid;
+            has_edid = true;
         }
         mmio_write32(base, 0x020u, drv_feat);
     } else {
@@ -676,6 +898,10 @@ Error VirtioGpuDevice::init_mmio(PageBitmapAllocator& pages,
         if ((dev_feat0 & kVirtioGpuFeatureVirgl) != 0u) {
             drv_feat0 |= kVirtioGpuFeatureVirgl;
             has_virgl = true;
+        }
+        if ((dev_feat0 & kVirtioGpuFeatureEdid) != 0u) {
+            drv_feat0 |= kVirtioGpuFeatureEdid;
+            has_edid = true;
         }
         mmio_write32(base, 0x024u, 0u);
         mmio_write32(base, 0x020u, drv_feat0);
@@ -731,13 +957,14 @@ Error VirtioGpuDevice::init_mmio(PageBitmapAllocator& pages,
 
     m_transport = (ver == 1u) ? Transport::MmioV1 : Transport::MmioV2;
     m_has_virgl = has_virgl;
+    m_has_edid = has_edid;
     m_ctrl_avail_idx = 0u;
     m_ctrl_last_used = 0u;
     m_cursor_avail_idx = 0u;
     m_cursor_last_used = 0u;
     m_next_fence_id = 1u;
 
-    const Error se = setup_display_and_caps_locked(pages, pref_width, pref_height);
+    const Error se = setup_display_and_caps_locked(pages, pref_width, pref_height, force_pref_size, pref_dpi);
     if (se.is_err()) return fail(se);
     return Error::ok();
 }
@@ -746,7 +973,9 @@ Error VirtioGpuDevice::init_pci(PageBitmapAllocator& pages,
                                  PcieBus& bus,
                                  const PcieDeviceInfo& dev,
                                  u32 pref_width,
-                                 u32 pref_height) noexcept {
+                                 u32 pref_height,
+                                 bool force_pref_size,
+                                 u32 pref_dpi) noexcept {
     shutdown();
     LockGuard<Mutex> clk(m_ctrl_mu);
     LockGuard<Mutex> cur_lk(m_cursor_mu);
@@ -877,10 +1106,15 @@ Error VirtioGpuDevice::init_pci(PageBitmapAllocator& pages,
     }
 
     bool has_virgl = false;
+    bool has_edid = false;
     u32 drv_feat0 = 0u;
     if ((dev_feat0 & kVirtioGpuFeatureVirgl) != 0u) {
         drv_feat0 |= kVirtioGpuFeatureVirgl;
         has_virgl = true;
+    }
+    if ((dev_feat0 & kVirtioGpuFeatureEdid) != 0u) {
+        drv_feat0 |= kVirtioGpuFeatureEdid;
+        has_edid = true;
     }
     mmio_write32(common, 0x08u, 0u);
     mmio_write32(common, 0x0Cu, drv_feat0);
@@ -935,13 +1169,14 @@ Error VirtioGpuDevice::init_pci(PageBitmapAllocator& pages,
     m_pci_notify_mult = notify_mult;
     m_transport = Transport::PciModern;
     m_has_virgl = has_virgl;
+    m_has_edid = has_edid;
     m_ctrl_avail_idx = 0u;
     m_ctrl_last_used = 0u;
     m_cursor_avail_idx = 0u;
     m_cursor_last_used = 0u;
     m_next_fence_id = 1u;
 
-    const Error se = setup_display_and_caps_locked(pages, pref_width, pref_height);
+    const Error se = setup_display_and_caps_locked(pages, pref_width, pref_height, force_pref_size, pref_dpi);
     if (se.is_err()) return fail(se);
     return Error::ok();
 }
@@ -1236,12 +1471,18 @@ Error VirtioGpuDevice::submit_3d(u32 ctx_id, ArrayRef<u32> dwords) noexcept {
 
 VirtioGpuDevice::~VirtioGpuDevice() noexcept = default;
 
-Error VirtioGpuDevice::init_pci(PageBitmapAllocator&, PcieBus&, const PcieDeviceInfo&, u32, u32) noexcept {
+Error VirtioGpuDevice::init_pci(PageBitmapAllocator&, PcieBus&, const PcieDeviceInfo&, u32, u32, bool, u32) noexcept {
     return Error{ErrorCode::NotSupported, 0};
 }
 
-Error VirtioGpuDevice::init_mmio(PageBitmapAllocator&, u64, u32, u32) noexcept {
+Error VirtioGpuDevice::init_mmio(PageBitmapAllocator&, u64, u32, u32, bool, u32) noexcept {
     return Error{ErrorCode::NotSupported, 0};
+}
+
+bool VirtioGpuDevice::has_display_event() const noexcept { return false; }
+bool VirtioGpuDevice::poll_display_resize(PageBitmapAllocator&, bool, u32& out_old_scanout_res_id) noexcept {
+    out_old_scanout_res_id = 0u;
+    return false;
 }
 
 void VirtioGpuDevice::shutdown() noexcept {}

@@ -3,7 +3,9 @@
 #if defined(KEEL_FREESTANDING)
 
 #include "keel/bare/acpi.h"
+#include "keel/bare/arch.h"
 #include "keel/bare/cpu.h"
+#include "keel/bare/edid.h"
 #include "keel/bare/exfat.h"
 #include "keel/bare/fdt.h"
 #include "keel/bare/mmu.h"
@@ -175,13 +177,19 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
     }
 #endif
 
+    const BootVideoOverride vid_ov = parse_boot_video_cmdline(boot_cmdline());
+    if (m_has_fb && vid_ov.dpi > 0u) {
+        m_fb.dpi_hint = vid_ov.dpi;
+    }
+
     if (cfg.map_framebuffer && cfg.prefer_virtio_gpu) {
-        const u32 pref_w = (fb && fb->width >= 1024u) ? fb->width : 1280u;
-        const u32 pref_h = (fb && fb->height >= 600u) ? fb->height : 800u;
+        const u32 pref_w = vid_ov.has_resolution ? vid_ov.width : ((fb && fb->width >= 1024u) ? fb->width : 1280u);
+        const u32 pref_h = vid_ov.has_resolution ? vid_ov.height : ((fb && fb->height >= 600u) ? fb->height : 800u);
+        const bool force_pref = vid_ov.has_resolution;
         bool vgpu_ok = false;
         if (m_pci_ok) {
             if (const PcieDeviceInfo* vgpu_pci = m_pci.find_by_vendor(kVirtioGpuPciVendorId, kVirtioGpuPciDeviceId)) {
-                const Error ve = m_vgpu.init_pci(phys_pages, m_pci, *vgpu_pci, pref_w, pref_h);
+                const Error ve = m_vgpu.init_pci(phys_pages, m_pci, *vgpu_pci, pref_w, pref_h, force_pref, vid_ov.dpi);
                 vgpu_ok = ve.is_ok();
                 if (!vgpu_ok) {
                     keel::println("[KEEL-BARE] VirtIO-GPU PCI init failed: code={}",
@@ -192,7 +200,7 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
 #if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
         if (!vgpu_ok) {
             for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
-                if (m_vgpu.init_mmio(phys_pages, fdt.virtio_mmio_bases[i], pref_w, pref_h).is_ok()) {
+                if (m_vgpu.init_mmio(phys_pages, fdt.virtio_mmio_bases[i], pref_w, pref_h, force_pref, vid_ov.dpi).is_ok()) {
                     vgpu_ok = true;
                     break;
                 }
@@ -208,8 +216,10 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
             m_fb = m_vgpu.framebuffer_info();
             m_vram_wc = m_vgpu.scanout_bytes();
             m_has_fb = true;
-            keel::println("[KEEL-BARE] VirtIO-GPU: {}x{} virgl={} virgl2={} capset_id={} capset_ver={} capset_bytes={}",
+            keel::println("[KEEL-BARE] VirtIO-GPU: {}x{} dpi={} edid={} virgl={} virgl2={} capset_id={} capset_ver={} capset_bytes={}",
                           m_vgpu.width(), m_vgpu.height(),
+                          m_fb.effective_dpi(),
+                          m_vgpu.has_edid() ? "yes" : "no",
                           m_vgpu.has_virgl() ? "yes" : "no",
                           m_vgpu.has_virgl2() ? "yes" : "no",
                           m_vgpu.virgl_capset_id(),
@@ -525,6 +535,19 @@ usize SystemSession::poll_usb_pointers(MutArrayRef<UsbPointerEvent> out_events) 
         }
     }
     return written;
+}
+
+bool SystemSession::poll_display_resize(bool defer_old_res_unref, u32& out_old_scanout_res_id) noexcept {
+    out_old_scanout_res_id = 0u;
+    if (!m_initialized || !m_pages || !m_vgpu.is_initialized()) {
+        return false;
+    }
+    if (!m_vgpu.poll_display_resize(*m_pages, defer_old_res_unref, out_old_scanout_res_id)) {
+        return false;
+    }
+    m_fb = m_vgpu.framebuffer_info();
+    m_vram_wc = m_vgpu.scanout_bytes();
+    return true;
 }
 
 u64 SystemSession::total_xhci_irqs() const noexcept {

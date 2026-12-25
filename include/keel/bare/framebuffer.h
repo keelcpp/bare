@@ -26,6 +26,22 @@ struct FramebufferInfo {
     u8 b_size = 8u;
     u8 rsvd_pos = 24u;
     u8 rsvd_size = 8u;
+    u32 width_mm = 0u;
+    u32 height_mm = 0u;
+    u32 dpi_hint = 0u;
+
+    [[nodiscard]] constexpr u32 effective_dpi() const noexcept {
+        if (dpi_hint >= 48u && dpi_hint <= 600u) {
+            return dpi_hint;
+        }
+        if (width > 0u && width_mm >= 50u) {
+            const u32 d = (width * 254u + width_mm * 5u) / (width_mm * 10u);
+            if (d < 72u) return 72u;
+            if (d > 600u) return 600u;
+            return d;
+        }
+        return 96u;
+    }
 
     static constexpr void decode_channel_mask(u32 mask, u8& out_pos, u8& out_size) noexcept {
         if (mask == 0u) {

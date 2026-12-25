@@ -1,6 +1,7 @@
 #include "keel/memory_diag.h"
 #include "keel/bare/acpi.h"
 #include "keel/bare/board.h"
+#include "keel/bare/edid.h"
 #include "keel/bare/elf.h"
 #include "keel/bare/fb_console.h"
 #include "keel/bare/fb_console_font.h"
@@ -2376,6 +2377,81 @@ void main() {
     keel::println("[PASS] VirGL GLSL ES 3.0/2.0 -> TGSI compiler tests");
 }
 
+void test_edid_and_video_cmdline(keel::bare::tests::TestStats& st) {
+    using namespace keel::bare;
+    auto make_edid = [](keel::u32 w, keel::u32 h, keel::u32 w_mm, keel::u32 h_mm,
+                        keel::u8 cm_w, keel::u8 cm_h) -> keel::StaticArray<keel::u8, 128> {
+        keel::StaticArray<keel::u8, 128> b{};
+        b[0] = 0x00u; b[1] = 0xFFu; b[2] = 0xFFu; b[3] = 0xFFu;
+        b[4] = 0xFFu; b[5] = 0xFFu; b[6] = 0xFFu; b[7] = 0x00u;
+        b[21] = cm_w;
+        b[22] = cm_h;
+        keel::u8* d = b.data() + 54u;
+        d[0] = 0x36u; d[1] = 0x74u; // non-zero pixel clock
+        d[2] = keel::as<keel::u8>(w & 0xFFu);
+        d[4] = keel::as<keel::u8>(((w >> 8u) & 0x0Fu) << 4u);
+        d[5] = keel::as<keel::u8>(h & 0xFFu);
+        d[7] = keel::as<keel::u8>(((h >> 8u) & 0x0Fu) << 4u);
+        d[12] = keel::as<keel::u8>(w_mm & 0xFFu);
+        d[13] = keel::as<keel::u8>(h_mm & 0xFFu);
+        d[14] = keel::as<keel::u8>((((w_mm >> 8u) & 0x0Fu) << 4u) | ((h_mm >> 8u) & 0x0Fu));
+        keel::u32 sum = 0u;
+        for (keel::usize i = 0u; i < 127u; ++i) sum += keel::as<keel::u32>(b[i]);
+        b[127] = keel::as<keel::u8>((256u - (sum & 0xFFu)) & 0xFFu);
+        return b;
+    };
+
+    const auto edid2k = make_edid(2560u, 1600u, 344u, 215u, 34u, 22u);
+    auto r2k = parse_edid(keel::ByteRef(edid2k.data(), edid2k.size()));
+    st.check(r2k.is_ok(), "edid.2k_ok");
+    if (r2k.is_ok()) {
+        st.check(r2k.value().preferred_width == 2560u && r2k.value().preferred_height == 1600u, "edid.2k_dims");
+        st.check(r2k.value().width_mm == 344u && r2k.value().height_mm == 215u, "edid.2k_mm");
+        st.check(r2k.value().computed_dpi() == 189u, "edid.2k_dpi_189");
+    }
+
+    const auto edid1080 = make_edid(1920u, 1080u, 531u, 299u, 53u, 30u);
+    auto r1080 = parse_edid(keel::ByteRef(edid1080.data(), edid1080.size()));
+    st.check(r1080.is_ok(), "edid.1080_ok");
+    if (r1080.is_ok()) {
+        st.check(r1080.value().preferred_width == 1920u && r1080.value().preferred_height == 1080u, "edid.1080_dims");
+        st.check(r1080.value().computed_dpi() == 92u, "edid.1080_dpi_92");
+    }
+
+    auto bad = edid2k;
+    bad[127] ^= 0x55u;
+    st.check(parse_edid(keel::ByteRef(bad.data(), bad.size())).is_err(), "edid.bad_checksum");
+
+    // EDID 1.4 aspect ratio encoding: byte[22] == 0 -> must NOT compute cm fallback size.
+    const auto edidAspect = make_edid(1920u, 1200u, 0u, 0u, 16u, 0u);
+    auto rAspect = parse_edid(keel::ByteRef(edidAspect.data(), edidAspect.size()));
+    st.check(rAspect.is_ok(), "edid.aspect_ok");
+    if (rAspect.is_ok()) {
+        st.check(rAspect.value().width_mm == 0u && rAspect.value().height_mm == 0u, "edid.aspect_zero_mm");
+        st.check(rAspect.value().computed_dpi() == 0u, "edid.aspect_zero_dpi");
+    }
+
+    const auto ov1 = parse_boot_video_cmdline("video=1920x1200@144");
+    st.check(ov1.has_resolution && ov1.width == 1920u && ov1.height == 1200u && ov1.dpi == 144u, "cmdline.video_1920");
+
+    const auto ov2 = parse_boot_video_cmdline("foo=1 keel.video=2560x1600@192dpi bar");
+    st.check(ov2.has_resolution && ov2.width == 2560u && ov2.height == 1600u && ov2.dpi == 192u, "cmdline.keel_video_2560");
+
+    const auto ovBad = parse_boot_video_cmdline("video=100x50@999");
+    st.check(!ovBad.has_resolution, "cmdline.reject_tiny");
+
+    FramebufferInfo fb{};
+    fb.width = 2560u;
+    fb.height = 1600u;
+    fb.width_mm = 344u;
+    fb.height_mm = 215u;
+    st.check(fb.effective_dpi() == 189u, "fb.effective_dpi_from_mm");
+    fb.dpi_hint = 144u;
+    st.check(fb.effective_dpi() == 144u, "fb.effective_dpi_hint_wins");
+
+    keel::println("[PASS] EDID, boot video cmdline, and FramebufferInfo DPI tests");
+}
+
 } // namespace
 
 int main() {
@@ -2410,5 +2486,6 @@ int main() {
     test_m7_2_host_subsystems(extra);
     test_virtio_gpu_wire_layout(extra);
     test_virgl_glsl_to_tgsi(extra);
+    test_edid_and_video_cmdline(extra);
     return (base_rc == 0 && extra.failed == 0u) ? 0 : 1;
 }

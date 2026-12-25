@@ -521,6 +521,14 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
                 const usize take = (prop_len > out.rng_seed.size()) ? out.rng_seed.size() : prop_len;
                 mem_copy(out.rng_seed.data(), prop_val.data(), take);
                 out.has_rng_seed = true;
+            } else if (prop_name == "bootargs" && cur.is_chosen && prop_len > 0u) {
+                usize len = 0u;
+                while (len < prop_len && prop_val[len] != 0u) {
+                    ++len;
+                }
+                if (len > 0u) {
+                    out.bootargs.assign(StringRef(reinterpret_cast<const char*>(prop_val.data()), len));
+                }
             } else if (prop_name == "interrupts-extended") {
                 cur.raw_irq_ext = prop_val;
             } else if (prop_name == "method") {

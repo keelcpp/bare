@@ -53,6 +53,7 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/fs/partition.cpp
     src/fs/vfs.cpp
     src/video/ramfb.cpp
+    src/video/edid.cpp
     src/video/virtio_gpu.cpp
     src/video/virgl_glsl_tgsi.cpp
     src/video/virgl_gles3.cpp

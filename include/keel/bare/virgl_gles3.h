@@ -106,6 +106,7 @@ public:
 
     void flush() noexcept;
     void swap_buffers() noexcept;
+    [[nodiscard]] Error resize_fbo0(u32 old_scanout_res_id, u32 new_w, u32 new_h) noexcept;
 
     struct Impl;
 

@@ -1235,6 +1235,59 @@ void VirglGlEs3Context::swap_buffers() noexcept {
     ++m_impl->frame_serial;
 }
 
+Error VirglGlEs3Context::resize_fbo0(u32 old_scanout_res_id, u32 new_w, u32 new_h) noexcept {
+    if (!m_initialized || !m_impl || !m_impl->gpu || new_w == 0u || new_h == 0u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    m_impl->flush();
+    if (m_impl->fbo0_color_surf != 0u) {
+        m_impl->destroy_obj(m_impl->fbo0_color_surf);
+        m_impl->fbo0_color_surf = 0u;
+    }
+    if (m_impl->fbo0_ds_surf != 0u) {
+        m_impl->destroy_obj(m_impl->fbo0_ds_surf);
+        m_impl->fbo0_ds_surf = 0u;
+    }
+    if (m_impl->fbo0_ds_res != 0u) {
+        m_impl->deferred_unref_res.push_back(m_impl->fbo0_ds_res);
+        m_impl->fbo0_ds_res = 0u;
+    }
+    if (old_scanout_res_id != 0u && old_scanout_res_id != m_impl->gpu->scanout_resource_id()) {
+        m_impl->deferred_unref_res.push_back(old_scanout_res_id);
+    }
+    m_impl->flush();
+
+    const u32 new_res = m_impl->gpu->scanout_resource_id();
+    const Error ae = m_impl->gpu->ctx_attach_resource(m_ctx_id, new_res);
+    if (ae.is_err()) {
+        return ae;
+    }
+    m_impl->fbo0_fmt = m_impl->gpu->scanout_format();
+    m_impl->fbo0_w = new_w;
+    m_impl->fbo0_h = new_h;
+    m_impl->fbo0_color_surf = m_impl->create_surface(new_res, m_impl->fbo0_fmt, 0u);
+    if (m_impl->ds_fmt != 0u) {
+        m_impl->fbo0_ds_res = m_impl->create_res3d(
+            kPipeTexture2d, m_impl->ds_fmt, kPipeBindDepthStencil, new_w, new_h, 0u
+        );
+        if (m_impl->fbo0_ds_res != 0u) {
+            m_impl->fbo0_ds_surf = m_impl->create_surface(m_impl->fbo0_ds_res, m_impl->ds_fmt, 0u);
+        }
+    }
+    m_impl->vp_x = 0;
+    m_impl->vp_y = 0;
+    m_impl->vp_w = as<i32>(new_w);
+    m_impl->vp_h = as<i32>(new_h);
+    m_impl->sc_x = 0;
+    m_impl->sc_y = 0;
+    m_impl->sc_w = as<i32>(new_w);
+    m_impl->sc_h = as<i32>(new_h);
+    m_impl->fb_dirty = true;
+    m_impl->vp_sc_dirty = true;
+    m_impl->flush();
+    return Error::ok();
+}
+
 // ============================================================================
 // GLES 3.0 Entry-Point Thunks
 // ============================================================================
@@ -2288,6 +2341,9 @@ VirglGlEs3Context* VirglGlEs3Context::current() noexcept { return nullptr; }
 void* VirglGlEs3Context::get_proc_address(const char*) noexcept { return nullptr; }
 void VirglGlEs3Context::flush() noexcept {}
 void VirglGlEs3Context::swap_buffers() noexcept {}
+Error VirglGlEs3Context::resize_fbo0(u32, u32, u32) noexcept {
+    return Error{ErrorCode::NotSupported, 0};
+}
 
 #endif // KEEL_FREESTANDING
 

@@ -168,6 +168,8 @@ void run_global_constructors() noexcept {
 
 const FdtSummary& loongarch64_fdt_summary() noexcept { return g_fdt_summary; }
 
+StringRef boot_cmdline() noexcept { return g_fdt_summary.bootargs.as_ref(); }
+
 void console_write(StringRef text) noexcept {
     for (usize i = 0u; i < text.size(); ++i) {
         const char c = text[i];

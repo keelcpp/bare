@@ -72,6 +72,7 @@ public:
     [[nodiscard]] bool has_virtio_gpu() const noexcept { return m_vgpu.is_initialized(); }
     [[nodiscard]] VirtioGpuDevice& virtio_gpu() noexcept { return m_vgpu; }
     [[nodiscard]] const VirtioGpuDevice& virtio_gpu() const noexcept { return m_vgpu; }
+    [[nodiscard]] bool poll_display_resize(bool defer_old_res_unref, u32& out_old_scanout_res_id) noexcept;
 
     UsbSessionHotplugSummary poll_usb_hotplug() noexcept;
     [[nodiscard]] usize poll_usb_keyboards(MutArrayRef<UsbKeyEvent> out_events) noexcept;

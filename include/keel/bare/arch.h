@@ -82,6 +82,7 @@ inline void cpu_relax() noexcept {
 #if defined(KEEL_FREESTANDING)
 // Platform hooks implemented by each bare-metal arch backend (src/arch/*).
 void console_write(StringRef text) noexcept;
+[[nodiscard]] StringRef boot_cmdline() noexcept;
 [[nodiscard]] u64 monotonic_ticks() noexcept;
 [[nodiscard]] u64 monotonic_freq_hz() noexcept;
 [[noreturn]] void halt_forever() noexcept;

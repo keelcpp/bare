@@ -39,6 +39,7 @@ struct FdtSummary {
     static constexpr usize kMaxCpus = 64u;
 
     FixedString<64> root_compatible{};
+    FixedString<256> bootargs{};
 
     StaticArray<MemRange, kMaxRamRanges> ram_ranges{};
     usize ram_range_count = 0u;

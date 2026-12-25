@@ -7,6 +7,7 @@
 #include "keel/ref.h"
 #include "keel/sync.h"
 #include "keel/bare/dma.h"
+#include "keel/bare/edid.h"
 #include "keel/bare/framebuffer.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/pcie.h"
@@ -36,6 +37,9 @@ constexpr u32 kVirtioGpuCmdResourceAttachBacking = 0x0106u;
 constexpr u32 kVirtioGpuCmdResourceDetachBacking = 0x0107u;
 constexpr u32 kVirtioGpuCmdGetCapsetInfo = 0x0108u;
 constexpr u32 kVirtioGpuCmdGetCapset = 0x0109u;
+constexpr u32 kVirtioGpuCmdGetEdid = 0x010Au;
+
+constexpr u32 kVirtioGpuEventDisplay = 1u << 0;
 
 // 3D (VirGL) commands
 constexpr u32 kVirtioGpuCmdCtxCreate = 0x0200u;
@@ -56,6 +60,7 @@ constexpr u32 kVirtioGpuRespOkNodata = 0x1100u;
 constexpr u32 kVirtioGpuRespOkDisplayInfo = 0x1101u;
 constexpr u32 kVirtioGpuRespOkCapsetInfo = 0x1102u;
 constexpr u32 kVirtioGpuRespOkCapset = 0x1103u;
+constexpr u32 kVirtioGpuRespOkEdid = 0x1104u;
 
 // Formats
 constexpr u32 kVirtioGpuFormatB8G8R8A8Unorm = 1u;
@@ -265,6 +270,21 @@ struct VirtioGpuCmdSubmit {
 };
 static_assert(sizeof(VirtioGpuCmdSubmit) == 32u, "VirtioGpuCmdSubmit must be 32 bytes");
 
+struct VirtioGpuCmdGetEdid {
+    VirtioGpuCtrlHdr hdr{};
+    u32 scanout = 0u;
+    u32 padding = 0u;
+};
+static_assert(sizeof(VirtioGpuCmdGetEdid) == 32u, "VirtioGpuCmdGetEdid must be 32 bytes");
+
+struct VirtioGpuRespEdid {
+    VirtioGpuCtrlHdr hdr{};
+    u32 size = 0u;
+    u32 padding = 0u;
+    u8 edid[1024]{};
+};
+static_assert(sizeof(VirtioGpuRespEdid) == 1056u, "VirtioGpuRespEdid must be 1056 bytes");
+
 class VirtioGpuDevice {
 public:
     VirtioGpuDevice() noexcept = default;
@@ -279,16 +299,29 @@ public:
                                  PcieBus& bus,
                                  const PcieDeviceInfo& dev,
                                  u32 pref_width = 1280u,
-                                 u32 pref_height = 800u) noexcept;
+                                 u32 pref_height = 800u,
+                                 bool force_pref_size = false,
+                                 u32 pref_dpi = 0u) noexcept;
     [[nodiscard]] Error init_mmio(PageBitmapAllocator& pages,
                                   u64 mmio_phys,
                                   u32 pref_width = 1280u,
-                                  u32 pref_height = 800u) noexcept;
+                                  u32 pref_height = 800u,
+                                  bool force_pref_size = false,
+                                  u32 pref_dpi = 0u) noexcept;
     void shutdown() noexcept;
 
     [[nodiscard]] bool is_initialized() const noexcept { return m_initialized; }
     [[nodiscard]] bool has_virgl() const noexcept { return m_has_virgl; }
     [[nodiscard]] bool has_virgl2() const noexcept { return m_capset_id == kVirtioGpuCapsetVirgl2; }
+    [[nodiscard]] bool has_edid() const noexcept { return m_has_edid; }
+    [[nodiscard]] bool has_display_event() const noexcept;
+    /// Polls `VIRTIO_GPU_EVENT_DISPLAY`, queries `GET_DISPLAY_INFO` (+ `GET_EDID`), and if the host
+    /// window dimensions changed, allocates a new scanout resource + DMA backing and switches scanout 0.
+    /// When `defer_old_res_unref` is true (active VirGL 3D context), returns the previous scanout resource ID
+    /// in `out_old_scanout_res_id` so `VirglGlEs3Context::resize_fbo0` can detach & unref it cleanly.
+    [[nodiscard]] bool poll_display_resize(PageBitmapAllocator& pages,
+                                           bool defer_old_res_unref,
+                                           u32& out_old_scanout_res_id) noexcept;
     [[nodiscard]] u32 virgl_capset_id() const noexcept { return m_capset_id; }
     [[nodiscard]] u32 virgl_capset_version() const noexcept { return m_capset_version; }
     [[nodiscard]] u32 virgl_glsl_level() const noexcept;
@@ -351,7 +384,13 @@ private:
         PciModern,
     };
 
-    [[nodiscard]] Error setup_display_and_caps_locked(PageBitmapAllocator& pages, u32 pref_width, u32 pref_height) noexcept;
+    [[nodiscard]] Error setup_display_and_caps_locked(PageBitmapAllocator& pages,
+                                                      u32 pref_width,
+                                                      u32 pref_height,
+                                                      bool force_pref_size,
+                                                      u32 pref_dpi) noexcept;
+    [[nodiscard]] bool query_edid_locked(EdidInfo& out_edid) noexcept;
+    void clear_display_event_locked() noexcept;
     [[nodiscard]] Error ctrl_cmd_locked(const void* req,
                                         usize req_len,
                                         const void* extra,
@@ -424,6 +463,8 @@ private:
     DmaBuffer m_submit_dma{};
 #endif
     bool m_has_virgl = false;
+    bool m_has_edid = false;
+    u32 m_dpi_hint = 0u;
     u32 m_capset_id = 0u;
     u32 m_capset_version = 0u;
     Array<u8> m_virgl_caps{};
