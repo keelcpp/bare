@@ -9,6 +9,7 @@
 #include "keel/bare/dma.h"
 #include "keel/bare/edid.h"
 #include "keel/bare/framebuffer.h"
+#include "keel/bare/gpu_hal.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/pcie.h"
 
@@ -285,10 +286,10 @@ struct VirtioGpuRespEdid {
 };
 static_assert(sizeof(VirtioGpuRespEdid) == 1056u, "VirtioGpuRespEdid must be 1056 bytes");
 
-class VirtioGpuDevice {
+class VirtioGpuDevice final : public DisplayDriver {
 public:
     VirtioGpuDevice() noexcept = default;
-    ~VirtioGpuDevice() noexcept;
+    ~VirtioGpuDevice() noexcept override;
 
     VirtioGpuDevice(const VirtioGpuDevice&) = delete;
     VirtioGpuDevice& operator=(const VirtioGpuDevice&) = delete;
@@ -330,6 +331,7 @@ public:
     [[nodiscard]] u32 width() const noexcept { return m_width; }
     [[nodiscard]] u32 height() const noexcept { return m_height; }
     [[nodiscard]] const FramebufferInfo& framebuffer_info() const noexcept { return m_fb_info; }
+    using DisplayDriver::scanout_bytes;
     [[nodiscard]] MutByteRef scanout_bytes() noexcept { return m_scanout_ref; }
     [[nodiscard]] ByteRef scanout_bytes() const noexcept { return ByteRef(m_scanout_ref.data(), m_scanout_ref.size()); }
     [[nodiscard]] u32 scanout_resource_id() const noexcept { return m_scanout_res_id; }
@@ -345,6 +347,43 @@ public:
     [[nodiscard]] Error readback_scanout_to_dma(u32 ctx_id) noexcept;
     void set_cursor_image(const u32* bgra64x64, u32 hot_x, u32 hot_y, u32 x, u32 y, bool visible) noexcept;
     void move_cursor(u32 x, u32 y, bool visible = true) noexcept;
+
+    // DisplayDriver HAL overrides
+    [[nodiscard]] GpuBackendKind backend_kind() const noexcept override { return GpuBackendKind::VirtioGpu; }
+    [[nodiscard]] StringRef backend_name() const noexcept override { return m_has_virgl ? "virtio-gpu-virgl" : "virtio-gpu-2d"; }
+    [[nodiscard]] DisplayCaps display_caps() const noexcept override {
+        return DisplayCaps{true, false, false, m_has_edid, m_has_virgl, 4096u, 4096u};
+    }
+    [[nodiscard]] u32 display_width() const noexcept override { return m_width; }
+    [[nodiscard]] u32 display_height() const noexcept override { return m_height; }
+    [[nodiscard]] const FramebufferInfo& display_fb_info() const noexcept override { return m_fb_info; }
+    [[nodiscard]] MutByteRef display_scanout_bytes() noexcept override { return m_scanout_ref; }
+    [[nodiscard]] ByteRef display_scanout_bytes() const noexcept override {
+        return ByteRef(m_scanout_ref.data(), m_scanout_ref.size());
+    }
+    void display_flush_rect(u32 x, u32 y, u32 w, u32 h) noexcept override { flush_2d_rect(x, y, w, h); }
+    void display_flush_full() noexcept override { flush_2d_full(); }
+    void display_set_cursor_image(const u32* bgra64x64,
+                                  u32 hot_x,
+                                  u32 hot_y,
+                                  u32 x,
+                                  u32 y,
+                                  bool visible) noexcept override {
+        set_cursor_image(bgra64x64, hot_x, hot_y, x, y, visible);
+    }
+    void display_move_cursor(u32 x, u32 y, bool visible = true) noexcept override {
+        move_cursor(x, y, visible);
+    }
+    [[nodiscard]] bool read_edid(EdidInfo& out) const noexcept override {
+        if (!m_cached_edid_valid) return false;
+        out = m_cached_edid;
+        return true;
+    }
+    [[nodiscard]] bool poll_resize(PageBitmapAllocator& pages,
+                                   bool defer_old_res_unref,
+                                   u32& out_old_res_id) noexcept override {
+        return poll_display_resize(pages, defer_old_res_unref, out_old_res_id);
+    }
 
     // 3D VirGL primitives
     [[nodiscard]] u32 alloc_resource_id() noexcept {
@@ -464,6 +503,9 @@ private:
 #endif
     bool m_has_virgl = false;
     bool m_has_edid = false;
+    bool m_cached_edid_valid = false;
+    EdidInfo m_cached_edid{};
+    PageBitmapAllocator* m_pages = nullptr;
     u32 m_dpi_hint = 0u;
     u32 m_capset_id = 0u;
     u32 m_capset_version = 0u;

@@ -85,6 +85,26 @@ struct FdtSummary {
 
     StaticArray<u64, kMaxVirtioMmio> virtio_mmio_bases{};
     usize virtio_mmio_count = 0u;
+
+    // Raspberry Pi 4/5 (BCM2711 / BCM2712) display + V3D discovery
+    u64 bcm_mbox_base = 0u;
+    u64 bcm_hvs_base = 0u;
+    u64 bcm_hvs_size = 0u;
+    StaticArray<u64, 4> bcm_pv_bases{};
+    usize bcm_pv_count = 0u;
+    u64 bcm_v3d_hub_base = 0u;
+    u64 bcm_v3d_core_base = 0u;
+    bool bcm_is_2712 = false;
+
+    // Rockchip RK356x / RK3588 VOP2 + ARM Mali Bifrost/Valhall discovery
+    u64 rk_vop2_base = 0u;
+    u64 rk_vop2_size = 0u;
+    u64 rk_pmu_base = 0u;
+    u64 rk_cru_base = 0u;
+    u64 mali_gpu_base = 0u;
+    u64 mali_gpu_size = 0u;
+    bool mali_is_valhall_csf = false;
+    bool rk_is_3588 = false;
 };
 
 // Validates the 40-byte big-endian FDT header and returns `totalsize`.

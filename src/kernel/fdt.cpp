@@ -112,6 +112,17 @@ struct NodeState {
     bool is_pch_pic = false;
     bool is_pch_msi = false;
     bool is_psci = false;
+    bool is_bcm_mbox = false;
+    bool is_bcm_hvs = false;
+    bool is_bcm_pv = false;
+    bool is_bcm_v3d = false;
+    bool is_bcm_2712 = false;
+    bool is_rk_vop2 = false;
+    bool is_rk_pmu = false;
+    bool is_rk_cru = false;
+    bool is_rk_3588 = false;
+    bool is_mali_bifrost = false;
+    bool is_mali_valhall_csf = false;
     PsciMethod psci_method = PsciMethod::None;
     CpuEnableMethod cpu_enable_method = CpuEnableMethod::Unknown;
     u64 cpu_release_addr = 0u;
@@ -388,6 +399,47 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
                 out.pch_msi_base_vec = node.msi_base_vec;
                 out.pch_msi_num_vecs = node.msi_num_vecs;
             }
+            if (node.is_bcm_mbox && node.has_reg && out.bcm_mbox_base == 0u) {
+                out.bcm_mbox_base = node.reg_base;
+            }
+            if (node.is_bcm_hvs && node.has_reg && out.bcm_hvs_base == 0u) {
+                out.bcm_hvs_base = node.reg_base;
+                out.bcm_hvs_size = node.reg_size;
+                if (node.is_bcm_2712) out.bcm_is_2712 = true;
+            }
+            if (node.is_bcm_pv && node.has_reg && out.bcm_pv_count < 4u) {
+                out.bcm_pv_bases[out.bcm_pv_count++] = node.reg_base;
+            }
+            if (node.is_bcm_v3d && node.has_reg && out.bcm_v3d_hub_base == 0u) {
+                const u32 p_addr_cells = (depth >= 1u) ? stack[depth - 1u].addr_cells : 2u;
+                const u32 p_size_cells = (depth >= 1u) ? stack[depth - 1u].size_cells : 1u;
+                const usize entry_bytes = as<usize>(p_addr_cells + p_size_cells) * 4u;
+                out.bcm_v3d_hub_base = node.reg_base;
+                if (entry_bytes > 0u && node.raw_reg.size() >= 2u * entry_bytes) {
+                    out.bcm_v3d_core_base = read_be_cells(node.raw_reg.data() + entry_bytes, p_addr_cells);
+                } else {
+                    out.bcm_v3d_core_base = node.reg_base + 0x4000u;
+                }
+                if (node.is_bcm_2712) out.bcm_is_2712 = true;
+            }
+            if (node.is_rk_vop2 && node.has_reg && out.rk_vop2_base == 0u) {
+                out.rk_vop2_base = node.reg_base;
+                out.rk_vop2_size = node.reg_size;
+                if (node.is_rk_3588) out.rk_is_3588 = true;
+            }
+            if (node.is_rk_pmu && node.has_reg && out.rk_pmu_base == 0u) {
+                out.rk_pmu_base = node.reg_base;
+                if (node.is_rk_3588) out.rk_is_3588 = true;
+            }
+            if (node.is_rk_cru && node.has_reg && out.rk_cru_base == 0u) {
+                out.rk_cru_base = node.reg_base;
+                if (node.is_rk_3588) out.rk_is_3588 = true;
+            }
+            if ((node.is_mali_bifrost || node.is_mali_valhall_csf) && node.has_reg && out.mali_gpu_base == 0u) {
+                out.mali_gpu_base = node.reg_base;
+                out.mali_gpu_size = node.reg_size;
+                out.mali_is_valhall_csf = node.is_mali_valhall_csf;
+            }
             if (node.is_imsic && node.has_reg && out.imsic_s_base == 0u && node.raw_irq_ext.size() >= 8u) {
                 // Distinguish S-mode IMSIC (`IRQ_S_EXT == 9`) from M-mode IMSIC (`IRQ_M_EXT == 11`).
                 bool is_s_mode = true;
@@ -485,6 +537,51 @@ Result<FdtSummary> parse_fdt_summary(ByteRef dtb_blob) noexcept {
                 if (compat_list_contains(prop_val, "loongson,pch-msi-1.0")) {
                     cur.is_pch_msi = true;
                 }
+                if (compat_list_contains(prop_val, "brcm,bcm2835-mbox") ||
+                    compat_list_contains(prop_val, "brcm,bcm2711-mbox")) {
+                    cur.is_bcm_mbox = true;
+                }
+                if (compat_list_contains(prop_val, "brcm,bcm2711-hvs")) {
+                    cur.is_bcm_hvs = true;
+                }
+                if (compat_list_contains(prop_val, "brcm,bcm2712-hvs")) {
+                    cur.is_bcm_hvs = true;
+                    cur.is_bcm_2712 = true;
+                }
+                if (compat_list_contains(prop_val, "brcm,bcm2711-pixelvalve0") ||
+                    compat_list_contains(prop_val, "brcm,bcm2711-pixelvalve1") ||
+                    compat_list_contains(prop_val, "brcm,bcm2711-pixelvalve2") ||
+                    compat_list_contains(prop_val, "brcm,bcm2711-pixelvalve3") ||
+                    compat_list_contains(prop_val, "brcm,bcm2711-pixelvalve4") ||
+                    compat_list_contains(prop_val, "brcm,bcm2712-pixelvalve0") ||
+                    compat_list_contains(prop_val, "brcm,bcm2712-pixelvalve1") ||
+                    compat_list_contains(prop_val, "brcm,bcm2835-pixelvalve0") ||
+                    compat_list_contains(prop_val, "brcm,bcm2835-pixelvalve1") ||
+                    compat_list_contains(prop_val, "brcm,bcm2835-pixelvalve2")) {
+                    cur.is_bcm_pv = true;
+                }
+                if (compat_list_contains(prop_val, "brcm,bcm2711-vc5") ||
+                    compat_list_contains(prop_val, "brcm,bcm2711-v3d")) {
+                    cur.is_bcm_v3d = true;
+                }
+                if (compat_list_contains(prop_val, "brcm,bcm2712-v3d")) {
+                    cur.is_bcm_v3d = true;
+                    cur.is_bcm_2712 = true;
+                }
+                if (compat_list_contains(prop_val, "rockchip,rk3568-vop") ||
+                    compat_list_contains(prop_val, "rockchip,rk3566-vop")) {
+                    cur.is_rk_vop2 = true;
+                }
+                if (compat_list_contains(prop_val, "rockchip,rk3588-vop")) {
+                    cur.is_rk_vop2 = true;
+                    cur.is_rk_3588 = true;
+                }
+                if (compat_list_contains(prop_val, "rockchip,rk3568-pmu")) cur.is_rk_pmu = true;
+                if (compat_list_contains(prop_val, "rockchip,rk3588-pmu")) { cur.is_rk_pmu = true; cur.is_rk_3588 = true; }
+                if (compat_list_contains(prop_val, "rockchip,rk3568-cru")) cur.is_rk_cru = true;
+                if (compat_list_contains(prop_val, "rockchip,rk3588-cru")) { cur.is_rk_cru = true; cur.is_rk_3588 = true; }
+                if (compat_list_contains(prop_val, "arm,mali-bifrost")) cur.is_mali_bifrost = true;
+                if (compat_list_contains(prop_val, "arm,mali-valhall-csf")) cur.is_mali_valhall_csf = true;
                 if (compat_list_contains(prop_val, "riscv,cpu-intc") && depth >= 2u && stack[depth - 2u].is_cpu) {
                     cur.is_cpu_intc = true;
                 }

@@ -1,17 +1,25 @@
 #include "keel/memory_diag.h"
 #include "keel/bare/acpi.h"
+#include "keel/bare/amd_display.h"
 #include "keel/bare/board.h"
+#include "keel/bare/dma.h"
 #include "keel/bare/edid.h"
 #include "keel/bare/elf.h"
 #include "keel/bare/fb_console.h"
 #include "keel/bare/fb_console_font.h"
 #include "keel/bare/fdt.h"
+#include "keel/bare/gpu_hal.h"
+#include "keel/bare/gpu_ir.h"
+#include "keel/bare/intel_gpu.h"
 #include "keel/bare/ipc_kernel.h"
 #include "keel/bare/kmod.h"
 #include "keel/bare/mmu.h"
+#include "keel/bare/mtrr.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/ps2_kbd.h"
 #include "keel/bare/ramfb.h"
+#include "keel/bare/rockchip_mali_gpu.h"
+#include "keel/bare/rpi_gpu.h"
 #include "keel/bare/usb.h"
 #include "keel/bare/usb_audio.h"
 #include "keel/bare/usb_audio_card.h"
@@ -527,7 +535,111 @@ void test_synthetic_fdt(keel::bare::tests::TestStats& st) {
         st.check(f.has_rng_seed && f.rng_seed[0] == 0x11u, "fdt.la_rng_seed");
     }
 
-    keel::println("[PASS] FDT parser (synthetic DTB + RPi4 multi-bank reg + RISC-V AIA/PLIC + LoongArch64 + bounds/magic validation)");
+    // Synthetic RPi 5 (BCM2712) + Rockchip RK3588 / Mali Valhall CSF DTB.
+    keel::Array<keel::u8> gpu_structs;
+    auto gpu_prop_u32 = [&](keel::u32 name_off, keel::u32 val) {
+        push_be32(gpu_structs, 3u);
+        push_be32(gpu_structs, 4u);
+        push_be32(gpu_structs, name_off);
+        push_be32(gpu_structs, val);
+    };
+    auto gpu_prop_str = [&](keel::u32 name_off, keel::StringRef val) {
+        push_be32(gpu_structs, 3u);
+        push_be32(gpu_structs, keel::as<keel::u32>(val.size() + 1u));
+        push_be32(gpu_structs, name_off);
+        push_cstr_padded4(gpu_structs, val);
+    };
+    auto gpu_prop_reg22 = [&](keel::u64 base, keel::u64 size) {
+        push_be32(gpu_structs, 3u);
+        push_be32(gpu_structs, 16u);
+        push_be32(gpu_structs, s_reg);
+        push_be32(gpu_structs, keel::as<keel::u32>(base >> 32));
+        push_be32(gpu_structs, keel::as<keel::u32>(base & 0xFFFFFFFFULL));
+        push_be32(gpu_structs, keel::as<keel::u32>(size >> 32));
+        push_be32(gpu_structs, keel::as<keel::u32>(size & 0xFFFFFFFFULL));
+    };
+    push_be32(gpu_structs, 1u); push_cstr_padded4(gpu_structs, "");
+    gpu_prop_u32(s_ac, 2u); gpu_prop_u32(s_sc, 2u);
+    gpu_prop_str(s_compat, "raspberrypi,5-model-b");
+
+    push_be32(gpu_structs, 1u); push_cstr_padded4(gpu_structs, "mailbox@107c013880");
+    gpu_prop_str(s_compat, "brcm,bcm2711-mbox");
+    gpu_prop_reg22(0x107C013880ULL, 0x40ULL);
+    push_be32(gpu_structs, 2u);
+
+    push_be32(gpu_structs, 1u); push_cstr_padded4(gpu_structs, "hvs@107c580000");
+    gpu_prop_str(s_compat, "brcm,bcm2712-hvs");
+    gpu_prop_reg22(0x107C580000ULL, 0x10000ULL);
+    push_be32(gpu_structs, 2u);
+
+    push_be32(gpu_structs, 1u); push_cstr_padded4(gpu_structs, "pixelvalve@107c412000");
+    gpu_prop_str(s_compat, "brcm,bcm2712-pixelvalve0");
+    gpu_prop_reg22(0x107C412000ULL, 0x100ULL);
+    push_be32(gpu_structs, 2u);
+
+    push_be32(gpu_structs, 1u); push_cstr_padded4(gpu_structs, "v3d@1002000000");
+    gpu_prop_str(s_compat, "brcm,bcm2712-v3d");
+    push_be32(gpu_structs, 3u); push_be32(gpu_structs, 32u); push_be32(gpu_structs, s_reg);
+    push_be32(gpu_structs, 0x10u); push_be32(gpu_structs, 0x02000000u);
+    push_be32(gpu_structs, 0x00u); push_be32(gpu_structs, 0x00004000u);
+    push_be32(gpu_structs, 0x10u); push_be32(gpu_structs, 0x02008000u);
+    push_be32(gpu_structs, 0x00u); push_be32(gpu_structs, 0x00004000u);
+    push_be32(gpu_structs, 2u);
+
+    push_be32(gpu_structs, 1u); push_cstr_padded4(gpu_structs, "vop@fdd90000");
+    gpu_prop_str(s_compat, "rockchip,rk3588-vop");
+    gpu_prop_reg22(0xFDD90000ULL, 0x4000ULL);
+    push_be32(gpu_structs, 2u);
+
+    push_be32(gpu_structs, 1u); push_cstr_padded4(gpu_structs, "pmu@fd8d0000");
+    gpu_prop_str(s_compat, "rockchip,rk3588-pmu");
+    gpu_prop_reg22(0xFD8D0000ULL, 0x1000ULL);
+    push_be32(gpu_structs, 2u);
+
+    push_be32(gpu_structs, 1u); push_cstr_padded4(gpu_structs, "cru@fd7c0000");
+    gpu_prop_str(s_compat, "rockchip,rk3588-cru");
+    gpu_prop_reg22(0xFD7C0000ULL, 0x4000ULL);
+    push_be32(gpu_structs, 2u);
+
+    push_be32(gpu_structs, 1u); push_cstr_padded4(gpu_structs, "gpu@fb000000");
+    gpu_prop_str(s_compat, "arm,mali-valhall-csf");
+    gpu_prop_reg22(0xFB000000ULL, 0x200000ULL);
+    push_be32(gpu_structs, 2u);
+
+    push_be32(gpu_structs, 2u);
+    push_be32(gpu_structs, 9u);
+
+    keel::Array<keel::u8> gpu_dtb;
+    const keel::u32 gpu_off_struct = 40u;
+    const keel::u32 gpu_off_strings = gpu_off_struct + keel::as<keel::u32>(gpu_structs.size());
+    const keel::u32 gpu_total = gpu_off_strings + keel::as<keel::u32>(strings.size());
+    push_be32(gpu_dtb, 0xD00DFEEDu);
+    push_be32(gpu_dtb, gpu_total);
+    push_be32(gpu_dtb, gpu_off_struct);
+    push_be32(gpu_dtb, gpu_off_strings);
+    push_be32(gpu_dtb, 0u);
+    push_be32(gpu_dtb, 17u);
+    push_be32(gpu_dtb, 16u);
+    push_be32(gpu_dtb, 0u);
+    push_be32(gpu_dtb, keel::as<keel::u32>(strings.size()));
+    push_be32(gpu_dtb, keel::as<keel::u32>(gpu_structs.size()));
+    gpu_dtb.append(keel::ByteRef(gpu_structs.data(), gpu_structs.size()));
+    gpu_dtb.append(keel::ByteRef(strings.data(), strings.size()));
+
+    const auto gpu_res = keel::bare::parse_fdt_summary(keel::ByteRef(gpu_dtb.data(), gpu_dtb.size()));
+    st.check(gpu_res.is_ok(), "fdt.gpu_parse_ok");
+    if (gpu_res.is_ok()) {
+        const auto& f = gpu_res.value();
+        st.check(f.bcm_mbox_base == 0x107C013880ULL, "fdt.bcm_mbox");
+        st.check(f.bcm_hvs_base == 0x107C580000ULL && f.bcm_is_2712, "fdt.bcm_hvs_2712");
+        st.check(f.bcm_pv_count == 1u && f.bcm_pv_bases[0] == 0x107C412000ULL, "fdt.bcm_pv");
+        st.check(f.bcm_v3d_hub_base == 0x1002000000ULL && f.bcm_v3d_core_base == 0x1002008000ULL, "fdt.bcm_v3d_banks");
+        st.check(f.rk_vop2_base == 0xFDD90000ULL && f.rk_is_3588, "fdt.rk_vop2");
+        st.check(f.rk_pmu_base == 0xFD8D0000ULL && f.rk_cru_base == 0xFD7C0000ULL, "fdt.rk_pmu_cru");
+        st.check(f.mali_gpu_base == 0xFB000000ULL && f.mali_is_valhall_csf, "fdt.mali_csf");
+    }
+
+    keel::println("[PASS] FDT parser (synthetic DTB + RPi4/5 + RK3588/Mali + RISC-V AIA/PLIC + LoongArch64 + bounds/magic validation)");
 }
 
 void test_synthetic_acpi(keel::bare::tests::TestStats& st) {
@@ -2738,12 +2850,885 @@ void test_edid_and_video_cmdline(keel::bare::tests::TestStats& st) {
     keel::println("[PASS] EDID, boot video cmdline, and FramebufferInfo DPI tests");
 }
 
+void test_mtrr_wc_planner(keel::bare::tests::TestStats& st, keel::bare::PageBitmapAllocator& pages) {
+    using namespace keel::bare;
+
+    // 1. Default UC, target 12 MiB framebuffer -> split into 8 MiB + 4 MiB WC ranges.
+    {
+        keel::StaticArray<MtrrVarRange, 1> cur{};
+        cur[0].phys_base_msr = 0x00000000ULL | kMtrrTypeWb;
+        cur[0].phys_mask_msr = (~(0x80000000ULL - 1ULL) & 0x000FFFFFFFFFF000ULL) | (1ULL << 11);
+        auto r = plan_mtrr_wc_ranges(keel::ArrayRef<MtrrVarRange>(cur.data(), 1u),
+                                     kMtrrTypeUc, 10u, 40u, 0xE0000000ULL, 12ULL * 1024ULL * 1024ULL);
+        st.check(r.is_ok(), "mtrr.split_12m_ok");
+        if (r.is_ok()) {
+            const auto& p = r.value();
+            st.check(p.added_wc_ranges == 2u, "mtrr.split_12m_two_ranges");
+            st.check(p.covered_bytes == 12ULL * 1024ULL * 1024ULL, "mtrr.split_12m_bytes");
+            const auto ref = keel::ArrayRef<MtrrVarRange>(p.ranges, p.count);
+            st.check(eval_mtrr_effective_type(ref, kMtrrTypeUc, 0x100000ULL, 40u) == kMtrrTypeWb, "mtrr.ram_stays_wb");
+            st.check(eval_mtrr_effective_type(ref, kMtrrTypeUc, 0xE0000000ULL, 40u) == kMtrrTypeWc, "mtrr.fb_start_wc");
+            st.check(eval_mtrr_effective_type(ref, kMtrrTypeUc, 0xE0BFF000ULL, 40u) == kMtrrTypeWc, "mtrr.fb_end_wc");
+        }
+    }
+
+    // 2. Overlapping UC range carved around 8 MiB framebuffer at 0xE0000000.
+    {
+        keel::StaticArray<MtrrVarRange, 1> cur{};
+        cur[0].phys_base_msr = 0xE0000000ULL | kMtrrTypeUc;
+        cur[0].phys_mask_msr = (~(0x02000000ULL - 1ULL) & 0x000FFFFFFFFFF000ULL) | (1ULL << 11); // 32 MiB UC
+        auto r = plan_mtrr_wc_ranges(keel::ArrayRef<MtrrVarRange>(cur.data(), 1u),
+                                     kMtrrTypeWb, 10u, 40u, 0xE0000000ULL, 0x00800000ULL);
+        st.check(r.is_ok(), "mtrr.carve_uc_ok");
+        if (r.is_ok()) {
+            const auto& p = r.value();
+            const auto ref = keel::ArrayRef<MtrrVarRange>(p.ranges, p.count);
+            const keel::u8 fb_eff = eval_mtrr_effective_type(ref, kMtrrTypeWb, 0xE0000000ULL, 40u);
+            st.check(fb_eff == kMtrrTypeWc || fb_eff == kMtrrTypeWb, "mtrr.carve_fb_wc");
+            st.check(eval_mtrr_effective_type(ref, kMtrrTypeWb, 0xE0800000ULL, 40u) == kMtrrTypeUc, "mtrr.carve_tail_uc");
+            st.check(eval_mtrr_effective_type(ref, kMtrrTypeWb, 0xE1FFF000ULL, 40u) == kMtrrTypeUc, "mtrr.carve_end_uc");
+        }
+    }
+
+    // 3. Exhausted VCNT rejects cleanly.
+    {
+        keel::StaticArray<MtrrVarRange, 1> cur{};
+        cur[0].phys_base_msr = 0x00000000ULL | kMtrrTypeWb;
+        cur[0].phys_mask_msr = (~(0x80000000ULL - 1ULL) & 0x000FFFFFFFFFF000ULL) | (1ULL << 11);
+        auto r = plan_mtrr_wc_ranges(keel::ArrayRef<MtrrVarRange>(cur.data(), 1u),
+                                     kMtrrTypeUc, 1u, 40u, 0xE0000000ULL, 0x00400000ULL);
+        st.check(r.is_err(), "mtrr.vcnt_exhausted");
+    }
+
+    // 4. Already WB without UC overlap is a zero-change fast path (PAT(WC) overrides WB -> WC).
+    {
+        keel::StaticArray<MtrrVarRange, 1> cur{};
+        cur[0].phys_base_msr = 0x00000000ULL | kMtrrTypeWb;
+        cur[0].phys_mask_msr = (~(0x100000000ULL - 1ULL) & 0x000FFFFFFFFFF000ULL) | (1ULL << 11);
+        auto r = plan_mtrr_wc_ranges(keel::ArrayRef<MtrrVarRange>(cur.data(), 1u),
+                                     kMtrrTypeUc, 8u, 40u, 0xE0000000ULL, 0x00800000ULL);
+        st.check(r.is_ok(), "mtrr.wb_noop_ok");
+        if (r.is_ok()) {
+            st.check(r.value().added_wc_ranges == 0u, "mtrr.wb_noop_zero_added");
+        }
+    }
+
+    // 5. Portable host DmaBuffer RAII allocation + zero-init + release.
+    {
+        const keel::usize free_before = pages.free_pages();
+        {
+            auto dma_r = DmaBuffer::alloc(pages, 2u, 1u);
+            st.check(dma_r.is_ok(), "dma.host_alloc_ok");
+            if (dma_r.is_ok()) {
+                DmaBuffer& d = dma_r.value();
+                st.check(d.size_bytes() == 2u * PageBitmapAllocator::kPageSize, "dma.host_size");
+                st.check(d.virt()[0] == 0u && d.virt()[d.size_bytes() - 1u] == 0u, "dma.host_zeroed");
+                d.virt()[7] = 0xABu;
+            }
+        }
+        st.check(pages.free_pages() == free_before, "dma.host_freed_cleanly");
+    }
+
+    // 6. Unified GPU HAL 76-proc list & UefiGopDisplayDriver sanity.
+    {
+        st.check(required_gles3_proc_names().size() == 76u, "gpu_hal.76_procs");
+        FramebufferInfo fb{};
+        fb.width = 1280u;
+        fb.height = 800u;
+        fb.pitch_bytes = 1280u * 4u;
+        UefiGopDisplayDriver gop(fb, {});
+        DisplayDriver* dd = &gop;
+        st.check(dd->backend_kind() == GpuBackendKind::UefiGop, "gpu_hal.gop_kind");
+        st.check(dd->display_width() == 1280u && dd->display_height() == 800u, "gpu_hal.gop_dims");
+        st.check(!dd->display_caps().has_3d, "gpu_hal.gop_no_3d");
+    }
+
+    keel::println("[PASS] MTRR WC planner, host DmaBuffer, and GPU HAL tests");
+}
+
+class MockIntelMmioIo final : public keel::bare::GpuMmioIo {
+public:
+    keel::Array<keel::u8> regs{};
+    keel::StaticArray<keel::u8, 128> edid_bytes{};
+    bool has_mock_edid = false;
+    mutable keel::usize gmbus_off = 0u;
+    mutable keel::u32 frm_count = 1u;
+    keel::u32 forcewake_writes = 0u;
+    keel::u32 elsp_writes = 0u;
+    keel::u32 execlist_ctrl_writes = 0u;
+    keel::u32 guc_dma_starts = 0u;
+    keel::u32 last_plane_ctl = 0u;
+    keel::u32 last_plane_surf = 0u;
+    keel::u32 last_cur_ctl = 0u;
+    keel::u32 last_cur_pos = 0u;
+
+    MockIntelMmioIo() {
+        regs.resize(0x1000000u, keel::u8{0}); // 16 MiB BAR0 + GGTT
+    }
+
+    keel::u32 read32(keel::usize offset) const noexcept override {
+        if (offset == 0x0D84u || offset == 0x130044u || offset == 0x0D88u) {
+            return 1u; // Forcewake ACK ready
+        }
+        if (offset == 0xC5108u) { // GMBUS2
+            return has_mock_edid ? (1u << 11) : (1u << 10); // HW_RDY or NAK
+        }
+        if (offset == 0xC510Cu && has_mock_edid) { // GMBUS3
+            keel::u32 dw = 0u;
+            if (gmbus_off + 4u <= 128u) {
+                keel::mem_copy(&dw, edid_bytes.data() + gmbus_off, 4u);
+                gmbus_off += 4u;
+            }
+            return dw;
+        }
+        if (offset == 0x71040u) { // PIPE_B FRMCOUNT auto-increment
+            return ++frm_count;
+        }
+        if (offset + 4u > regs.size()) return 0u;
+        keel::u32 v = 0u;
+        keel::mem_copy(&v, regs.data() + offset, 4u);
+        return v;
+    }
+
+    void write32(keel::usize offset, keel::u32 value) noexcept override {
+        if (offset == 0xA278u || offset == 0xA188u || offset == 0xA270u) ++forcewake_writes;
+        if (offset == 0xC5104u) gmbus_off = 0u; // GMBUS1 resets read offset
+        if (offset == 0x71180u) last_plane_ctl = value;  // PIPE_B PLANE_CTL_1
+        if (offset == 0x7119Cu) last_plane_surf = value; // PIPE_B PLANE_SURF_1
+        if (offset == 0x71080u) last_cur_ctl = value;    // PIPE_B CUR_CTL
+        if (offset == 0x71088u) last_cur_pos = value;    // PIPE_B CUR_POS
+        if (offset == 0xC314u) ++guc_dma_starts;
+        if (offset == 0x02230u || offset == 0x22230u) ++elsp_writes;
+        if (offset == 0x02550u || offset == 0x22550u) ++execlist_ctrl_writes;
+        if (offset + 4u <= regs.size()) {
+            keel::mem_copy(regs.data() + offset, &value, 4u);
+        }
+    }
+
+    keel::usize window_size() const noexcept override { return regs.size(); }
+};
+
+void test_intel_eu_7_guikit_shaders(keel::bare::tests::TestStats& st) {
+    using namespace keel::bare;
+
+    struct ShaderPair {
+        keel::StringRef name;
+        keel::StringRef vs;
+        keel::StringRef fs;
+    };
+
+    static const ShaderPair kShaders[7] = {
+        {
+            "sdf_roundrect",
+            R"(#version 300 es
+layout(location=0) in vec4 a_Rect;
+layout(location=1) in vec4 a_Fill;
+uniform vec2 u_Viewport;
+out vec2 v_LocalPx;
+out vec4 v_Fill;
+void main() {
+    vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+    vec2 p = a_Rect.xy + c * a_Rect.zw;
+    v_LocalPx = p - (a_Rect.xy + a_Rect.zw * 0.5);
+    v_Fill = a_Fill;
+    gl_Position = vec4((p / max(u_Viewport, vec2(1.0))) * 2.0 - 1.0, 0.0, 1.0);
+})",
+            R"(#version 300 es
+in vec2 v_LocalPx;
+in vec4 v_Fill;
+uniform int u_ClipCount;
+uniform vec4 u_ClipRects[4];
+out vec4 FragColor;
+void main() {
+    float cov = 1.0;
+    for (int i = 0; i < 4; ++i) {
+        if (i >= u_ClipCount) break;
+        vec2 q = abs(v_LocalPx - u_ClipRects[i].xy) - u_ClipRects[i].zw;
+        float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0));
+        cov = min(cov, 1.0 - smoothstep(-0.5, 0.5, d));
+    }
+    if (cov <= 0.001) discard;
+    FragColor = vec4(v_Fill.rgb, v_Fill.a * cov);
+})"
+        },
+        {
+            "instanced_gradient",
+            R"(#version 300 es
+uniform vec2 u_Viewport;
+uniform int u_FirstGrad;
+uniform sampler2D u_GradData;
+flat out int v_GradIdx;
+out vec2 v_Uv;
+void main() {
+    int idx = u_FirstGrad + gl_InstanceID;
+    vec4 rect = texelFetch(u_GradData, ivec2((idx & 63) << 4, idx >> 6), 0);
+    v_GradIdx = idx;
+    v_Uv = rect.xy / max(u_Viewport, vec2(1.0));
+    gl_Position = vec4(v_Uv * 2.0 - 1.0, 0.0, 1.0);
+})",
+            R"(#version 300 es
+uniform sampler2D u_GradData;
+flat in int v_GradIdx;
+in vec2 v_Uv;
+out vec4 FragColor;
+void main() {
+    vec4 c0 = texelFetch(u_GradData, ivec2((v_GradIdx & 63) << 4, v_GradIdx >> 6), 0);
+    vec4 c1 = vec4(1.0, 0.5, 0.25, 1.0);
+    FragColor = mix(c0, c1, clamp(v_Uv.x, 0.0, 1.0));
+})"
+        },
+        {
+            "glyph_atlas",
+            R"(#version 300 es
+layout(location=0) in vec4 a_PosUv;
+out vec2 v_Uv;
+void main() {
+    v_Uv = a_PosUv.zw;
+    gl_Position = vec4(a_PosUv.xy, 0.0, 1.0);
+})",
+            R"(#version 300 es
+in vec2 v_Uv;
+uniform sampler2D u_Atlas;
+uniform vec4 u_Tint;
+out vec4 FragColor;
+void main() {
+    float a = texture(u_Atlas, v_Uv).r;
+    if (a < 0.004) discard;
+    FragColor = vec4(u_Tint.rgb, u_Tint.a * a);
+})"
+        },
+        {
+            "gouraud_3d_mat4",
+            R"(#version 300 es
+layout(location=0) in vec3 a_Pos;
+layout(location=1) in vec3 a_Normal;
+uniform mat4 u_Mvp;
+uniform vec3 u_LightDir;
+out vec4 v_Color;
+void main() {
+    vec3 n = normalize(a_Normal);
+    float ndl = max(dot(n, normalize(u_LightDir)), 0.15);
+    v_Color = vec4(ndl, ndl * 0.9, ndl * 0.8, 1.0);
+    gl_Position = u_Mvp * vec4(a_Pos, 1.0);
+})",
+            R"(#version 300 es
+in vec4 v_Color;
+out vec4 FragColor;
+void main() {
+    FragColor = v_Color;
+})"
+        },
+        {
+            "image_view_lut",
+            R"(#version 300 es
+layout(location=0) in vec2 a_Uv;
+out vec2 v_Uv;
+void main() {
+    v_Uv = a_Uv;
+    gl_Position = vec4(a_Uv * 2.0 - 1.0, 0.0, 1.0);
+})",
+            R"(#version 300 es
+in vec2 v_Uv;
+uniform sampler2D u_Data;
+uniform sampler2D u_Lut;
+uniform vec2 u_Range;
+out vec4 FragColor;
+void main() {
+    float v = texture(u_Data, v_Uv).r;
+    float t = clamp((v - u_Range.x) / max(u_Range.y - u_Range.x, 0.0001), 0.0, 1.0);
+    FragColor = texture(u_Lut, vec2(t, 0.5));
+})"
+        },
+        {
+            "waterfall_2d_lut",
+            R"(#version 300 es
+layout(location=0) in vec2 a_Uv;
+out vec2 v_Uv;
+void main() {
+    v_Uv = a_Uv;
+    gl_Position = vec4(a_Uv * 2.0 - 1.0, 0.0, 1.0);
+})",
+            R"(#version 300 es
+in vec2 v_Uv;
+uniform sampler2D u_Ring;
+uniform sampler2D u_Lut;
+uniform float u_Head;
+out vec4 FragColor;
+void main() {
+    vec2 uv = vec2(v_Uv.x, fract(v_Uv.y + u_Head));
+    float d = texture(u_Ring, uv).r;
+    FragColor = texture(u_Lut, vec2(clamp(d, 0.0, 1.0), 0.5));
+})"
+        },
+        {
+            "sonar_polar",
+            R"(#version 300 es
+layout(location=0) in vec2 a_Uv;
+out vec2 v_Uv;
+void main() {
+    v_Uv = a_Uv;
+    gl_Position = vec4(a_Uv * 2.0 - 1.0, 0.0, 1.0);
+})",
+            R"(#version 300 es
+in vec2 v_Uv;
+uniform sampler2D u_DataTex;
+uniform sampler2D u_LutTex;
+uniform vec4 u_Params[8];
+out vec4 FragColor;
+void main() {
+    vec2 p = v_Uv * 2.0 - 1.0;
+    float r = length(p);
+    if (r > 1.0) {
+        FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    float ang = mod(atan(p.x, p.y) + 6.2831853, 6.2831853);
+    vec4 data = texture(u_DataTex, vec2(r, ang * 0.1591549));
+    FragColor = texture(u_LutTex, vec2(data.r + u_Params[0].x * 0.0, 0.5));
+})"
+        },
+    };
+
+    for (keel::usize i = 0u; i < 7u; ++i) {
+        const auto& sp = kShaders[i];
+        // TGSI
+        auto tvs = glsl_to_tgsi(VirglShaderStage::Vertex, sp.vs);
+        auto tfs = glsl_to_tgsi(VirglShaderStage::Fragment, sp.fs);
+        st.check(tvs.is_ok() && tfs.is_ok(), "eu7.tgsi_ok");
+        if (tvs.is_ok() && tfs.is_ok()) {
+            st.check(link_tgsi_varyings(tvs.value(), tfs.value()).is_ok(), "eu7.tgsi_link");
+        }
+
+        // KeelGpuIr -> Intel Gen9 & Gen12 Xe EU + V3D 4.2/7.1 QPU + Mali Bifrost/Valhall
+        auto ivs = glsl_to_gpu_ir(GpuShaderStage::Vertex, sp.vs);
+        auto ifs = glsl_to_gpu_ir(GpuShaderStage::Fragment, sp.fs);
+        st.check(ivs.is_ok() && ifs.is_ok(), "eu7.ir_ok");
+        if (ivs.is_ok() && ifs.is_ok()) {
+            st.check(link_ir_varyings(ivs.value(), ifs.value()).is_ok(), "eu7.ir_link");
+            for (IntelGen g : {IntelGen::Gen9, IntelGen::Gen12}) {
+                auto kvs = compile_intel_eu_shader(ivs.value(), g);
+                auto kfs = compile_intel_eu_shader(ifs.value(), g);
+                st.check(kvs.is_ok() && kfs.is_ok(), "eu7.intel_compile");
+                if (kvs.is_ok() && kfs.is_ok()) {
+                    auto dvs = validate_intel_eu_kernel(kvs.value(), g);
+                    auto dfs = validate_intel_eu_kernel(kfs.value(), g);
+                    st.check(dvs.is_ok() && dvs.value().has_eot && dvs.value().balanced_cf && dvs.value().jip_uip_valid, "eu7.intel_vs_valid");
+                    st.check(dfs.is_ok() && dfs.value().has_eot && dfs.value().balanced_cf && dfs.value().jip_uip_valid, "eu7.intel_fs_valid");
+                    if (g == IntelGen::Gen12 && dvs.is_ok() && dfs.is_ok()) {
+                        st.check(dvs.value().swsb_annotated_count == dvs.value().inst_count, "eu7.gen12_vs_swsb");
+                        st.check(dfs.value().swsb_annotated_count == dfs.value().inst_count, "eu7.gen12_fs_swsb");
+                    }
+                    if (i == 0u && dfs.is_ok()) {
+                        st.check(dfs.value().branch_count >= 2u, "eu7.intel_sdf_branches");
+                    }
+                }
+            }
+            for (keel::u32 v3d_ver : {42u, 71u}) {
+                auto qvs = compile_v3d_qpu_shader(ivs.value(), v3d_ver);
+                auto qfs = compile_v3d_qpu_shader(ifs.value(), v3d_ver);
+                st.check(qvs.is_ok() && qfs.is_ok(), "eu7.v3d_compile");
+                if (qvs.is_ok() && qfs.is_ok()) {
+                    auto dv = validate_v3d_qpu_kernel(qvs.value(), v3d_ver);
+                    auto df = validate_v3d_qpu_kernel(qfs.value(), v3d_ver);
+                    st.check(dv.is_ok() && dv.value().thrsw_count >= 1u && dv.value().has_delay_slots_after_thrsw, "eu7.v3d_vs_valid");
+                    st.check(df.is_ok() && df.value().thrsw_count >= 1u && df.value().has_delay_slots_after_thrsw, "eu7.v3d_fs_valid");
+                    // Cross-version validation: shaders with SFU ops (e.g. sonar_polar = index 6) must fail on the opposite V3D version
+                    if (i == 6u) {
+                        const keel::u32 wrong_ver = (v3d_ver == 42u) ? 71u : 42u;
+                        st.check(validate_v3d_qpu_kernel(qfs.value(), wrong_ver).is_err(), "eu7.v3d_cross_ver_reject");
+                    }
+                }
+            }
+            for (MaliArch ma : {MaliArch::BifrostG52, MaliArch::ValhallG610}) {
+                auto mvs = compile_mali_shader(ivs.value(), ma);
+                auto mfs = compile_mali_shader(ifs.value(), ma);
+                st.check(mvs.is_ok() && mfs.is_ok(), "eu7.mali_compile");
+                if (mvs.is_ok() && mfs.is_ok()) {
+                    auto dv = validate_mali_kernel(mvs.value(), ma);
+                    auto df = validate_mali_kernel(mfs.value(), ma);
+                    st.check(dv.is_ok() && dv.value().inst_count > 0u, "eu7.mali_vs_valid");
+                    st.check(df.is_ok() && df.value().blend_count >= 1u, "eu7.mali_fs_valid");
+                    if (ma == MaliArch::BifrostG52 && i == 6u && df.is_ok()) {
+                        st.check(df.value().clause_count >= 2u, "eu7.mali_bifrost_multiclause");
+                    }
+                }
+            }
+        }
+    }
+
+    // Register spill diagnostic test (tight max_phys_regs = 2)
+    auto spill_ir = glsl_to_gpu_ir(GpuShaderStage::Fragment, kShaders[6].fs);
+    st.check(spill_ir.is_ok(), "eu7.spill_ir_ok");
+    if (spill_ir.is_ok()) {
+        keel::discard(lower_transcendentals(spill_ir.value(), true));
+        keel::discard(scalarize_ir(spill_ir.value()));
+        auto ra_spill = analyze_liveness_and_alloc_regs(spill_ir.value(), 2u);
+        st.check(ra_spill.is_err() && ra_spill.error().code == keel::ErrorCode::OutOfRange, "eu7.spill_detected");
+    }
+
+    keel::println("[PASS] 7 real guikit shaders x (TGSI, Intel Gen9 EU, Intel Gen12 Xe EU) + spill check");
+}
+
+void test_mock_mmio_intel_gpu(keel::bare::tests::TestStats& st, keel::bare::PageBitmapAllocator& pages) {
+    using namespace keel::bare;
+
+    // Helper: synthesize valid 128B EDID for 256x160
+    auto make_mock_edid = [](keel::StaticArray<keel::u8, 128>& b) {
+        b[0] = 0x00u; b[1] = 0xFFu; b[2] = 0xFFu; b[3] = 0xFFu;
+        b[4] = 0xFFu; b[5] = 0xFFu; b[6] = 0xFFu; b[7] = 0x00u;
+        keel::u8* d = b.data() + 54u;
+        d[0] = 0x36u; d[1] = 0x74u;
+        d[2] = 0x80u; d[4] = 0x20u; // w = 640 (0x280: upper nibble in byte 4 bits [7:4])
+        d[5] = 0xE0u; d[7] = 0x10u; // h = 480 (0x1E0: upper nibble in byte 7 bits [7:4])
+        keel::u8 sum = 0u;
+        for (keel::usize i = 0u; i < 127u; ++i) sum = keel::as<keel::u8>(sum + b[i]);
+        b[127] = keel::as<keel::u8>(0u - sum);
+    };
+
+    const keel::usize free_start = pages.free_pages();
+
+    // 1. Gen9 (0x1916 Skylake) — full Display + 3D + 76 GLES3 procs + sign-magnitude cursor + 0 leaks
+    {
+        MockIntelMmioIo mmio{};
+        make_mock_edid(mmio.edid_bytes);
+        mmio.has_mock_edid = true;
+        // Enable PIPE_B (0x71180) with 256x160 X-TILED plane (tiling bit 10 set) to test untiling + buf[0] commit
+        mmio.write32(0x71180u, (1u << 31) | (1u << 10));
+        mmio.write32(0x71190u, ((160u - 1u) << 16) | (256u - 1u));
+        mmio.write32(0x71188u, (256u * 4u) / 64u);
+        mmio.write32(0x7119Cu, 0x00100000u);
+
+        IntelGpuDevice gpu{};
+        IntelGpuInitOptions opts{};
+        opts.scanout_buffers = 2u;
+        opts.enable_3d = true;
+        const keel::Error ie = gpu.init_mmio(pages, mmio, {}, 0u, 0x1916u, opts);
+        st.check(ie.is_ok(), "intel.gen9_init_ok");
+        st.check(gpu.active_pipe() == 1u, "intel.gen9_pipe_b");
+        st.check(gpu.display_width() == 256u && gpu.display_height() == 160u, "intel.gen9_dims");
+        st.check(gpu.has_3d_engine(), "intel.gen9_3d_ready");
+        st.check(mmio.forcewake_writes >= 2u, "intel.gen9_forcewake");
+        // Verify untiling cleared bits [12:10] and buf[0] was immediately committed on init_mmio!
+        st.check((mmio.last_plane_ctl & (7u << 10)) == 0u, "intel.gen9_untiled_linear");
+        st.check(mmio.last_plane_surf == keel::as<keel::u32>(gpu.scanout_ggtt(0u)), "intel.gen9_init_buf0_committed");
+
+        // Verify partial dirty-rect flush copies ONLY the dirty rect to active buf WITHOUT flipping
+        {
+            const keel::u32 front_i = gpu.active_scanout_index();
+            const keel::u32 back_i = gpu.back_scanout_index();
+            keel::u32* fp = reinterpret_cast<keel::u32*>(gpu.scanout_bytes(front_i).data());
+            keel::u32* bp = reinterpret_cast<keel::u32*>(gpu.scanout_bytes(back_i).data());
+            fp[0] = 0x11223344u;
+            bp[0] = 0xDEADBEEFu;
+            bp[4u * 256u + 4u] = 0xAABBCCDDu;
+            gpu.display_flush_rect(4u, 4u, 8u, 8u);
+            st.check(gpu.active_scanout_index() == front_i, "intel.flush_rect_no_flip");
+            st.check(fp[0] == 0x11223344u && fp[4u * 256u + 4u] == 0xAABBCCDDu, "intel.flush_rect_copied");
+        }
+
+        EdidInfo ed{};
+        st.check(gpu.read_edid(ed) && ed.preferred_width == 640u && ed.preferred_height == 480u, "intel.gen9_edid");
+
+        // GGTT PTE check
+        st.check((gpu.ggtt().read_pte(keel::as<keel::usize>(gpu.scanout_ggtt(0u) >> 12)) & 1ULL) != 0ULL, "intel.gen9_ggtt_pte");
+
+        // 48-bit 4-level PPGTT page walk check
+        const keel::u64 test_va = 0x000020000000ULL;
+        const keel::u64 test_pa = gpu.scanout_phys(0u);
+        st.check(gpu.ppgtt().map_pages(test_va, test_pa, 1u, true).is_ok(), "intel.gen9_ppgtt_map");
+        auto walked = gpu.ppgtt().translate(test_va + 0x123ULL);
+        st.check(walked.has_value() && walked.value() == test_pa + 0x123ULL, "intel.gen9_ppgtt_walk");
+        gpu.ppgtt().unmap_pages(test_va, 1u);
+
+        // VSync page flip check
+        const keel::u32 before_idx = gpu.active_scanout_index();
+        st.check(gpu.flip_next_buffer(true).is_ok(), "intel.gen9_flip_ok");
+        st.check(gpu.active_scanout_index() != before_idx, "intel.gen9_flip_swapped");
+        st.check(mmio.last_plane_surf == keel::as<keel::u32>(gpu.scanout_ggtt(gpu.active_scanout_index())), "intel.gen9_plane_surf");
+
+        // Negative-offset sign-magnitude 64x64 cursor check
+        keel::StaticArray<keel::u32, 64u * 64u> cur_px{};
+        cur_px[0] = 0xFFFFFFFFu;
+        gpu.display_set_cursor_image(cur_px.data(), 10u, 20u, 5u, 8u, true);
+        st.check(mmio.last_cur_ctl == 0x27u, "intel.gen9_cur_ctl");
+        const keel::u32 expected_pos = IntelGpuDevice::encode_cursor_pos_reg(-5, -12);
+        st.check(mmio.last_cur_pos == expected_pos, "intel.gen9_cur_pos_sign_mag");
+        st.check((mmio.last_cur_pos & (1u << 15)) != 0u && (mmio.last_cur_pos & (1u << 31)) != 0u, "intel.gen9_cur_neg_bits");
+
+        // IntelGlEs3Context + 76 proc table + end-to-end draw + swap
+        IntelGlEs3Context ctx{};
+        st.check(ctx.init(pages, gpu).is_ok(), "intel.gen9_gles_init");
+        keel::StringRef missing{};
+        st.check(verify_gles3_proc_table(ctx.gles_proc_address_fn(), &missing), "intel.gen9_76_procs");
+        ctx.make_current();
+        using CreateShaderFn = keel::u32 (*)(keel::u32);
+        using ShaderSrcFn = void (*)(keel::u32, keel::i32, const char* const*, const keel::i32*);
+        using CompileShaderFn = void (*)(keel::u32);
+        using CreateProgFn = keel::u32 (*)();
+        using AttachFn = void (*)(keel::u32, keel::u32);
+        using LinkFn = void (*)(keel::u32);
+        using UseFn = void (*)(keel::u32);
+        using GenVaoFn = void (*)(keel::i32, keel::u32*);
+        using BindVaoFn = void (*)(keel::u32);
+        using DrawFn = void (*)(keel::u32, keel::i32, keel::i32);
+
+        const auto fn_cs = reinterpret_cast<CreateShaderFn>(ctx.resolve_proc("glCreateShader"));
+        const auto fn_ss = reinterpret_cast<ShaderSrcFn>(ctx.resolve_proc("glShaderSource"));
+        const auto fn_comp = reinterpret_cast<CompileShaderFn>(ctx.resolve_proc("glCompileShader"));
+        const auto fn_cp = reinterpret_cast<CreateProgFn>(ctx.resolve_proc("glCreateProgram"));
+        const auto fn_as = reinterpret_cast<AttachFn>(ctx.resolve_proc("glAttachShader"));
+        const auto fn_lp = reinterpret_cast<LinkFn>(ctx.resolve_proc("glLinkProgram"));
+        const auto fn_up = reinterpret_cast<UseFn>(ctx.resolve_proc("glUseProgram"));
+        const auto fn_gvao = reinterpret_cast<GenVaoFn>(ctx.resolve_proc("glGenVertexArrays"));
+        const auto fn_bvao = reinterpret_cast<BindVaoFn>(ctx.resolve_proc("glBindVertexArray"));
+        const auto fn_draw = reinterpret_cast<DrawFn>(ctx.resolve_proc("glDrawArrays"));
+
+        using ClearColorFn = void (*)(keel::f32, keel::f32, keel::f32, keel::f32);
+        using ClearFn = void (*)(keel::u32);
+        using GenBufFn = void (*)(keel::i32, keel::u32*);
+        using BindBufFn = void (*)(keel::u32, keel::u32);
+        using BufDataFn = void (*)(keel::u32, keel::isize, const void*, keel::u32);
+        using GenTexFn = void (*)(keel::i32, keel::u32*);
+        using BindTexFn = void (*)(keel::u32, keel::u32);
+        using TexImgFn = void (*)(keel::u32, keel::i32, keel::i32, keel::i32, keel::i32, keel::i32, keel::u32, keel::u32, const void*);
+        using GetUnifFn = keel::i32 (*)(keel::u32, const char*);
+        using Unif4fFn = void (*)(keel::i32, keel::f32, keel::f32, keel::f32, keel::f32);
+        using GenFboFn = void (*)(keel::i32, keel::u32*);
+        using BindFboFn = void (*)(keel::u32, keel::u32);
+        using FboTexFn = void (*)(keel::u32, keel::u32, keel::u32, keel::u32, keel::i32);
+        using CheckFboFn = keel::u32 (*)(keel::u32);
+        using DrawElemFn = void (*)(keel::u32, keel::i32, keel::u32, const void*);
+
+        const char* vs_c = "#version 300 es\nlayout(location=0) in vec4 a_P;\nuniform vec4 u_Scale;\nout vec4 v_C;\nvoid main(){v_C=u_Scale;gl_Position=a_P;}\n";
+        const char* fs_c = "#version 300 es\nin vec4 v_C;\nout vec4 FragColor;\nvoid main(){FragColor=v_C;}\n";
+        const keel::u32 vs = fn_cs(0x8B31u);
+        const keel::u32 fs = fn_cs(0x8B30u);
+        fn_ss(vs, 1, &vs_c, nullptr); fn_comp(vs);
+        fn_ss(fs, 1, &fs_c, nullptr); fn_comp(fs);
+        const keel::u32 prog = fn_cp();
+        fn_as(prog, vs); fn_as(prog, fs); fn_lp(prog); fn_up(prog);
+        const keel::i32 loc_sc = reinterpret_cast<GetUnifFn>(ctx.resolve_proc("glGetUniformLocation"))(prog, "u_Scale");
+        st.check(loc_sc > 0, "intel.gen9_unif_loc");
+        reinterpret_cast<Unif4fFn>(ctx.resolve_proc("glUniform4f"))(loc_sc, 1.0f, 0.5f, 0.25f, 1.0f);
+
+        // glClearColor + glClear writes real pixels into back scanout buffer
+        reinterpret_cast<ClearColorFn>(ctx.resolve_proc("glClearColor"))(1.0f, 0.0f, 0.0f, 1.0f);
+        reinterpret_cast<ClearFn>(ctx.resolve_proc("glClear"))(0x00004000u);
+        const keel::u32* clr_px = reinterpret_cast<const keel::u32*>(gpu.scanout_bytes(gpu.back_scanout_index()).data());
+        st.check(clr_px[0] == 0xFFFF0000u, "intel.gen9_clear_pixels");
+
+        // VBO + IBO + RGB8 texture upload + FBO completeness + glDrawElements
+        keel::u32 vao = 0u, vbo = 0u, ibo = 0u, tex = 0u, fbo = 0u;
+        fn_gvao(1, &vao); fn_bvao(vao);
+        reinterpret_cast<GenBufFn>(ctx.resolve_proc("glGenBuffers"))(1, &vbo);
+        reinterpret_cast<BindBufFn>(ctx.resolve_proc("glBindBuffer"))(0x8892u, vbo);
+        const keel::f32 verts[12]{0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f};
+        reinterpret_cast<BufDataFn>(ctx.resolve_proc("glBufferData"))(0x8892u, sizeof(verts), verts, 0x88E4u);
+        reinterpret_cast<GenBufFn>(ctx.resolve_proc("glGenBuffers"))(1, &ibo);
+        reinterpret_cast<BindBufFn>(ctx.resolve_proc("glBindBuffer"))(0x8893u, ibo);
+        const keel::u16 idxs[3]{0u, 1u, 2u};
+        reinterpret_cast<BufDataFn>(ctx.resolve_proc("glBufferData"))(0x8893u, sizeof(idxs), idxs, 0x88E4u);
+        reinterpret_cast<GenTexFn>(ctx.resolve_proc("glGenTextures"))(1, &tex);
+        reinterpret_cast<BindTexFn>(ctx.resolve_proc("glBindTexture"))(0x0DE1u, tex);
+        const keel::u8 rgb3[12]{255u, 0u, 0u, 0u, 255u, 0u, 0u, 0u, 255u, 255u, 255u, 255u};
+        reinterpret_cast<TexImgFn>(ctx.resolve_proc("glTexImage2D"))(0x0DE1u, 0, 0x8051, 2, 2, 0, 0x1907u, 0x1401u, rgb3);
+        reinterpret_cast<GenFboFn>(ctx.resolve_proc("glGenFramebuffers"))(1, &fbo);
+        reinterpret_cast<BindFboFn>(ctx.resolve_proc("glBindFramebuffer"))(0x8D40u, fbo);
+        reinterpret_cast<FboTexFn>(ctx.resolve_proc("glFramebufferTexture2D"))(0x8D40u, 0x8CE0u, 0x0DE1u, tex, 0);
+        st.check(reinterpret_cast<CheckFboFn>(ctx.resolve_proc("glCheckFramebufferStatus"))(0x8D40u) == 0x8CD5u, "intel.gen9_fbo_complete");
+        reinterpret_cast<BindFboFn>(ctx.resolve_proc("glBindFramebuffer"))(0x8D40u, 0u);
+
+        fn_draw(4u, 0, 6);
+        reinterpret_cast<DrawElemFn>(ctx.resolve_proc("glDrawElements"))(4u, 3, 0x1403u, nullptr);
+        st.check(ctx.draw_submit_count() == 2u, "intel.gen9_draw_submitted");
+        st.check(ctx.last_batch_dword_count() >= 40u, "intel.gen9_batch_nonempty");
+        st.check(mmio.elsp_writes == 8u, "intel.gen9_elsp_writes");
+        ctx.gles_swap_buffers();
+        ctx.shutdown();
+        gpu.shutdown();
+    }
+    st.check(pages.free_pages() == free_start, "intel.gen9_zero_page_leaks");
+
+    // 2. Gen12 Xe (0x9A49 Tiger Lake) Execlist submission
+    {
+        MockIntelMmioIo mmio{};
+        IntelGpuDevice gpu{};
+        IntelGpuInitOptions opts{};
+        opts.pref_width = 128u;
+        opts.pref_height = 64u;
+        opts.scanout_buffers = 2u;
+        opts.enable_3d = true;
+        st.check(gpu.init_mmio(pages, mmio, {}, 0u, 0x9A49u, opts).is_ok(), "intel.gen12_init_ok");
+        st.check(gpu.gen() == IntelGen::Gen12 && gpu.has_3d_engine(), "intel.gen12_3d_ready");
+        st.check(gpu.submit_batch_buffer(0x100000ULL, 64u, false).is_ok(), "intel.gen12_submit_ok");
+        st.check(mmio.execlist_ctrl_writes == 1u, "intel.gen12_execlist_ctrl");
+        gpu.shutdown();
+    }
+    st.check(pages.free_pages() == free_start, "intel.gen12_zero_page_leaks");
+
+    // 3. Gen12 GuC-missing fallback (0x46A6 Alder Lake with force_require_guc = true)
+    {
+        MockIntelMmioIo mmio{};
+        IntelGpuDevice gpu{};
+        IntelGpuInitOptions opts{};
+        opts.pref_width = 128u;
+        opts.pref_height = 64u;
+        opts.scanout_buffers = 2u;
+        opts.enable_3d = true;
+        opts.force_require_guc = true;
+        st.check(gpu.init_mmio(pages, mmio, {}, 0u, 0x46A6u, opts).is_ok(), "intel.guc_fb_init_ok");
+        st.check(gpu.guc_fallback_active(), "intel.guc_fb_flag");
+        st.check(!gpu.has_3d_engine(), "intel.guc_fb_no_3d");
+        st.check(!gpu.display_caps().has_3d && gpu.display_caps().has_page_flip, "intel.guc_fb_2d_caps");
+        gpu.shutdown();
+    }
+    st.check(pages.free_pages() == free_start, "intel.guc_fb_zero_page_leaks");
+
+    // 4. Gen12 GuC firmware DMA load path
+    {
+        MockIntelMmioIo mmio{};
+        const keel::u8 fake_guc[256]{0x01u, 0x02u, 0x03u, 0x04u};
+        IntelGpuDevice gpu{};
+        IntelGpuInitOptions opts{};
+        opts.pref_width = 128u;
+        opts.pref_height = 64u;
+        opts.scanout_buffers = 2u;
+        opts.enable_3d = true;
+        opts.force_require_guc = true;
+        opts.guc_firmware_blob = keel::ByteRef(fake_guc, sizeof(fake_guc));
+        st.check(gpu.init_mmio(pages, mmio, {}, 0u, 0x46A6u, opts).is_ok(), "intel.guc_fw_init_ok");
+        st.check(!gpu.guc_fallback_active() && gpu.has_3d_engine() && mmio.guc_dma_starts == 1u, "intel.guc_fw_loaded");
+        gpu.shutdown();
+    }
+    st.check(pages.free_pages() == free_start, "intel.guc_fw_zero_page_leaks");
+
+    keel::println("[PASS] MockMMIO Intel Gen9/Gen12/GuC-fallback + 76 GLES3 procs + PPGTT48 tests");
+}
+
+class GenericMockMmioIo final : public keel::bare::GpuMmioIo {
+public:
+    keel::Array<keel::u8> regs{};
+    keel::u32 write_count = 0u;
+    keel::u32 bfc_val = 0u;
+    keel::u32 rfc_val = 0u;
+    keel::u32 vop_cfg_done_writes = 0u;
+    keel::u32 mali_js_cmd_writes = 0u;
+    keel::u32 mali_csf_db_writes = 0u;
+    keel::u32 amd_otg_locks = 0u;
+    keel::u32 dcn_frm = 0u;
+    keel::u32 dce_frm = 0u;
+
+    explicit GenericMockMmioIo(keel::usize sz = 0x10000u) {
+        regs.resize(sz, keel::u8{0});
+    }
+
+    keel::u32 read32(keel::usize offset) const noexcept override {
+        if (offset == 0x0134u) return bfc_val;
+        if (offset == 0x0138u) return rfc_val;
+        if (offset == 0x0028u) return 1u << 4; // PV VBlank ready
+        if (offset == 0x0C40u) return 1u;      // VOP2 VP0 FS_INTR ready
+        if (offset == 0x3BA4u || offset == 0xEE04u) return dcn_frm; // DCN OTG_STATUS_FRAME_COUNT
+        if (offset == 0x6E58u) return dce_frm;                      // DCE CRTC_STATUS_FRAME_COUNT
+        if (offset + 4u > regs.size()) return 0u;
+        keel::u32 v = 0u;
+        keel::mem_copy(&v, regs.data() + offset, 4u);
+        return v;
+    }
+
+    void write32(keel::usize offset, keel::u32 value) noexcept override {
+        ++write_count;
+        if (offset == 0x0118u) ++bfc_val; // V3D CT0EA triggers BFC
+        if (offset == 0x011Cu) ++rfc_val; // V3D CT1EA triggers RFC
+        if (offset == 0x0000u) ++vop_cfg_done_writes;
+        if (offset == 0x1860u || offset == 0x18E0u) ++mali_js_cmd_writes;
+        if (offset == 0x0800u) ++mali_csf_db_writes;
+        if (offset == 0x3B30u || offset == 0xEE30u || offset == 0x6844u) ++amd_otg_locks;
+        if (offset + 4u <= regs.size()) {
+            keel::mem_copy(regs.data() + offset, &value, 4u);
+        }
+        if (offset == 0x201Cu || offset == 0xD31Cu) ++dcn_frm;
+        if (offset == 0x6810u) ++dce_frm;
+    }
+
+    keel::usize window_size() const noexcept override { return regs.size(); }
+};
+
+void test_mock_mmio_amd_rpi_mali(keel::bare::tests::TestStats& st, keel::bare::PageBitmapAllocator& pages) {
+    using namespace keel::bare;
+    const keel::usize free_start = pages.free_pages();
+
+    // 1. AMD IP_DISCOVERY ("IPDS") parser + DCN 3.1 + DCE 11 MockMMIO
+    {
+        keel::Array<keel::u8> ipds;
+        ipds.resize(16u + 8u + 4u, keel::u8{0});
+        push_le32(ipds, 0u); // ensure helper isn't unused; build exact buffer below
+        ipds.clear();
+        push_le32(ipds, kAmdIpdsSignature);
+        push_le16(ipds, 1u);
+        push_le16(ipds, 28u);
+        push_le32(ipds, 0x15BFu);
+        push_le16(ipds, 0u);
+        push_le16(ipds, 1u); // num_ips = 1
+        push_le16(ipds, 12u); // hw_id = DCN
+        ipds.push_back(0u);
+        ipds.push_back(1u); // 1 base addr
+        ipds.push_back(3u); // major 3
+        ipds.push_back(1u); // minor 1
+        ipds.push_back(4u); // rev 4
+        ipds.push_back(0u);
+        push_le32(ipds, 0x0800u); // dword offset -> byte offset 0x2000
+
+        auto ip_r = parse_amd_ip_discovery(keel::ByteRef(ipds.data(), ipds.size()));
+        st.check(ip_r.is_ok() && ip_r.value().arch == AmdDisplayArch::Dcn3_1 && ip_r.value().dce_base_dword_off[0] == 0x0800u, "amd.ipds_parse");
+
+        // DCN 3.1 (0x15BF Phoenix) with IPDS blob (HUBP_BASE=0x2000, OTG_BASE=0x3B00)
+        GenericMockMmioIo mmio(0x10000u);
+        mmio.write32(0x2000u + 0x004Cu, 0u); // HUBP_BLANK_EN = 0 (active)
+        mmio.write32(0x2000u + 0x0014u, (64u << 16) | 128u); // PRI_VIEWPORT_DIMENSION
+        mmio.write32(0x2000u + 0x000Cu, 128u); // SURFACE_PITCH (pixels)
+        mmio.write32(0x2000u + 0x001Cu, 0x00100000u); // PRIMARY_SURFACE_ADDRESS
+        AmdDisplayDevice dcn{};
+        st.check(dcn.init_mmio(pages, mmio, {}, 0u, 0x15BFu, keel::ByteRef(ipds.data(), ipds.size()), 2u).is_ok(), "amd.dcn_init");
+        st.check(dcn.is_dcn() && dcn.display_width() == 128u && dcn.display_height() == 64u, "amd.dcn_dims");
+        st.check(dcn.flip_next_buffer(true).is_ok() && mmio.amd_otg_locks >= 4u, "amd.dcn_flip");
+        keel::StaticArray<keel::u32, 64u * 64u> cur{};
+        dcn.display_set_cursor_image(cur.data(), 4u, 4u, 20u, 20u, true);
+        dcn.shutdown();
+
+        // DCE 11 (0x67DF Polaris) authentic offsets (0x6800..0x6E58)
+        GenericMockMmioIo dce_mmio(0x10000u);
+        dce_mmio.write32(0x6800u, 1u);
+        dce_mmio.write32(0x6834u, 128u);
+        dce_mmio.write32(0x6838u, 64u);
+        dce_mmio.write32(0x6820u, 128u);
+        AmdDisplayDevice dce{};
+        st.check(dce.init_mmio(pages, dce_mmio, {}, 0u, 0x67DFu, {}, 2u).is_ok(), "amd.dce_init");
+        st.check(!dce.is_dcn() && dce.flip_next_buffer(true).is_ok(), "amd.dce_flip");
+        dce.shutdown();
+    }
+    st.check(pages.free_pages() == free_start, "amd.zero_page_leaks");
+
+    // 2. Raspberry Pi 4/5 Mailbox + HVS Display + V3D 4.2 MMU/CLE/GLES3 (76 procs)
+    {
+        GenericMockMmioIo mbox_mmio(0x1000u);
+        GenericMockMmioIo hvs_mmio(0x10000u);
+        GenericMockMmioIo pv_mmio(0x1000u);
+        GenericMockMmioIo v3d_hub(0x10000u);
+        GenericMockMmioIo v3d_core(0x10000u);
+
+        VcMailbox mbox{};
+        st.check(mbox.init(pages, mbox_mmio).is_ok(), "rpi.mbox_init");
+        st.check(mbox.set_power_state(VcMailbox::kPowerDeviceV3d, true).is_ok(), "rpi.mbox_pwr");
+        st.check(mbox.set_clock_rate(VcMailbox::kClockV3d, 500000000u).is_ok(), "rpi.mbox_clk");
+        mbox.shutdown();
+
+        RpiHvsDisplayDevice hvs{};
+        st.check(hvs.init_mmio(pages, hvs_mmio, &pv_mmio, 128u, 64u, false, 2u).is_ok(), "rpi.hvs_init");
+        st.check(((hvs.dlist_word_at(hvs.current_dlist_head()) >> 24u) & 0xFu) == 7u, "rpi.hvs4_7words");
+        keel::StaticArray<keel::u32, 64u * 64u> cur{};
+        hvs.display_set_cursor_image(cur.data(), 2u, 2u, 10u, 10u, true);
+        st.check(hvs.flip_next_buffer(true).is_ok(), "rpi.hvs_flip");
+
+        // RPi 5 (BCM2712 HVS5 8-word dlist at 0x4000)
+        RpiHvsDisplayDevice hvs5{};
+        st.check(hvs5.init_mmio(pages, hvs_mmio, &pv_mmio, 128u, 64u, true, 2u).is_ok(), "rpi.hvs5_init");
+        st.check(((hvs5.dlist_word_at(hvs5.current_dlist_head()) >> 24u) & 0xFu) == 8u, "rpi.hvs5_8words");
+        hvs5.shutdown();
+
+        V3dDevice v3d{};
+        st.check(v3d.init_mmio(pages, v3d_hub, v3d_core, 42u).is_ok(), "rpi.v3d_init");
+        // Use a realistic 32-bit BCM2711/2712 physical RAM address for V3D 1-level 40-bit PFN MMU walk.
+        const keel::u64 v3d_test_pa = 0x0000000020000000ULL;
+        st.check(v3d.mmu().map_pages(0x00200000u, v3d_test_pa, 1u, true).is_ok(), "rpi.v3d_mmu_map");
+        auto vtr = v3d.mmu().translate(0x00200040u);
+        st.check(vtr.has_value() && vtr.value() == v3d_test_pa + 0x40ULL, "rpi.v3d_mmu_walk");
+        v3d.mmu().unmap_pages(0x00200000u, 1u);
+
+        V3dGlEs3Context vctx{};
+        st.check(vctx.init(pages, v3d, &hvs).is_ok(), "rpi.gles_init");
+        keel::StringRef missing{};
+        st.check(verify_gles3_proc_table(vctx.gles_proc_address_fn(), &missing), "rpi.76_procs");
+        vctx.make_current();
+        using DrawFn = void (*)(keel::u32, keel::i32, keel::i32);
+        using ClearColorFn = void (*)(keel::f32, keel::f32, keel::f32, keel::f32);
+        using ClearFn = void (*)(keel::u32);
+        reinterpret_cast<ClearColorFn>(vctx.resolve_proc("glClearColor"))(0.0f, 1.0f, 0.0f, 1.0f);
+        reinterpret_cast<ClearFn>(vctx.resolve_proc("glClear"))(0x00004000u);
+        const keel::u32* vclr = reinterpret_cast<const keel::u32*>(hvs.scanout_bytes(hvs.back_scanout_index()).data());
+        st.check(vclr[0] == 0xFF00FF00u, "rpi.v3d_clear_pixels");
+        reinterpret_cast<DrawFn>(vctx.resolve_proc("glDrawArrays"))(4u, 0, 6);
+        st.check(vctx.draw_submit_count() == 1u && vctx.last_bcl_bytes() > 0u && vctx.last_rcl_bytes() > 0u, "rpi.v3d_draw");
+        vctx.gles_swap_buffers();
+        vctx.shutdown();
+        v3d.shutdown();
+        hvs.shutdown();
+    }
+    st.check(pages.free_pages() == free_start, "rpi.zero_page_leaks");
+
+    // 3. Rockchip VOP2 + ARM Mali Bifrost G52 JM + Valhall G610 CSF (fw present & missing fallback)
+    {
+        GenericMockMmioIo vop_mmio(0x10000u);
+        GenericMockMmioIo mali_mmio(0x10000u);
+        vop_mmio.write32(0x0C00u, 1u); // VP0 active
+
+        RkVop2DisplayDevice vop{};
+        st.check(vop.init_mmio(pages, vop_mmio, nullptr, nullptr, false, 128u, 64u, 2u).is_ok(), "rk.vop2_init");
+        st.check(vop_mmio.read32(0x1810u) == 1u && vop_mmio.read32(0x0604u) != 0u, "rk.vop2_esmart_ovl");
+        keel::StaticArray<keel::u32, 64u * 64u> cur{};
+        vop.display_set_cursor_image(cur.data(), 1u, 1u, 8u, 8u, true);
+        st.check(vop_mmio.read32(0x1A10u) == 1u, "rk.vop2_esmart1_cursor");
+        st.check(vop.flip_next_buffer(true).is_ok() && vop.cfg_done_commits() >= 3u, "rk.vop2_flip");
+
+        MaliDevice bifrost{};
+        st.check(bifrost.init_mmio(pages, mali_mmio, MaliArch::BifrostG52).is_ok() && bifrost.has_3d_ready(), "mali.bifrost_init");
+        st.check(bifrost.mmu().map_pages(0x000020000000ULL, vop.display_fb_info().phys_base, 1u, true).is_ok(), "mali.lpae_map");
+        auto mtr = bifrost.mmu().translate(0x000020000080ULL);
+        st.check(mtr.has_value() && mtr.value() == vop.display_fb_info().phys_base + 0x80ULL, "mali.lpae_walk");
+        bifrost.mmu().unmap_pages(0x000020000000ULL, 1u);
+
+        MaliGlEs3Context mctx{};
+        st.check(mctx.init(pages, bifrost, &vop).is_ok(), "mali.gles_init");
+        keel::StringRef missing{};
+        st.check(verify_gles3_proc_table(mctx.gles_proc_address_fn(), &missing), "mali.76_procs");
+        mctx.make_current();
+        using DrawFn = void (*)(keel::u32, keel::i32, keel::i32);
+        using ClearColorFn = void (*)(keel::f32, keel::f32, keel::f32, keel::f32);
+        using ClearFn = void (*)(keel::u32);
+        reinterpret_cast<ClearColorFn>(mctx.resolve_proc("glClearColor"))(0.0f, 0.0f, 1.0f, 1.0f);
+        reinterpret_cast<ClearFn>(mctx.resolve_proc("glClear"))(0x00004000u);
+        const keel::u32* mclr = reinterpret_cast<const keel::u32*>(vop.scanout_bytes(vop.back_scanout_index()).data());
+        st.check(mclr[0] == 0xFF0000FFu, "mali.clear_pixels");
+        reinterpret_cast<DrawFn>(mctx.resolve_proc("glDrawArrays"))(4u, 0, 6);
+        st.check(mctx.draw_submit_count() == 1u && mali_mmio.mali_js_cmd_writes == 2u, "mali.jm_draw");
+        mctx.shutdown();
+        bifrost.shutdown();
+
+        // Valhall CSF missing firmware -> clean fallback
+        MaliDevice valhall_fb{};
+        st.check(valhall_fb.init_mmio(pages, mali_mmio, MaliArch::ValhallG610).is_ok(), "mali.valhall_fb_ok");
+        st.check(valhall_fb.csf_fallback_active() && !valhall_fb.has_3d_ready(), "mali.valhall_fb_flag");
+        valhall_fb.shutdown();
+
+        // Valhall CSF with firmware blob -> active
+        const keel::u8 fake_fw[16]{1u, 2u, 3u, 4u};
+        MaliDevice valhall{};
+        st.check(valhall.init_mmio(pages, mali_mmio, MaliArch::ValhallG610, keel::ByteRef(fake_fw, sizeof(fake_fw))).is_ok(), "mali.valhall_fw_ok");
+        st.check(valhall.has_3d_ready() && valhall.submit_csf_ring(0x100000ULL, 256u).is_ok() && mali_mmio.mali_csf_db_writes == 1u, "mali.valhall_csf_db");
+        valhall.shutdown();
+
+        vop.shutdown();
+    }
+    st.check(pages.free_pages() == free_start, "rk_mali.zero_page_leaks");
+
+    keel::println("[PASS] MockMMIO AMD (IPDS/DCN/DCE) + RPi (Mbox/HVS/V3D) + Rockchip/Mali (VOP2/LPAE/JM/CSF)");
+}
+
 } // namespace
 
 int main() {
     keel::LeakCheckScope leak_check("test_bare_host");
 
-    constexpr keel::usize kPoolPages = 512u;
+    constexpr keel::usize kPoolPages = 2048u;
     constexpr keel::usize kBitmapWords = keel::bare::PageBitmapAllocator::required_bitmap_words(kPoolPages);
 
     keel::Array<keel::u8> backing;
@@ -2773,5 +3758,9 @@ int main() {
     test_virtio_gpu_wire_layout(extra);
     test_virgl_glsl_to_tgsi(extra);
     test_edid_and_video_cmdline(extra);
+    test_mtrr_wc_planner(extra, pages);
+    test_intel_eu_7_guikit_shaders(extra);
+    test_mock_mmio_intel_gpu(extra, pages);
+    test_mock_mmio_amd_rpi_mali(extra, pages);
     return (base_rc == 0 && extra.failed == 0u) ? 0 : 1;
 }

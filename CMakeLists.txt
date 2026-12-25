@@ -16,6 +16,7 @@ if(KEEL_BARE_FREESTANDING AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT CMA
 endif()
 
 set(KEEL_BARE_PORTABLE_SOURCES
+    src/arch/x86_64/mtrr.cpp
     src/kernel/acpi.cpp
     src/kernel/cpu.cpp
     src/kernel/dma.cpp
@@ -54,6 +55,25 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/fs/vfs.cpp
     src/video/ramfb.cpp
     src/video/edid.cpp
+    src/video/gpu_hal.cpp
+    src/video/gpu_ir.cpp
+    src/video/intel/intel_gtt.cpp
+    src/video/intel/intel_display.cpp
+    src/video/intel/intel_eu_codegen.cpp
+    src/video/intel/intel_ring_3d.cpp
+    src/video/intel/intel_gles3.cpp
+    src/video/amd/amd_ip_discovery.cpp
+    src/video/amd/amd_display.cpp
+    src/video/rpi/vc_mailbox.cpp
+    src/video/rpi/bcm_hvs_display.cpp
+    src/video/rpi/v3d_mmu_cle.cpp
+    src/video/rpi/v3d_qpu_codegen.cpp
+    src/video/rpi/v3d_gles3.cpp
+    src/video/rockchip/rk_vop2_display.cpp
+    src/video/mali/mali_mmu.cpp
+    src/video/mali/mali_jm_csf.cpp
+    src/video/mali/mali_codegen.cpp
+    src/video/mali/mali_gles3.cpp
     src/video/virtio_gpu.cpp
     src/video/virgl_glsl_tgsi.cpp
     src/video/virgl_gles3.cpp
@@ -148,6 +168,11 @@ if(NOT KEEL_BARE_FREESTANDING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/net_stack"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/user"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/video"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/video/intel"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/video/amd"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/video/rpi"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/video/rockchip"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/video/mali"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/usb"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/usb/controllers"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/usb/cards"

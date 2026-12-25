@@ -171,6 +171,16 @@ void VirtioGpuDevice::shutdown() noexcept {
     LockGuard<Mutex> clk(m_ctrl_mu);
     LockGuard<Mutex> cur_lk(m_cursor_mu);
 
+    if (m_initialized && m_transport != Transport::None && m_ctrl_dma.is_valid()) {
+        VirtioGpuSetScanout detach{};
+        detach.hdr.type = kVirtioGpuCmdSetScanout;
+        detach.r = VirtioGpuRect{0u, 0u, 0u, 0u};
+        detach.scanout_id = 0u;
+        detach.resource_id = 0u;
+        VirtioGpuCtrlHdr resp{};
+        keel::discard(ctrl_cmd_locked(&detach, sizeof(detach), nullptr, 0u, &resp, sizeof(resp), false));
+    }
+
     if (m_transport == Transport::MmioV1 || m_transport == Transport::MmioV2) {
         if (m_mmio_base) {
             mmio_write32(m_mmio_base, 0x070u, 0u);
@@ -186,6 +196,9 @@ void VirtioGpuDevice::shutdown() noexcept {
     m_initialized = false;
     m_has_virgl = false;
     m_has_edid = false;
+    m_cached_edid_valid = false;
+    m_cached_edid = {};
+    m_pages = nullptr;
     m_dpi_hint = 0u;
     m_scanout_is_3d = false;
     m_scanout_format = kVirtioGpuFormatB8G8R8X8Unorm;
@@ -670,6 +683,9 @@ Error VirtioGpuDevice::setup_display_and_caps_locked(PageBitmapAllocator& pages,
 
     m_width = w;
     m_height = h;
+    m_pages = &pages;
+    m_cached_edid = edid;
+    m_cached_edid_valid = edid_ok;
     m_dpi_hint = pref_dpi;
     m_scanout_ref = MutByteRef(m_scanout_dma.virt(), scanout_bytes);
     m_fb_info = FramebufferInfo{};
@@ -821,11 +837,15 @@ bool VirtioGpuDevice::poll_display_resize(PageBitmapAllocator& pages,
     m_fb_info.height_mm = 0u;
     m_fb_info.dpi_hint = m_dpi_hint;
     EdidInfo edid{};
-    if (query_edid_locked(edid) && edid.preferred_width == nw && edid.preferred_height == nh) {
-        m_fb_info.width_mm = edid.width_mm;
-        m_fb_info.height_mm = edid.height_mm;
-        if (m_dpi_hint == 0u) {
-            m_fb_info.dpi_hint = edid.computed_dpi();
+    if (query_edid_locked(edid)) {
+        m_cached_edid = edid;
+        m_cached_edid_valid = true;
+        if (edid.preferred_width == nw && edid.preferred_height == nh) {
+            m_fb_info.width_mm = edid.width_mm;
+            m_fb_info.height_mm = edid.height_mm;
+            if (m_dpi_hint == 0u) {
+                m_fb_info.dpi_hint = edid.computed_dpi();
+            }
         }
     }
     return true;

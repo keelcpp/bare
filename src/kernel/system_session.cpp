@@ -198,77 +198,8 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
         m_fb.dpi_hint = vid_ov.dpi;
     }
 
-    if (cfg.map_framebuffer && cfg.prefer_virtio_gpu) {
-        const u32 pref_w = vid_ov.has_resolution ? vid_ov.width : ((fb && fb->width >= 1024u) ? fb->width : 1280u);
-        const u32 pref_h = vid_ov.has_resolution ? vid_ov.height : ((fb && fb->height >= 600u) ? fb->height : 800u);
-        const bool force_pref = vid_ov.has_resolution;
-        bool vgpu_ok = false;
-        if (m_pci_ok) {
-            if (const PcieDeviceInfo* vgpu_pci = m_pci.find_by_vendor(kVirtioGpuPciVendorId, kVirtioGpuPciDeviceId)) {
-                const Error ve = m_vgpu.init_pci(phys_pages, m_pci, *vgpu_pci, pref_w, pref_h, force_pref, vid_ov.dpi);
-                vgpu_ok = ve.is_ok();
-                if (!vgpu_ok) {
-                    keel::println("[KEEL-BARE] VirtIO-GPU PCI init failed: code={}",
-                                  as<i32>(ve.code));
-                }
-            }
-        }
-#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
-        if (!vgpu_ok) {
-            for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
-                if (m_vgpu.init_mmio(phys_pages, fdt.virtio_mmio_bases[i], pref_w, pref_h, force_pref, vid_ov.dpi).is_ok()) {
-                    vgpu_ok = true;
-                    break;
-                }
-            }
-        }
-#endif
-        if (vgpu_ok && m_vgpu.is_initialized()) {
-            if (m_fb_mapped && m_fb_mapped_bytes > 0u) {
-                mmu_unmap_wc(m_fb_mapped, m_fb_mapped_bytes);
-                m_fb_mapped = nullptr;
-                m_fb_mapped_bytes = 0u;
-            }
-            m_fb = m_vgpu.framebuffer_info();
-            m_vram_wc = m_vgpu.scanout_bytes();
-            m_has_fb = true;
-            keel::println("[KEEL-BARE] VirtIO-GPU: {}x{} dpi={} edid={} virgl={} virgl2={} capset_id={} capset_ver={} capset_bytes={}",
-                          m_vgpu.width(), m_vgpu.height(),
-                          m_fb.effective_dpi(),
-                          m_vgpu.has_edid() ? "yes" : "no",
-                          m_vgpu.has_virgl() ? "yes" : "no",
-                          m_vgpu.has_virgl2() ? "yes" : "no",
-                          m_vgpu.virgl_capset_id(),
-                          m_vgpu.virgl_capset_version(),
-                          m_vgpu.virgl_caps_bytes().size());
-        }
-    }
-
-    if (m_pci_ok && (cfg.init_input || cfg.init_network)) {
-        const u32 rt_cpu = (online_cpu_count() > 1u) ? (online_cpu_count() - 1u) : 0u;
-        for (usize idx = 0u; idx < kMaxXhciSlots; ++idx) {
-            const PcieDeviceInfo* dev = m_pci.find_by_class(0x0Cu, 0x03u, 0x30u, idx);
-            if (!dev) break;
-
-            XhciSlot& slot = m_xhci_slots[idx];
-            slot.vendor_id = dev->vendor_id;
-            slot.device_id = dev->device_id;
-            slot.bus.set_bus_id(as<u8>(idx));
-
-            keel::discard(slot.xhci.enable_irq(m_pci, *dev, rt_cpu));
-            if (slot.xhci.init_pci(phys_pages, m_pci, *dev).is_err()) {
-                slot.xhci.shutdown();
-                continue;
-            }
-            slot.active = true;
-            m_active_buses[m_active_bus_count++] = &slot.bus;
-            keel::discard(slot.bus.enumerate(phys_pages, slot.xhci));
-            if (cfg.init_input) {
-                attach_hid_devices_for_slot(slot);
-            }
-        }
-    }
-
+    // Mount /data before native GPU bring-up so optional firmware blobs (GuC, Mali CSF)
+    // can be loaded from /data/firmware/... during GPU initialization.
     if (cfg.mount_data_vfs) {
         BlockDevice* raw_blk = nullptr;
         if (m_pci_ok) {
@@ -360,6 +291,228 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
                         keel::discard(kernel_vfs().sync_all());
                     }
                 }
+            }
+        }
+    }
+
+    if (cfg.map_framebuffer && cfg.prefer_virtio_gpu) {
+        const u32 pref_w = vid_ov.has_resolution ? vid_ov.width : ((fb && fb->width >= 1024u) ? fb->width : 1280u);
+        const u32 pref_h = vid_ov.has_resolution ? vid_ov.height : ((fb && fb->height >= 600u) ? fb->height : 800u);
+        const bool force_pref = vid_ov.has_resolution;
+        bool vgpu_ok = false;
+        if (m_pci_ok) {
+            if (const PcieDeviceInfo* vgpu_pci = m_pci.find_by_vendor(kVirtioGpuPciVendorId, kVirtioGpuPciDeviceId)) {
+                const Error ve = m_vgpu.init_pci(phys_pages, m_pci, *vgpu_pci, pref_w, pref_h, force_pref, vid_ov.dpi);
+                vgpu_ok = ve.is_ok();
+                if (!vgpu_ok) {
+                    keel::println("[KEEL-BARE] VirtIO-GPU PCI init failed: code={}",
+                                  as<i32>(ve.code));
+                }
+            }
+        }
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+        if (!vgpu_ok) {
+            for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
+                if (m_vgpu.init_mmio(phys_pages, fdt.virtio_mmio_bases[i], pref_w, pref_h, force_pref, vid_ov.dpi).is_ok()) {
+                    vgpu_ok = true;
+                    break;
+                }
+            }
+        }
+#endif
+        if (vgpu_ok && m_vgpu.is_initialized()) {
+            if (m_fb_mapped && m_fb_mapped_bytes > 0u) {
+                mmu_unmap_wc(m_fb_mapped, m_fb_mapped_bytes);
+                m_fb_mapped = nullptr;
+                m_fb_mapped_bytes = 0u;
+            }
+            m_fb = m_vgpu.framebuffer_info();
+            m_vram_wc = m_vgpu.scanout_bytes();
+            m_has_fb = true;
+            m_active_display = &m_vgpu;
+            m_gpu_name.assign(m_vgpu.backend_name());
+            keel::println("[KEEL-BARE] VirtIO-GPU: {}x{} dpi={} edid={} virgl={} virgl2={} capset_id={} capset_ver={} capset_bytes={}",
+                          m_vgpu.width(), m_vgpu.height(),
+                          m_fb.effective_dpi(),
+                          m_vgpu.has_edid() ? "yes" : "no",
+                          m_vgpu.has_virgl() ? "yes" : "no",
+                          m_vgpu.has_virgl2() ? "yes" : "no",
+                          m_vgpu.virgl_capset_id(),
+                          m_vgpu.virgl_capset_version(),
+                          m_vgpu.virgl_caps_bytes().size());
+        }
+    }
+
+    if (!m_active_display && m_has_fb) {
+#if defined(__x86_64__)
+        if (cfg.map_framebuffer && m_pci_ok) {
+            for (usize i = 0u; i < m_pci.devices().size(); ++i) {
+                const PcieDeviceInfo& pd = m_pci.devices()[i];
+                if (pd.class_code != 0x03u) continue;
+                if (!classify_intel_gpu_pci_id(pd.vendor_id, pd.device_id).has_value()) continue;
+                auto ig = make_unique<IntelGpuDevice>();
+                if (!ig) break;
+                IntelGpuInitOptions opts{};
+                opts.pref_width = m_fb.width;
+                opts.pref_height = m_fb.height;
+                opts.pref_dpi = vid_ov.dpi;
+                opts.enable_3d = cfg.init_3d_gles3;
+                Array<u8> guc_fw{};
+                if (m_data_mounted && cfg.init_3d_gles3) {
+                    static constexpr StringRef kGucPaths[3] = {
+                        "/data/firmware/i915/adlp_guc_70.bin",
+                        "/data/firmware/i915/tgl_guc_70.bin",
+                        "/data/firmware/i915/guc.bin",
+                    };
+                    for (StringRef gp : kGucPaths) {
+                        auto fr = fs_read_file(gp);
+                        if (fr.is_ok() && !fr.value().empty()) {
+                            guc_fw = keel::move(fr.value());
+                            opts.guc_firmware_blob = ByteRef(guc_fw.data(), guc_fw.size());
+                            break;
+                        }
+                    }
+                }
+                if (ig->init_pci(phys_pages, m_pci, pd, opts).is_ok()) {
+                    m_intel_gpu = keel::move(ig);
+                    m_active_display = m_intel_gpu.get();
+                    m_fb = m_intel_gpu->display_fb_info();
+                    m_vram_wc = m_intel_gpu->display_scanout_bytes();
+                    m_gpu_name.assign(m_intel_gpu->backend_name());
+                    keel::println("[KEEL-BARE] Intel GPU: {} ({}x{}, pipe={}, 3d={}, guc_fb={})",
+                                  m_intel_gpu->backend_name(),
+                                  m_fb.width, m_fb.height,
+                                  m_intel_gpu->active_pipe(),
+                                  m_intel_gpu->has_3d_engine() ? "yes" : "no",
+                                  m_intel_gpu->guc_fallback_active() ? "yes" : "no");
+                    break;
+                }
+            }
+        }
+#endif
+    }
+
+    if (!m_active_display && m_has_fb) {
+#if defined(__x86_64__)
+        if (cfg.map_framebuffer && m_pci_ok) {
+            for (usize i = 0u; i < m_pci.devices().size(); ++i) {
+                const PcieDeviceInfo& pd = m_pci.devices()[i];
+                if (pd.class_code != 0x03u) continue;
+                if (!classify_amd_gpu_pci_id(pd.vendor_id, pd.device_id).has_value()) continue;
+                auto ag = make_unique<AmdDisplayDevice>();
+                if (!ag) break;
+                if (ag->init_pci(phys_pages, m_pci, pd, 2u).is_ok()) {
+                    m_amd_gpu = keel::move(ag);
+                    m_active_display = m_amd_gpu.get();
+                    m_fb = m_amd_gpu->display_fb_info();
+                    m_vram_wc = m_amd_gpu->display_scanout_bytes();
+                    m_gpu_name.assign(m_amd_gpu->backend_name());
+                    keel::println("[KEEL-BARE] AMD Display: {} ({}x{}, pipe={})",
+                                  m_amd_gpu->backend_name(),
+                                  m_fb.width, m_fb.height,
+                                  m_amd_gpu->active_pipe());
+                    break;
+                }
+            }
+        }
+#endif
+    }
+
+    if (!m_active_display && m_has_fb) {
+#if defined(__aarch64__)
+        if (cfg.map_framebuffer && fdt.bcm_hvs_base != 0u) {
+            if (fdt.bcm_mbox_base != 0u) {
+                auto mb = make_unique<VcMailbox>();
+                if (mb && mb->init_fdt(phys_pages, fdt).is_ok()) {
+                    keel::discard(mb->set_power_state(VcMailbox::kPowerDeviceV3d, true));
+                    keel::discard(mb->set_clock_rate(VcMailbox::kClockV3d,
+                                                     fdt.bcm_is_2712 ? 800000000u : 500000000u));
+                    m_rpi_mbox = keel::move(mb);
+                }
+            }
+            auto rpi = make_unique<RpiHvsDisplayDevice>();
+            if (rpi && rpi->init_fdt(phys_pages, fdt, m_fb.width, m_fb.height).is_ok()) {
+                m_rpi_hvs = keel::move(rpi);
+                m_active_display = m_rpi_hvs.get();
+                m_fb = m_rpi_hvs->display_fb_info();
+                m_vram_wc = m_rpi_hvs->display_scanout_bytes();
+                m_gpu_name.assign(m_rpi_hvs->backend_name());
+                if (cfg.init_3d_gles3 && fdt.bcm_v3d_hub_base != 0u) {
+                    auto vd = make_unique<V3dDevice>();
+                    if (vd && vd->init_fdt(phys_pages, fdt).is_ok()) {
+                        m_rpi_v3d = keel::move(vd);
+                    }
+                }
+                keel::println("[KEEL-BARE] RPi Display: {} ({}x{}, v3d={})",
+                              m_rpi_hvs->backend_name(), m_fb.width, m_fb.height,
+                              (m_rpi_v3d && m_rpi_v3d->is_initialized()) ? "yes" : "no");
+            }
+        }
+        if (!m_active_display && cfg.map_framebuffer && fdt.rk_vop2_base != 0u) {
+            auto rk = make_unique<RkVop2DisplayDevice>();
+            if (rk && rk->init_fdt(phys_pages, fdt, m_fb.width, m_fb.height).is_ok()) {
+                m_rk_vop2 = keel::move(rk);
+                m_active_display = m_rk_vop2.get();
+                m_fb = m_rk_vop2->display_fb_info();
+                m_vram_wc = m_rk_vop2->display_scanout_bytes();
+                m_gpu_name.assign(m_rk_vop2->backend_name());
+                if (cfg.init_3d_gles3 && fdt.mali_gpu_base != 0u) {
+                    Array<u8> csf_fw{};
+                    ByteRef csf_ref{};
+                    if (m_data_mounted && fdt.mali_is_valhall_csf) {
+                        auto fr = fs_read_file("/data/firmware/arm/mali/arch10.8/mali_csffw.bin");
+                        if (fr.is_ok() && !fr.value().empty()) {
+                            csf_fw = keel::move(fr.value());
+                            csf_ref = ByteRef(csf_fw.data(), csf_fw.size());
+                        }
+                    }
+                    auto md = make_unique<MaliDevice>();
+                    if (md && md->init_fdt(phys_pages, fdt, csf_ref).is_ok()) {
+                        m_mali_gpu = keel::move(md);
+                    }
+                }
+                keel::println("[KEEL-BARE] Rockchip Display: {} ({}x{}, mali_3d={}, csf_fb={})",
+                              m_rk_vop2->backend_name(), m_fb.width, m_fb.height,
+                              (m_mali_gpu && m_mali_gpu->has_3d_ready()) ? "yes" : "no",
+                              (m_mali_gpu && m_mali_gpu->csf_fallback_active()) ? "yes" : "no");
+            }
+        }
+#endif
+    }
+
+    if (!m_active_display && m_has_fb) {
+        m_gop_display = make_unique<UefiGopDisplayDriver>(m_fb, m_vram_wc);
+        if (m_gop_display) {
+            m_active_display = m_gop_display.get();
+            m_gpu_name.assign("uefi-gop");
+        }
+    }
+
+    if (cfg.init_3d_gles3) {
+        keel::discard(ensure_gles3_driver(1u));
+    }
+
+    if (m_pci_ok && (cfg.init_input || cfg.init_network)) {
+        const u32 rt_cpu = (online_cpu_count() > 1u) ? (online_cpu_count() - 1u) : 0u;
+        for (usize idx = 0u; idx < kMaxXhciSlots; ++idx) {
+            const PcieDeviceInfo* dev = m_pci.find_by_class(0x0Cu, 0x03u, 0x30u, idx);
+            if (!dev) break;
+
+            XhciSlot& slot = m_xhci_slots[idx];
+            slot.vendor_id = dev->vendor_id;
+            slot.device_id = dev->device_id;
+            slot.bus.set_bus_id(as<u8>(idx));
+
+            keel::discard(slot.xhci.enable_irq(m_pci, *dev, rt_cpu));
+            if (slot.xhci.init_pci(phys_pages, m_pci, *dev).is_err()) {
+                slot.xhci.shutdown();
+                continue;
+            }
+            slot.active = true;
+            m_active_buses[m_active_bus_count++] = &slot.bus;
+            keel::discard(slot.bus.enumerate(phys_pages, slot.xhci));
+            if (cfg.init_input) {
+                attach_hid_devices_for_slot(slot);
             }
         }
     }
@@ -480,6 +633,54 @@ void SystemSession::shutdown() noexcept {
     }
     m_active_bus_count = 0u;
 
+    if (m_mali_ctx) {
+        m_mali_ctx->shutdown();
+        m_mali_ctx.reset();
+    }
+    if (m_v3d_ctx) {
+        m_v3d_ctx->shutdown();
+        m_v3d_ctx.reset();
+    }
+    if (m_intel_ctx) {
+        m_intel_ctx->shutdown();
+        m_intel_ctx.reset();
+    }
+    if (m_virgl_ctx) {
+        m_virgl_ctx->shutdown();
+        m_virgl_ctx.reset();
+    }
+    m_active_gles3 = nullptr;
+    m_active_display = nullptr;
+    m_gop_display.reset();
+    if (m_mali_gpu) {
+        m_mali_gpu->shutdown();
+        m_mali_gpu.reset();
+    }
+    if (m_rk_vop2) {
+        m_rk_vop2->shutdown();
+        m_rk_vop2.reset();
+    }
+    if (m_rpi_v3d) {
+        m_rpi_v3d->shutdown();
+        m_rpi_v3d.reset();
+    }
+    if (m_rpi_hvs) {
+        m_rpi_hvs->shutdown();
+        m_rpi_hvs.reset();
+    }
+    if (m_rpi_mbox) {
+        m_rpi_mbox->shutdown();
+        m_rpi_mbox.reset();
+    }
+    if (m_amd_gpu) {
+        m_amd_gpu->shutdown();
+        m_amd_gpu.reset();
+    }
+    if (m_intel_gpu) {
+        m_intel_gpu->shutdown();
+        m_intel_gpu.reset();
+    }
+    m_gpu_name.clear();
     m_vgpu.shutdown();
     m_pci.reset();
     m_pci_ok = false;
@@ -563,16 +764,97 @@ usize SystemSession::poll_usb_pointers(MutArrayRef<UsbPointerEvent> out_events) 
     return written;
 }
 
+Error SystemSession::ensure_gles3_driver(u32 ctx_id) noexcept {
+    if (m_active_gles3 && m_active_gles3->gles_is_initialized()) {
+        return Error::ok();
+    }
+    if (!m_pages) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (m_vgpu.is_initialized() && m_vgpu.has_virgl()) {
+        if (!m_virgl_ctx) {
+            m_virgl_ctx = make_unique<VirglGlEs3Context>();
+            if (!m_virgl_ctx) {
+                return Error{ErrorCode::OutOfRange, 0};
+            }
+        }
+        const Error e = m_virgl_ctx->init(*m_pages, m_vgpu, ctx_id);
+        if (e.is_err()) {
+            m_virgl_ctx.reset();
+            return e;
+        }
+        m_active_gles3 = m_virgl_ctx.get();
+        return Error::ok();
+    }
+    if (m_intel_gpu && m_intel_gpu->is_initialized() && m_intel_gpu->has_3d_engine()) {
+        if (!m_intel_ctx) {
+            m_intel_ctx = make_unique<IntelGlEs3Context>();
+            if (!m_intel_ctx) {
+                return Error{ErrorCode::OutOfRange, 0};
+            }
+        }
+        const Error e = m_intel_ctx->init(*m_pages, *m_intel_gpu);
+        if (e.is_err()) {
+            m_intel_ctx.reset();
+            return e;
+        }
+        m_active_gles3 = m_intel_ctx.get();
+        return Error::ok();
+    }
+    if (m_rpi_v3d && m_rpi_v3d->is_initialized()) {
+        if (!m_v3d_ctx) {
+            m_v3d_ctx = make_unique<V3dGlEs3Context>();
+            if (!m_v3d_ctx) {
+                return Error{ErrorCode::OutOfRange, 0};
+            }
+        }
+        const Error e = m_v3d_ctx->init(*m_pages, *m_rpi_v3d, m_rpi_hvs.get());
+        if (e.is_err()) {
+            m_v3d_ctx.reset();
+            return e;
+        }
+        m_active_gles3 = m_v3d_ctx.get();
+        return Error::ok();
+    }
+    if (m_mali_gpu && m_mali_gpu->is_initialized() && m_mali_gpu->has_3d_ready()) {
+        if (!m_mali_ctx) {
+            m_mali_ctx = make_unique<MaliGlEs3Context>();
+            if (!m_mali_ctx) {
+                return Error{ErrorCode::OutOfRange, 0};
+            }
+        }
+        const Error e = m_mali_ctx->init(*m_pages, *m_mali_gpu, m_rk_vop2.get());
+        if (e.is_err()) {
+            m_mali_ctx.reset();
+            return e;
+        }
+        m_active_gles3 = m_mali_ctx.get();
+        return Error::ok();
+    }
+    return Error{ErrorCode::NotSupported, 0};
+}
+
+Error SystemSession::flip_display(bool wait_vsync) noexcept {
+    if (!m_initialized || !m_active_display) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const Error e = m_active_display->flip_scanout(m_active_display->back_scanout_index(), wait_vsync);
+    if (e.is_err()) return e;
+    m_fb = m_active_display->display_fb_info();
+    m_vram_wc = m_active_display->display_scanout_bytes();
+    return Error::ok();
+}
+
 bool SystemSession::poll_display_resize(bool defer_old_res_unref, u32& out_old_scanout_res_id) noexcept {
     out_old_scanout_res_id = 0u;
-    if (!m_initialized || !m_pages || !m_vgpu.is_initialized()) {
+    if (!m_initialized || !m_pages || !m_active_display) {
         return false;
     }
-    if (!m_vgpu.poll_display_resize(*m_pages, defer_old_res_unref, out_old_scanout_res_id)) {
+    if (!m_active_display->poll_resize(*m_pages, defer_old_res_unref, out_old_scanout_res_id)) {
         return false;
     }
-    m_fb = m_vgpu.framebuffer_info();
-    m_vram_wc = m_vgpu.scanout_bytes();
+    m_fb = m_active_display->display_fb_info();
+    m_vram_wc = m_active_display->display_scanout_bytes();
     return true;
 }
 

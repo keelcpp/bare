@@ -2,6 +2,7 @@
 
 #include "keel/array.h"
 #include "keel/bare/dma.h"
+#include "keel/bare/gpu_hal.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/virtio_gpu.h"
 #include "keel/core.h"
@@ -79,12 +80,12 @@ struct VirglTranslatedShader {
 /// Minimal freestanding OpenGL ES 3.0 state tracker backed by VirtIO-GPU VirGL (`SUBMIT_3D`).
 /// Exposes a dynamic OpenGL ES 3.0 procedure-address loader (`void* (*)(const char*)`)
 /// for freestanding GLES 3.0 clients.
-class VirglGlEs3Context {
+class VirglGlEs3Context final : public GlEs3Driver {
 public:
-    using ProcAddressFn = void* (*)(const char* proc_name);
+    using ProcAddressFn = GlEs3Driver::ProcAddressFn;
 
     VirglGlEs3Context() noexcept = default;
-    ~VirglGlEs3Context() noexcept;
+    ~VirglGlEs3Context() noexcept override;
 
     VirglGlEs3Context(const VirglGlEs3Context&) = delete;
     VirglGlEs3Context& operator=(const VirglGlEs3Context&) = delete;
@@ -107,6 +108,23 @@ public:
     void flush() noexcept;
     void swap_buffers() noexcept;
     [[nodiscard]] Error resize_fbo0(u32 old_scanout_res_id, u32 new_w, u32 new_h) noexcept;
+
+    // GlEs3Driver HAL overrides
+    [[nodiscard]] GpuBackendKind backend_kind() const noexcept override { return GpuBackendKind::VirtioGpu; }
+    [[nodiscard]] StringRef backend_name() const noexcept override { return "virgl-gles3"; }
+    [[nodiscard]] bool gles_is_initialized() const noexcept override { return m_initialized; }
+    void gles_make_current() noexcept override { make_current(); }
+    [[nodiscard]] void* resolve_proc(const char* proc_name) const noexcept override {
+        return get_proc_address(proc_name);
+    }
+    [[nodiscard]] ProcAddressFn gles_proc_address_fn() const noexcept override {
+        return &VirglGlEs3Context::get_proc_address;
+    }
+    void gles_flush() noexcept override { flush(); }
+    void gles_swap_buffers() noexcept override { swap_buffers(); }
+    [[nodiscard]] Error resize_default_framebuffer(u32 old_res_id, u32 new_w, u32 new_h) noexcept override {
+        return resize_fbo0(old_res_id, new_w, new_h);
+    }
 
     struct Impl;
 

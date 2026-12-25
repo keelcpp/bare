@@ -12,16 +12,23 @@
 #include "keel/string.h"
 
 #if defined(KEEL_FREESTANDING)
+#include "keel/bare/amd_display.h"
 #include "keel/bare/block_cache.h"
 #include "keel/bare/e1000.h"
+#include "keel/bare/gpu_hal.h"
+#include "keel/bare/intel_gpu.h"
 #include "keel/bare/nvme.h"
 #include "keel/bare/partition.h"
 #include "keel/bare/pcie.h"
+#include "keel/bare/rockchip_mali_gpu.h"
+#include "keel/bare/rpi_gpu.h"
+#include "keel/bare/virgl_gles3.h"
 #include "keel/bare/virtio_blk.h"
 #include "keel/bare/virtio_gpu.h"
 #include "keel/bare/virtio_net.h"
 #include "keel/bare/xhci.h"
 #include "keel/bare/usb_net.h"
+#include "keel/smart_ptr.h"
 #endif
 
 namespace keel::bare {
@@ -29,6 +36,7 @@ namespace keel::bare {
 struct SystemSessionConfig {
     bool map_framebuffer = true;
     bool prefer_virtio_gpu = true;
+    bool init_3d_gles3 = false;
     bool init_input = true;
     bool mount_data_vfs = true;
     bool format_blank_data_disk = true;
@@ -72,6 +80,13 @@ public:
     [[nodiscard]] bool has_virtio_gpu() const noexcept { return m_vgpu.is_initialized(); }
     [[nodiscard]] VirtioGpuDevice& virtio_gpu() noexcept { return m_vgpu; }
     [[nodiscard]] const VirtioGpuDevice& virtio_gpu() const noexcept { return m_vgpu; }
+    [[nodiscard]] DisplayDriver* display_driver() noexcept { return m_active_display; }
+    [[nodiscard]] const DisplayDriver* display_driver() const noexcept { return m_active_display; }
+    [[nodiscard]] GlEs3Driver* gles3_driver() noexcept { return m_active_gles3; }
+    [[nodiscard]] const GlEs3Driver* gles3_driver() const noexcept { return m_active_gles3; }
+    [[nodiscard]] Error ensure_gles3_driver(u32 ctx_id = 1u) noexcept;
+    [[nodiscard]] Error flip_display(bool wait_vsync = true) noexcept;
+    [[nodiscard]] StringRef active_gpu_name() const noexcept { return m_gpu_name.as_ref(); }
     [[nodiscard]] bool poll_display_resize(bool defer_old_res_unref, u32& out_old_scanout_res_id) noexcept;
 
     UsbSessionHotplugSummary poll_usb_hotplug() noexcept;
@@ -122,6 +137,21 @@ private:
     usize m_fb_mapped_bytes = 0u;
     MutByteRef m_vram_wc{};
     VirtioGpuDevice m_vgpu{};
+    UniquePtr<UefiGopDisplayDriver> m_gop_display{};
+    UniquePtr<VirglGlEs3Context> m_virgl_ctx{};
+    UniquePtr<IntelGpuDevice> m_intel_gpu{};
+    UniquePtr<IntelGlEs3Context> m_intel_ctx{};
+    UniquePtr<AmdDisplayDevice> m_amd_gpu{};
+    UniquePtr<VcMailbox> m_rpi_mbox{};
+    UniquePtr<RpiHvsDisplayDevice> m_rpi_hvs{};
+    UniquePtr<V3dDevice> m_rpi_v3d{};
+    UniquePtr<V3dGlEs3Context> m_v3d_ctx{};
+    UniquePtr<RkVop2DisplayDevice> m_rk_vop2{};
+    UniquePtr<MaliDevice> m_mali_gpu{};
+    UniquePtr<MaliGlEs3Context> m_mali_ctx{};
+    DisplayDriver* m_active_display = nullptr;
+    GlEs3Driver* m_active_gles3 = nullptr;
+    FixedString<48> m_gpu_name{};
 
     Ps2Keyboard m_ps2_kbd{};
 

@@ -5,6 +5,7 @@
 #include "keel/bare/cpu.h"
 #include "keel/bare/irq.h"
 #include "keel/bare/mmu.h"
+#include "keel/bare/mtrr.h"
 #include "keel/bare/sched.h"
 #include "keel/memory.h"
 #include "mmu_x86_64_init.h"
@@ -73,6 +74,7 @@ extern const u8 bare_x86_ap_tramp_end[];
 [[noreturn]] void bare_x86_64_ap_entry(X86ApMailbox* mbox) noexcept {
     mbox->started.store(1u, MemoryOrder::Release);
     x86_64_init_ap_efer_pat();
+    x86_64_apply_mtrr_ap();
     x86_64_init_cpu_gdt_tss(mbox->cpu_id, mbox->ist1_top, mbox->ist2_top);
     x86_64_load_idt();
     x86_64_init_syscall_msrs();

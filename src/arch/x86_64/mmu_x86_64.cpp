@@ -2,6 +2,7 @@
 #include "keel/bare/cpu.h"
 #include "keel/bare/framebuffer.h"
 #include "keel/bare/mmu.h"
+#include "keel/bare/mtrr.h"
 #include "keel/bare/smp.h"
 #include "keel/bare/spinlock.h"
 #include "keel/memory.h"
@@ -615,6 +616,9 @@ Error x86_64_init_mmu(PageBitmapAllocator& pages,
     );
 
     g_mmu_ready = true;
+    if (fb && fb->is_valid()) {
+        x86_64_init_mtrr_wc_bsp(fb->phys_base, as<u64>(fb->byte_size()));
+    }
     return Error::ok();
 }
 

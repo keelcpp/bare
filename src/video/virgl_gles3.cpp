@@ -67,7 +67,9 @@ constexpr u32 kFmtR32G32Float = 29u;
 constexpr u32 kFmtR32G32B32Float = 30u;
 constexpr u32 kFmtR32G32B32A32Float = 31u;
 constexpr u32 kFmtR8Unorm = 64u;
+constexpr u32 kFmtR8G8Unorm = 65u;
 constexpr u32 kFmtR8G8B8A8Unorm = 67u;
+constexpr u32 kFmtR16G16B16A16Float = 94u;
 constexpr u32 kFmtR8G8B8A8Uint = 138u;
 
 constexpr u32 kPipeSwizzleIdentity = 0u | (1u << 3) | (2u << 6) | (3u << 9); // R,G,B,A
@@ -168,7 +170,12 @@ constexpr u32 kGlLinear = 0x2601u;
 constexpr u32 kGlLinearMipmapLinear = 0x2703u;
 constexpr u32 kGlClampToEdge = 0x812Fu;
 constexpr u32 kGlR8 = 0x8229u;
+constexpr u32 kGlRg8 = 0x822Bu;
+constexpr u32 kGlRgb8 = 0x8051u;
+constexpr u32 kGlR32f = 0x822Eu;
+constexpr u32 kGlRgba16f = 0x881Au;
 constexpr u32 kGlRgba32f = 0x8814u;
+constexpr u32 kGlFormatRgb = 0x1907u;
 constexpr u32 kGlArrayBuffer = 0x8892u;
 constexpr u32 kGlElementArrayBuffer = 0x8893u;
 constexpr u32 kGlFragmentShader = 0x8B30u;
@@ -1989,7 +1996,7 @@ void gl_TexParameteri(u32, u32 pname, i32 param) {
     else if (pname == kGlTextureWrapT) t->wrap_t = as<u32>(param);
 }
 
-void gl_TexImage2D(u32, i32 level, i32 internalfmt, i32 w, i32 h, i32, u32, u32, const void* pixels) {
+void gl_TexImage2D(u32, i32 level, i32 internalfmt, i32 w, i32 h, i32, u32 format, u32, const void* pixels) {
     auto* s = cur_impl();
     if (!s || w <= 0 || h <= 0 || level < 0) return;
     TextureObj* t = s->textures.get(s->bound_tex[s->cur_tex_unit]);
@@ -1998,11 +2005,28 @@ void gl_TexImage2D(u32, i32 level, i32 internalfmt, i32 w, i32 h, i32, u32, u32,
     u32 fmt = kFmtR8G8B8A8Unorm;
     u32 bpp = 4u;
     u32 bind = kPipeBindSamplerView | kPipeBindRenderTarget;
-    if (as<u32>(internalfmt) == kGlR8) {
+    const u32 ifmt = as<u32>(internalfmt);
+    if (ifmt == kGlR8) {
         fmt = kFmtR8Unorm;
         bpp = 1u;
         bind = kPipeBindSamplerView;
-    } else if (as<u32>(internalfmt) == kGlRgba32f) {
+    } else if (ifmt == kGlRg8) {
+        fmt = kFmtR8G8Unorm;
+        bpp = 2u;
+        bind = kPipeBindSamplerView;
+    } else if (ifmt == kGlRgb8) {
+        fmt = kFmtR8G8B8A8Unorm;
+        bpp = 4u;
+        bind = kPipeBindSamplerView | kPipeBindRenderTarget;
+    } else if (ifmt == kGlR32f) {
+        fmt = kFmtR32Float;
+        bpp = 4u;
+        bind = kPipeBindSamplerView;
+    } else if (ifmt == kGlRgba16f) {
+        fmt = kFmtR16G16B16A16Float;
+        bpp = 8u;
+        bind = kPipeBindSamplerView | kPipeBindRenderTarget;
+    } else if (ifmt == kGlRgba32f) {
         fmt = kFmtR32G32B32A32Float;
         bpp = 16u;
         bind = kPipeBindSamplerView;
@@ -2026,6 +2050,29 @@ void gl_TexImage2D(u32, i32 level, i32 internalfmt, i32 w, i32 h, i32, u32, u32,
         }
     }
     if (pixels && t->res_id != 0u && as<u32>(level) <= t->last_level) {
+        if (format == kGlFormatRgb && fmt == kFmtR8G8B8A8Unorm) {
+            const u32 src_raw = as<u32>(w) * 3u;
+            const u32 src_stride = (src_raw + (s->unpack_align - 1u)) & ~(s->unpack_align - 1u);
+            const u32 dst_stride = as<u32>(w) * 4u;
+            Array<u8> expanded{};
+            expanded.resize(as<usize>(dst_stride) * as<usize>(h), u8{0});
+            if (!expanded.empty()) {
+                const auto* src = static_cast<const u8*>(pixels);
+                for (i32 row = 0; row < h; ++row) {
+                    const u8* srow = src + as<usize>(row) * as<usize>(src_stride);
+                    u8* drow = expanded.data() + as<usize>(row) * as<usize>(dst_stride);
+                    for (i32 col = 0; col < w; ++col) {
+                        drow[col * 4 + 0] = srow[col * 3 + 0];
+                        drow[col * 4 + 1] = srow[col * 3 + 1];
+                        drow[col * 4 + 2] = srow[col * 3 + 2];
+                        drow[col * 4 + 3] = 255u;
+                    }
+                }
+                s->upload_bytes_3d(t->res_id, as<u32>(level), 0u, 0u, as<u32>(w), as<u32>(h),
+                                   expanded.data(), expanded.size(), dst_stride, dst_stride);
+            }
+            return;
+        }
         const u32 raw_row = as<u32>(w) * bpp;
         const u32 stride = (raw_row + (s->unpack_align - 1u)) & ~(s->unpack_align - 1u);
         s->upload_bytes_3d(t->res_id, as<u32>(level), 0u, 0u, as<u32>(w), as<u32>(h),
@@ -2033,11 +2080,34 @@ void gl_TexImage2D(u32, i32 level, i32 internalfmt, i32 w, i32 h, i32, u32, u32,
     }
 }
 
-void gl_TexSubImage2D(u32, i32 level, i32 xoff, i32 yoff, i32 w, i32 h, u32, u32, const void* pixels) {
+void gl_TexSubImage2D(u32, i32 level, i32 xoff, i32 yoff, i32 w, i32 h, u32 format, u32, const void* pixels) {
     auto* s = cur_impl();
     if (!s || !pixels || w <= 0 || h <= 0 || level < 0) return;
     TextureObj* t = s->textures.get(s->bound_tex[s->cur_tex_unit]);
     if (!t || t->res_id == 0u || as<u32>(level) > t->last_level) return;
+    if (format == kGlFormatRgb && t->virgl_fmt == kFmtR8G8B8A8Unorm) {
+        const u32 src_raw = as<u32>(w) * 3u;
+        const u32 src_stride = (src_raw + (s->unpack_align - 1u)) & ~(s->unpack_align - 1u);
+        const u32 dst_stride = as<u32>(w) * 4u;
+        Array<u8> expanded{};
+        expanded.resize(as<usize>(dst_stride) * as<usize>(h), u8{0});
+        if (!expanded.empty()) {
+            const auto* src = static_cast<const u8*>(pixels);
+            for (i32 row = 0; row < h; ++row) {
+                const u8* srow = src + as<usize>(row) * as<usize>(src_stride);
+                u8* drow = expanded.data() + as<usize>(row) * as<usize>(dst_stride);
+                for (i32 col = 0; col < w; ++col) {
+                    drow[col * 4 + 0] = srow[col * 3 + 0];
+                    drow[col * 4 + 1] = srow[col * 3 + 1];
+                    drow[col * 4 + 2] = srow[col * 3 + 2];
+                    drow[col * 4 + 3] = 255u;
+                }
+            }
+            s->upload_bytes_3d(t->res_id, as<u32>(level), as<u32>(xoff), as<u32>(yoff), as<u32>(w), as<u32>(h),
+                               expanded.data(), expanded.size(), dst_stride, dst_stride);
+        }
+        return;
+    }
     const u32 raw_row = as<u32>(w) * t->bytes_per_px;
     const u32 stride = (raw_row + (s->unpack_align - 1u)) & ~(s->unpack_align - 1u);
     s->upload_bytes_3d(t->res_id, as<u32>(level), as<u32>(xoff), as<u32>(yoff), as<u32>(w), as<u32>(h),

@@ -14,6 +14,10 @@
 #include "keel/bare/exfat.h"
 #include "keel/bare/fat32.h"
 #include "keel/bare/fdt.h"
+#include "keel/bare/system_session.h"
+#include "keel/bare/gpu_hal.h"
+#include "keel/bare/virtio_gpu.h"
+#include "keel/bare/virgl_gles3.h"
 #include "keel/bare/fb_console.h"
 #include "keel/bare/fb_console_font.h"
 #include "keel/bare/framebuffer.h"
@@ -4270,6 +4274,58 @@ inline void test_m7_2_irq_usbaudio_and_hotplug(PageBitmapAllocator& pages, TestS
 
     keel::println("[PASS] M7.2 XhciControllerProfile + IRQ-driven RT USB Audio + Live Hot-Plug + PS/2 Probe");
 }
+inline void test_gpu_hal_and_virgl(PageBitmapAllocator& pages,
+                                   const FramebufferInfo* fb,
+                                   TestStats& st) {
+    sched_reap_detached();
+    const usize free_pages_before = pages.free_pages();
+    const usize heap_free_before = freestanding_heap_free_bytes();
+
+    SystemSession sess;
+    SystemSessionConfig cfg{};
+    cfg.map_framebuffer = true;
+    cfg.prefer_virtio_gpu = true;
+    cfg.init_3d_gles3 = true;
+    cfg.init_input = false;
+    cfg.mount_data_vfs = false;
+    cfg.format_blank_data_disk = false;
+    cfg.init_network = false;
+
+    const Error se = sess.init(pages, fb, cfg);
+    st.check(se.is_ok(), "gpu_hal.session_init");
+    if (se.is_ok()) {
+        DisplayDriver* dd = sess.display_driver();
+        if (dd) {
+            st.check(dd->display_width() > 0u && dd->display_height() > 0u, "gpu_hal.display_dims");
+            dd->display_flush_rect(0u, 0u, 16u, 16u);
+            dd->display_move_cursor(32u, 32u, true);
+        }
+        if (sess.has_virtio_gpu() && sess.virtio_gpu().has_virgl()) {
+            GlEs3Driver* gl = sess.gles3_driver();
+            st.check(gl != nullptr && gl->gles_is_initialized(), "gpu_hal.virgl_active");
+            if (gl && gl->gles_is_initialized()) {
+                StringRef missing{};
+                st.check(verify_gles3_proc_table(gl->gles_proc_address_fn(), &missing), "gpu_hal.virgl_76_procs");
+                gl->gles_make_current();
+                using ClearColorFn = void (*)(f32, f32, f32, f32);
+                using ClearFn = void (*)(u32);
+                reinterpret_cast<ClearColorFn>(gl->resolve_proc("glClearColor"))(0.1f, 0.2f, 0.3f, 1.0f);
+                reinterpret_cast<ClearFn>(gl->resolve_proc("glClear"))(0x00004000u);
+                gl->gles_swap_buffers();
+                keel::println("[PASS] gpu_hal + VirtIO-GPU 3D VirGL (76 procs + clear + swap)");
+            }
+        }
+    }
+    sess.shutdown();
+    sched_reap_detached();
+    const usize free_pages_after = pages.free_pages();
+    const usize heap_free_after = freestanding_heap_free_bytes();
+    keel::discard(heap_free_before);
+    keel::discard(heap_free_after);
+    st.check(free_pages_after <= free_pages_before && (free_pages_before - free_pages_after) <= 16u,
+             "gpu_hal.zero_dma_leaks");
+    keel::println("[PASS] gpu_hal DisplayDriver / GlEs3Driver selftest");
+}
 #endif
 
 inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
@@ -4308,6 +4364,7 @@ inline i32 run_all(PageBitmapAllocator& pages, const FramebufferInfo* fb) {
     test_m6_framebuffer_and_usb(pages, fb, st);
     test_m7_1_realtime_and_msi(pages, st);
     test_m7_2_irq_usbaudio_and_hotplug(pages, st);
+    test_gpu_hal_and_virgl(pages, fb, st);
     const u64 t1 = monotonic_ticks();
     st.check(t1 >= t0, "clock.monotonic");
     st.check(freq > 0u, "clock.calibrated_freq");

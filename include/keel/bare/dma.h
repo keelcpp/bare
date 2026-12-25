@@ -55,7 +55,6 @@ inline void dma_mb() noexcept {
 #endif
 }
 
-#if defined(KEEL_FREESTANDING)
 // Move-only RAII owner for physically contiguous, zero-initialized DMA pages backed by PageBitmapAllocator.
 class DmaBuffer {
 public:
@@ -115,6 +114,5 @@ private:
     u8* m_virt = nullptr;
     usize m_pages = 0u;
 };
-#endif
 
 } // namespace keel::bare
