@@ -235,16 +235,19 @@ Error RkVop2DisplayDevice::wait_vblank() noexcept {
 }
 
 Error RkVop2DisplayDevice::flip_scanout(u32 buffer_index, bool wait_vsync) noexcept {
-    if (!m_initialized || !m_vop2 || buffer_index >= m_scanout_count) return Error{ErrorCode::InvalidArgument, 0};
-    const u64 pa = m_scanout_dma[buffer_index].phys();
-    m_vop2->write32(kEsmart0Base + kEsmartRegion0YrgbMst, as<u32>(pa & 0xFFFFFFFFULL));
-    m_vop2->write32(kVop2RegCfgDone, vop2_cfg_done_mask(m_vp));
-    ++m_cfg_done_commits;
+    {
+        LockGuard<Mutex> lk(m_display_mu);
+        if (!m_initialized || !m_vop2 || buffer_index >= m_scanout_count) return Error{ErrorCode::InvalidArgument, 0};
+        const u64 pa = m_scanout_dma[buffer_index].phys();
+        m_vop2->write32(kEsmart0Base + kEsmartRegion0YrgbMst, as<u32>(pa & 0xFFFFFFFFULL));
+        m_vop2->write32(kVop2RegCfgDone, vop2_cfg_done_mask(m_vp));
+        ++m_cfg_done_commits;
+        m_active_buf = buffer_index;
+        m_fb.phys_base = pa;
+    }
     if (wait_vsync) {
         keel::discard(wait_vblank());
     }
-    m_active_buf = buffer_index;
-    m_fb.phys_base = pa;
     return Error::ok();
 }
 
@@ -263,6 +266,7 @@ Error RkVop2DisplayDevice::present_flip(u64 fb_phys, u32) noexcept {
 }
 
 void RkVop2DisplayDevice::display_flush_rect(u32 x, u32 y, u32 w, u32 h) noexcept {
+    LockGuard<Mutex> lk(m_display_mu);
     if (!m_initialized || m_scanout_count == 0u || w == 0u || h == 0u) return;
     if (m_scanout_count >= 2u) {
         const u32 back = back_scanout_index();
@@ -288,6 +292,7 @@ void RkVop2DisplayDevice::display_set_cursor_image(const u32* bgra64x64,
                                                    u32 x,
                                                    u32 y,
                                                    bool visible) noexcept {
+    LockGuard<Mutex> lk(m_display_mu);
     if (!m_initialized || !m_vop2 || !m_cursor_dma.is_valid()) return;
     if (bgra64x64) {
         mem_copy(m_cursor_dma.virt(), bgra64x64, as<usize>(kCursorSize) * as<usize>(kCursorSize) * 4u);
@@ -309,7 +314,8 @@ void RkVop2DisplayDevice::display_set_cursor_image(const u32* bgra64x64,
 }
 
 void RkVop2DisplayDevice::display_move_cursor(u32 x, u32 y, bool visible) noexcept {
-    if (!m_initialized || !m_vop2) return;
+    LockGuard<Mutex> lk(m_display_mu);
+    if (!m_initialized || !m_vop2 || !m_cursor_dma.is_valid()) return;
     const u32 sx = (x > m_cursor_hot_x) ? (x - m_cursor_hot_x) : 0u;
     const u32 sy = (y > m_cursor_hot_y) ? (y - m_cursor_hot_y) : 0u;
     m_vop2->write32(kEsmart1Base + kEsmartRegion0DspSt, ((sy & 0xFFFFu) << 16u) | (sx & 0xFFFFu));

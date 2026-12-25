@@ -137,6 +137,12 @@ public:
     [[nodiscard]] virtual ProcAddressFn gles_proc_address_fn() const noexcept = 0;
     virtual void gles_flush() noexcept = 0;
     virtual void gles_swap_buffers() noexcept = 0;
+    virtual void gles_set_vsync(bool enabled) noexcept {
+        keel::discard(enabled);
+    }
+    [[nodiscard]] virtual Error gles_readback_scanout() noexcept {
+        return Error::ok();
+    }
     [[nodiscard]] virtual Error resize_default_framebuffer(u32 old_res_id, u32 new_w, u32 new_h) noexcept = 0;
 };
 

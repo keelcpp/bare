@@ -29,6 +29,7 @@ constexpr u32 kBcm2711BusAlias = 0xC0000000u; // uncached VideoCore bus alias
 } // namespace
 
 u32 RpiHvsDisplayDevice::dlist_word_at(usize word_idx) const noexcept {
+    LockGuard<Mutex> lk(m_display_mu);
     if (!m_hvs) return 0u;
     return m_hvs->read32(dlist_mem_base(m_is_2712) + word_idx * sizeof(u32));
 }
@@ -221,6 +222,8 @@ Error RpiHvsDisplayDevice::flip_scanout(u32 buffer_index, bool wait_vsync) noexc
     if (wait_vsync) {
         keel::discard(wait_vblank());
     }
+    LockGuard<Mutex> lk(m_display_mu);
+    if (!m_initialized || buffer_index >= m_scanout_count) return Error{ErrorCode::InvalidArgument, 0};
     rebuild_and_commit_dlist(buffer_index, m_cursor_visible, m_cursor_x, m_cursor_y);
     m_active_buf = buffer_index;
     m_fb.phys_base = m_scanout_dma[m_active_buf].phys();
@@ -242,6 +245,7 @@ Error RpiHvsDisplayDevice::present_flip(u64 fb_phys, u32) noexcept {
 }
 
 void RpiHvsDisplayDevice::display_flush_rect(u32 x, u32 y, u32 w, u32 h) noexcept {
+    LockGuard<Mutex> lk(m_display_mu);
     if (!m_initialized || m_scanout_count == 0u || w == 0u || h == 0u) return;
     if (m_scanout_count >= 2u) {
         const u32 back = back_scanout_index();
@@ -267,6 +271,7 @@ void RpiHvsDisplayDevice::display_set_cursor_image(const u32* bgra64x64,
                                                    u32 x,
                                                    u32 y,
                                                    bool visible) noexcept {
+    LockGuard<Mutex> lk(m_display_mu);
     if (!m_initialized || !m_cursor_dma.is_valid()) return;
     if (bgra64x64) {
         mem_copy(m_cursor_dma.virt(), bgra64x64, as<usize>(kCursorSize) * as<usize>(kCursorSize) * 4u);
@@ -281,7 +286,8 @@ void RpiHvsDisplayDevice::display_set_cursor_image(const u32* bgra64x64,
 }
 
 void RpiHvsDisplayDevice::display_move_cursor(u32 x, u32 y, bool visible) noexcept {
-    if (!m_initialized) return;
+    LockGuard<Mutex> lk(m_display_mu);
+    if (!m_initialized || !m_cursor_dma.is_valid()) return;
     m_cursor_x = x;
     m_cursor_y = y;
     m_cursor_visible = visible;

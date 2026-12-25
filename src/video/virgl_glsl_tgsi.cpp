@@ -124,11 +124,24 @@ public:
         const usize n_vregs = m_ir.vreg_types.size();
         Array<u32> def_count;
         def_count.resize(n_vregs, 0u);
+        m_vreg_comps.resize(n_vregs, 1u);
         m_ops.resize(n_vregs, TgsiOperand{});
         m_mapped.resize(n_vregs, false);
+        for (usize v = 0u; v < n_vregs; ++v) {
+            const u8 tc = m_ir.vreg_types[v].comps;
+            m_vreg_comps[v] = (tc >= 1u && tc <= 4u) ? tc : u8{1u};
+        }
         for (const auto& in : m_ir.insts) {
             if (in.dst != kGpuIrNoReg && as<usize>(in.dst) < n_vregs) {
                 ++def_count[in.dst];
+                u8 wm_c = 1u;
+                if ((in.write_mask & 0x8u) != 0u) wm_c = 4u;
+                else if ((in.write_mask & 0x4u) != 0u) wm_c = 3u;
+                else if ((in.write_mask & 0x2u) != 0u) wm_c = 2u;
+                if (wm_c > m_vreg_comps[in.dst]) m_vreg_comps[in.dst] = wm_c;
+                if (in.type.comps <= 4u && in.type.comps > m_vreg_comps[in.dst]) {
+                    m_vreg_comps[in.dst] = in.type.comps;
+                }
             }
         }
 
@@ -226,6 +239,7 @@ private:
     const GpuIrModule& m_ir;
     String m_body{};
     Array<TgsiImmEntry> m_imms{};
+    Array<u8> m_vreg_comps{};
     Array<TgsiOperand> m_ops{};
     Array<bool> m_mapped{};
     u32 m_next_temp = 0u;
@@ -281,9 +295,15 @@ private:
     }
 
     [[nodiscard]] TgsiOperand get_or_alloc_temp(u32 vreg, u8 comps) noexcept {
+        u8 c = (comps >= 1u && comps <= 4u) ? comps : u8{1u};
+        if (vreg != kGpuIrNoReg && as<usize>(vreg) < m_vreg_comps.size() && m_vreg_comps[vreg] > c) {
+            c = m_vreg_comps[vreg];
+        }
         if (!m_mapped[vreg]) {
-            m_ops[vreg] = TgsiOperand{TgsiRegFile::Temp, alloc_temp(), (comps >= 1u && comps <= 4u) ? comps : u8{1u}, {0u, 1u, 2u, 3u}};
+            m_ops[vreg] = TgsiOperand{TgsiRegFile::Temp, alloc_temp(), c, {0u, 1u, 2u, 3u}};
             m_mapped[vreg] = true;
+        } else if (c > m_ops[vreg].comps) {
+            m_ops[vreg].comps = c;
         }
         return m_ops[vreg];
     }
@@ -364,7 +384,8 @@ private:
         if (in.op == GpuIrOp::ImmFloat || in.op == GpuIrOp::ImmInt ||
             in.op == GpuIrOp::ImmUInt || in.op == GpuIrOp::ImmBool) {
             const TgsiOperand im = (in.op == GpuIrOp::ImmFloat) ? make_imm_f(in.imm_f) : make_imm_i(in.imm_i);
-            if (in.dst != kGpuIrNoReg && def_count[in.dst] == 1u && !m_mapped[in.dst]) {
+            if (in.dst != kGpuIrNoReg && def_count[in.dst] == 1u && !m_mapped[in.dst] &&
+                in.write_mask == 1u && m_vreg_comps[in.dst] == 1u) {
                 m_ops[in.dst] = im;
                 m_mapped[in.dst] = true;
                 return;

@@ -834,6 +834,33 @@ Error SystemSession::ensure_gles3_driver(u32 ctx_id) noexcept {
     return Error{ErrorCode::NotSupported, 0};
 }
 
+void SystemSession::release_gles3_driver() noexcept {
+    if (m_virgl_ctx) {
+        m_virgl_ctx->shutdown();
+        m_virgl_ctx.reset();
+    }
+    if (m_intel_ctx) {
+        m_intel_ctx->shutdown();
+        m_intel_ctx.reset();
+    }
+    if (m_v3d_ctx) {
+        m_v3d_ctx->shutdown();
+        m_v3d_ctx.reset();
+    }
+    if (m_mali_ctx) {
+        m_mali_ctx->shutdown();
+        m_mali_ctx.reset();
+    }
+    m_active_gles3 = nullptr;
+}
+
+ByteRef SystemSession::active_scanout_bytes() const noexcept {
+    if (m_active_display != nullptr) {
+        return m_active_display->scanout_bytes(m_active_display->active_scanout_index());
+    }
+    return ByteRef(m_vram_wc.data(), m_vram_wc.size());
+}
+
 Error SystemSession::flip_display(bool wait_vsync) noexcept {
     if (!m_initialized || !m_active_display) {
         return Error{ErrorCode::InvalidArgument, 0};

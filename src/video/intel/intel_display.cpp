@@ -541,18 +541,21 @@ Error IntelGpuDevice::wait_vblank() noexcept {
 }
 
 Error IntelGpuDevice::flip_scanout(u32 buffer_index, bool wait_vsync) noexcept {
-    if (!m_initialized || !m_mmio || buffer_index >= m_scanout_count) {
-        return Error{ErrorCode::InvalidArgument, 0};
+    {
+        LockGuard<Mutex> lk(m_display_mu);
+        if (!m_initialized || !m_mmio || buffer_index >= m_scanout_count) {
+            return Error{ErrorCode::InvalidArgument, 0};
+        }
+        const u32 stride_reg = m_fb.pitch_bytes / 64u;
+        const usize p_off = as<usize>(m_pipe) * kPipeStride;
+        m_mmio->write32(kPlaneStride1Base + p_off, stride_reg);
+        m_mmio->write32(kPlaneSurf1Base + p_off, as<u32>(m_scanout_ggtt[buffer_index] & ~0xFFFULL));
+        m_active_buf = buffer_index;
+        m_fb.phys_base = m_scanout_dma[m_active_buf].phys();
     }
-    const u32 stride_reg = m_fb.pitch_bytes / 64u;
-    const usize p_off = as<usize>(m_pipe) * kPipeStride;
-    m_mmio->write32(kPlaneStride1Base + p_off, stride_reg);
-    m_mmio->write32(kPlaneSurf1Base + p_off, as<u32>(m_scanout_ggtt[buffer_index] & ~0xFFFULL));
     if (wait_vsync) {
         keel::discard(wait_vblank());
     }
-    m_active_buf = buffer_index;
-    m_fb.phys_base = m_scanout_dma[m_active_buf].phys();
     return Error::ok();
 }
 
@@ -574,6 +577,7 @@ Error IntelGpuDevice::present_flip(u64 fb_phys, u32 pitch_bytes) noexcept {
 }
 
 void IntelGpuDevice::display_flush_rect(u32 x, u32 y, u32 w, u32 h) noexcept {
+    LockGuard<Mutex> lk(m_display_mu);
     if (!m_initialized || m_scanout_count == 0u || w == 0u || h == 0u) return;
     if (m_scanout_count >= 2u) {
         const u32 back = back_scanout_index();
@@ -599,6 +603,7 @@ void IntelGpuDevice::display_set_cursor_image(const u32* bgra64x64,
                                               u32 x,
                                               u32 y,
                                               bool visible) noexcept {
+    LockGuard<Mutex> lk(m_display_mu);
     if (!m_initialized || !m_mmio || !m_cursor_dma.is_valid()) return;
     if (bgra64x64) {
         mem_copy(m_cursor_dma.virt(), bgra64x64, as<usize>(kCursorSize) * as<usize>(kCursorSize) * 4u);
@@ -613,6 +618,7 @@ void IntelGpuDevice::display_set_cursor_image(const u32* bgra64x64,
 }
 
 void IntelGpuDevice::display_move_cursor(u32 x, u32 y, bool visible) noexcept {
+    LockGuard<Mutex> lk(m_display_mu);
     if (!m_initialized || !m_mmio || !m_cursor_dma.is_valid()) return;
     const usize p_off = as<usize>(m_pipe) * kPipeStride;
     m_mmio->write32(kCurPosBase + p_off, encode_cursor_pos_reg(as<i32>(x) - m_cursor_hot_x, as<i32>(y) - m_cursor_hot_y));

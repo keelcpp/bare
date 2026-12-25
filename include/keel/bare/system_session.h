@@ -85,6 +85,8 @@ public:
     [[nodiscard]] GlEs3Driver* gles3_driver() noexcept { return m_active_gles3; }
     [[nodiscard]] const GlEs3Driver* gles3_driver() const noexcept { return m_active_gles3; }
     [[nodiscard]] Error ensure_gles3_driver(u32 ctx_id = 1u) noexcept;
+    void release_gles3_driver() noexcept;
+    [[nodiscard]] ByteRef active_scanout_bytes() const noexcept;
     [[nodiscard]] Error flip_display(bool wait_vsync = true) noexcept;
     [[nodiscard]] StringRef active_gpu_name() const noexcept { return m_gpu_name.as_ref(); }
     [[nodiscard]] bool poll_display_resize(bool defer_old_res_unref, u32& out_old_scanout_res_id) noexcept;

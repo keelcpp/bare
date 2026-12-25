@@ -684,7 +684,7 @@ V3dGlEs3Context* V3dGlEs3Context::current() noexcept { return g_v3d_cur_ctx; }
 void V3dGlEs3Context::gles_flush() noexcept {}
 void V3dGlEs3Context::gles_swap_buffers() noexcept {
     if (m_impl && m_impl->display && m_impl->display->is_initialized()) {
-        keel::discard(m_impl->display->flip_scanout(m_impl->display->back_scanout_index(), true));
+        keel::discard(m_impl->display->flip_scanout(m_impl->display->back_scanout_index(), m_vsync));
     }
 }
 Error V3dGlEs3Context::resize_default_framebuffer(u32, u32 new_w, u32 new_h) noexcept {

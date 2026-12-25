@@ -1242,6 +1242,14 @@ void VirglGlEs3Context::swap_buffers() noexcept {
     ++m_impl->frame_serial;
 }
 
+Error VirglGlEs3Context::gles_readback_scanout() noexcept {
+    if (!m_initialized || !m_impl || !m_impl->gpu) {
+        return Error{ErrorCode::NotSupported, 0};
+    }
+    m_impl->flush();
+    return m_impl->gpu->readback_scanout_to_dma(m_ctx_id);
+}
+
 Error VirglGlEs3Context::resize_fbo0(u32 old_scanout_res_id, u32 new_w, u32 new_h) noexcept {
     if (!m_initialized || !m_impl || !m_impl->gpu || new_w == 0u || new_h == 0u) {
         return Error{ErrorCode::InvalidArgument, 0};
@@ -2411,6 +2419,9 @@ VirglGlEs3Context* VirglGlEs3Context::current() noexcept { return nullptr; }
 void* VirglGlEs3Context::get_proc_address(const char*) noexcept { return nullptr; }
 void VirglGlEs3Context::flush() noexcept {}
 void VirglGlEs3Context::swap_buffers() noexcept {}
+Error VirglGlEs3Context::gles_readback_scanout() noexcept {
+    return Error{ErrorCode::NotSupported, 0};
+}
 Error VirglGlEs3Context::resize_fbo0(u32, u32, u32) noexcept {
     return Error{ErrorCode::NotSupported, 0};
 }

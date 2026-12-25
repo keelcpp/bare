@@ -394,32 +394,36 @@ Error AmdDisplayDevice::wait_vblank() noexcept {
 }
 
 Error AmdDisplayDevice::flip_scanout(u32 buffer_index, bool wait_vsync) noexcept {
-    if (!m_initialized || !m_mmio || buffer_index >= m_scanout_count) {
-        return Error{ErrorCode::InvalidArgument, 0};
-    }
-    const u64 gpu_addr = m_scanout_gpu_addr[buffer_index];
+    {
+        LockGuard<Mutex> lk(m_display_mu);
+        if (!m_initialized || !m_mmio || buffer_index >= m_scanout_count) {
+            return Error{ErrorCode::InvalidArgument, 0};
+        }
+        const u64 gpu_addr = m_scanout_gpu_addr[buffer_index];
 
-    if (is_dcn()) {
-        const usize hb = as<usize>(m_dcn_base) + as<usize>(m_pipe) * kDcnHubpStride;
-        const usize ob = as<usize>(m_dcn_base) + kDcnOtgBaseRel + as<usize>(m_pipe) * kDcnOtgStride;
-        m_mmio->write32(ob + kDcnOtgLock, 1u);
-        m_mmio->write32(hb + kDcnTilingConfig, 0u); // SW_LINEAR
-        m_mmio->write32(hb + kDcnSurfAddrHi, as<u32>(gpu_addr >> 32));
-        m_mmio->write32(hb + kDcnSurfAddrLo, as<u32>(gpu_addr & 0xFFFFFFFFULL));
-        m_mmio->write32(ob + kDcnOtgLock, 0u);
-    } else {
-        const usize pb = as<usize>(m_pipe) * kDcePipeStride;
-        m_mmio->write32(pb + kDceGrphUpdateLock, 1u << 16);
-        m_mmio->write32(pb + kDceGrphSurfHi, as<u32>(gpu_addr >> 32));
-        m_mmio->write32(pb + kDceGrphSurfLo, as<u32>(gpu_addr & 0xFFFFFFFFULL));
-        m_mmio->write32(pb + kDceGrphUpdateLock, 0u);
+        if (is_dcn()) {
+            const usize hb = as<usize>(m_dcn_base) + as<usize>(m_pipe) * kDcnHubpStride;
+            const usize ob = as<usize>(m_dcn_base) + kDcnOtgBaseRel + as<usize>(m_pipe) * kDcnOtgStride;
+            m_mmio->write32(ob + kDcnOtgLock, 1u);
+            m_mmio->write32(hb + kDcnTilingConfig, 0u); // SW_LINEAR
+            m_mmio->write32(hb + kDcnSurfAddrHi, as<u32>(gpu_addr >> 32));
+            m_mmio->write32(hb + kDcnSurfAddrLo, as<u32>(gpu_addr & 0xFFFFFFFFULL));
+            m_mmio->write32(ob + kDcnOtgLock, 0u);
+        } else {
+            const usize pb = as<usize>(m_pipe) * kDcePipeStride;
+            m_mmio->write32(pb + kDceGrphUpdateLock, 1u << 16);
+            m_mmio->write32(pb + kDceGrphSurfHi, as<u32>(gpu_addr >> 32));
+            m_mmio->write32(pb + kDceGrphSurfLo, as<u32>(gpu_addr & 0xFFFFFFFFULL));
+            m_mmio->write32(pb + kDceGrphUpdateLock, 0u);
+        }
+
+        m_active_buf = buffer_index;
+        m_fb.phys_base = m_scanout_phys[buffer_index];
     }
 
     if (wait_vsync) {
         keel::discard(wait_vblank());
     }
-    m_active_buf = buffer_index;
-    m_fb.phys_base = m_scanout_phys[buffer_index];
     return Error::ok();
 }
 
@@ -438,6 +442,7 @@ Error AmdDisplayDevice::present_flip(u64 fb_phys, u32) noexcept {
 }
 
 void AmdDisplayDevice::display_flush_rect(u32 x, u32 y, u32 w, u32 h) noexcept {
+    LockGuard<Mutex> lk(m_display_mu);
     if (!m_initialized || m_scanout_count == 0u || w == 0u || h == 0u) return;
     if (m_scanout_count >= 2u) {
         const u32 back = back_scanout_index();
@@ -463,6 +468,7 @@ void AmdDisplayDevice::display_set_cursor_image(const u32* bgra64x64,
                                                 u32 x,
                                                 u32 y,
                                                 bool visible) noexcept {
+    LockGuard<Mutex> lk(m_display_mu);
     if (!m_initialized || !m_mmio || m_cursor_ref.empty()) return;
     if (bgra64x64) {
         mem_copy(m_cursor_ref.data(), bgra64x64, as<usize>(kCursorSize) * as<usize>(kCursorSize) * 4u);
@@ -495,6 +501,7 @@ void AmdDisplayDevice::display_set_cursor_image(const u32* bgra64x64,
 }
 
 void AmdDisplayDevice::display_move_cursor(u32 x, u32 y, bool visible) noexcept {
+    LockGuard<Mutex> lk(m_display_mu);
     if (!m_initialized || !m_mmio || m_cursor_phys == 0u) return;
     const u32 pos_reg = ((x & 0xFFFFu) << 16u) | (y & 0xFFFFu);
     const u32 ctl_reg = (visible && m_cursor_uploaded) ? (1u | (2u << 8)) : 0u;

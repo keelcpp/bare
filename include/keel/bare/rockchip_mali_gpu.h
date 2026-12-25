@@ -14,6 +14,7 @@
 #include "keel/result.h"
 #include "keel/smart_ptr.h"
 #include "keel/string.h"
+#include "keel/sync.h"
 
 namespace keel::bare {
 
@@ -70,7 +71,10 @@ public:
         return (idx < m_scanout_count) ? m_scanout_dma[idx].phys() : 0u;
     }
     [[nodiscard]] Error flip_next_buffer(bool wait_vsync = true) noexcept;
-    [[nodiscard]] u32 cfg_done_commits() const noexcept { return m_cfg_done_commits; }
+    [[nodiscard]] u32 cfg_done_commits() const noexcept {
+        LockGuard<Mutex> lk(m_display_mu);
+        return m_cfg_done_commits;
+    }
 
     // DisplayDriver HAL overrides
     [[nodiscard]] GpuBackendKind backend_kind() const noexcept override { return GpuBackendKind::RockchipMali; }
@@ -78,7 +82,7 @@ public:
         return m_is_3588 ? "Rockchip RK3588 VOP2" : "Rockchip RK356x VOP2";
     }
     [[nodiscard]] DisplayCaps display_caps() const noexcept override {
-        return DisplayCaps{true, m_scanout_count >= 2u, true, false, true, 7680u, 4320u};
+        return DisplayCaps{m_cursor_dma.is_valid(), m_scanout_count >= 2u, true, false, true, 7680u, 4320u};
     }
     [[nodiscard]] u32 display_width() const noexcept override { return m_fb.width; }
     [[nodiscard]] u32 display_height() const noexcept override { return m_fb.height; }
@@ -125,6 +129,7 @@ private:
     u32 m_cursor_hot_x = 0u;
     u32 m_cursor_hot_y = 0u;
     u32 m_cfg_done_commits = 0u;
+    mutable Mutex m_display_mu{};
 };
 
 /// 4-level 48-bit LPAE MMU for ARM Mali (`AS0..AS7`, `MEMATTR`, `AS_COMMAND_FLUSH_PT`).
@@ -268,6 +273,7 @@ public:
     }
     void gles_flush() noexcept override;
     void gles_swap_buffers() noexcept override;
+    void gles_set_vsync(bool enabled) noexcept override { m_vsync = enabled; }
     [[nodiscard]] Error resize_default_framebuffer(u32 old_res_id, u32 new_w, u32 new_h) noexcept override;
 
     [[nodiscard]] u32 draw_submit_count() const noexcept;
@@ -277,6 +283,7 @@ public:
 private:
     UniquePtr<Impl> m_impl{};
     bool m_initialized = false;
+    bool m_vsync = true;
 };
 
 } // namespace keel::bare

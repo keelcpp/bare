@@ -2953,6 +2953,8 @@ public:
     bool has_mock_edid = false;
     mutable keel::usize gmbus_off = 0u;
     mutable keel::u32 frm_count = 1u;
+    mutable keel::u32 udelay_calls = 0u;
+    bool stall_vblank = false;
     keel::u32 forcewake_writes = 0u;
     keel::u32 elsp_writes = 0u;
     keel::u32 execlist_ctrl_writes = 0u;
@@ -2981,8 +2983,8 @@ public:
             }
             return dw;
         }
-        if (offset == 0x71040u) { // PIPE_B FRMCOUNT auto-increment
-            return ++frm_count;
+        if (offset == 0x71040u) { // PIPE_B FRMCOUNT auto-increment unless stalled
+            return stall_vblank ? frm_count : ++frm_count;
         }
         if (offset + 4u > regs.size()) return 0u;
         keel::u32 v = 0u;
@@ -3005,6 +3007,7 @@ public:
         }
     }
 
+    void udelay(keel::u32) const noexcept override { ++udelay_calls; }
     keel::usize window_size() const noexcept override { return regs.size(); }
 };
 
@@ -3266,6 +3269,60 @@ void main() {
         st.check(ra_spill.is_err() && ra_spill.error().code == keel::ErrorCode::OutOfRange, "eu7.spill_detected");
     }
 
+    // Regression: component-by-component vec4 construction & swizzled write (`ndc.y = -ndc.y`)
+    // must preserve all 4 distinct lanes in both TGSI output and scalarized KeelGpuIr.
+    static constexpr keel::StringRef kVec4PosVs = R"(
+#version 300 es
+precision highp float;
+layout(location = 0) in vec4 a_Rect;
+uniform vec2 u_Viewport;
+void main() {
+    vec2 ndc = (a_Rect.xy / max(u_Viewport, vec2(1.0))) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+})";
+    auto vec_tgsi = glsl_to_tgsi(VirglShaderStage::Vertex, kVec4PosVs);
+    st.check(vec_tgsi.is_ok(), "eu7.vec4_tgsi_ok");
+    if (vec_tgsi.is_ok()) {
+        const keel::StringRef txt = vec_tgsi.value().tgsi.as_ref();
+        const keel::usize pos_out = txt.find("MOV OUT[0].xyzw, TEMP[");
+        st.check(pos_out != keel::StringRef::npos, "eu7.vec4_tgsi_out_xyzw_present");
+        if (pos_out != keel::StringRef::npos) {
+            const keel::usize nl = txt.find('\n', pos_out);
+            const keel::StringRef line = (nl != keel::StringRef::npos)
+                ? keel::StringRef(txt.data() + pos_out, nl - pos_out)
+                : keel::StringRef(txt.data() + pos_out, txt.size() - pos_out);
+            const keel::usize comma = line.find(", ");
+            const keel::StringRef src_part = (comma != keel::StringRef::npos)
+                ? keel::StringRef(line.data() + comma + 2u, line.size() - (comma + 2u))
+                : keel::StringRef{};
+            st.check(src_part.find(".xyzw") != keel::StringRef::npos, "eu7.vec4_tgsi_src_has_xyzw");
+            st.check(src_part.find(".xxxx") == keel::StringRef::npos, "eu7.vec4_tgsi_src_not_xxxx");
+        }
+    }
+    auto vec_ir = glsl_to_gpu_ir(GpuShaderStage::Vertex, kVec4PosVs);
+    st.check(vec_ir.is_ok(), "eu7.vec4_ir_ok");
+    if (vec_ir.is_ok()) {
+        keel::discard(lower_transcendentals(vec_ir.value(), true));
+        keel::discard(scalarize_ir(vec_ir.value()));
+        bool found_store_pos = false;
+        bool distinct_lanes = false;
+        for (const auto& inst : vec_ir.value().insts) {
+            if (inst.op == GpuIrOp::StorePosition) {
+                found_store_pos = true;
+                const keel::u32 s0 = inst.src[0];
+                const keel::u32 s1 = inst.src[1];
+                const keel::u32 s2 = inst.src[2];
+                const keel::u32 s3 = inst.src[3];
+                distinct_lanes = (s0 != kGpuIrNoReg && s1 != kGpuIrNoReg &&
+                                  s2 != kGpuIrNoReg && s3 != kGpuIrNoReg &&
+                                  s0 != s1 && s1 != s2 && s2 != s3 &&
+                                  s0 != s2 && s0 != s3 && s1 != s3);
+            }
+        }
+        st.check(found_store_pos && distinct_lanes, "eu7.vec4_scalarized_distinct_pos_lanes");
+    }
+
     keel::println("[PASS] 7 real guikit shaders x (TGSI, Intel Gen9 EU, Intel Gen12 Xe EU) + spill check");
 }
 
@@ -3443,7 +3500,16 @@ void test_mock_mmio_intel_gpu(keel::bare::tests::TestStats& st, keel::bare::Page
         st.check(ctx.draw_submit_count() == 2u, "intel.gen9_draw_submitted");
         st.check(ctx.last_batch_dword_count() >= 40u, "intel.gen9_batch_nonempty");
         st.check(mmio.elsp_writes == 8u, "intel.gen9_elsp_writes");
+        st.check(ctx.gles_readback_scanout().is_ok(), "intel.gen9_readback_ok");
+        mmio.stall_vblank = true;
+        mmio.udelay_calls = 0u;
+        ctx.gles_set_vsync(false);
         ctx.gles_swap_buffers();
+        st.check(mmio.udelay_calls == 0u, "intel.gen9_vsync_off_skips_vblank");
+        ctx.gles_set_vsync(true);
+        ctx.gles_swap_buffers();
+        st.check(mmio.udelay_calls > 0u, "intel.gen9_vsync_on_polls_vblank");
+        mmio.stall_vblank = false;
         ctx.shutdown();
         gpu.shutdown();
     }
@@ -3517,6 +3583,8 @@ public:
     keel::u32 amd_otg_locks = 0u;
     keel::u32 dcn_frm = 0u;
     keel::u32 dce_frm = 0u;
+    mutable keel::u32 udelay_calls = 0u;
+    bool stall_vblank = false;
 
     explicit GenericMockMmioIo(keel::usize sz = 0x10000u) {
         regs.resize(sz, keel::u8{0});
@@ -3525,8 +3593,8 @@ public:
     keel::u32 read32(keel::usize offset) const noexcept override {
         if (offset == 0x0134u) return bfc_val;
         if (offset == 0x0138u) return rfc_val;
-        if (offset == 0x0028u) return 1u << 4; // PV VBlank ready
-        if (offset == 0x0C40u) return 1u;      // VOP2 VP0 FS_INTR ready
+        if (offset == 0x0028u) return stall_vblank ? 0u : (1u << 4); // PV VBlank ready
+        if (offset == 0x0C40u) return stall_vblank ? 0u : 1u;      // VOP2 VP0 FS_INTR ready
         if (offset == 0x3BA4u || offset == 0xEE04u) return dcn_frm; // DCN OTG_STATUS_FRAME_COUNT
         if (offset == 0x6E58u) return dce_frm;                      // DCE CRTC_STATUS_FRAME_COUNT
         if (offset + 4u > regs.size()) return 0u;
@@ -3550,6 +3618,7 @@ public:
         if (offset == 0x6810u) ++dce_frm;
     }
 
+    void udelay(keel::u32) const noexcept override { ++udelay_calls; }
     keel::usize window_size() const noexcept override { return regs.size(); }
 };
 
@@ -3658,7 +3727,16 @@ void test_mock_mmio_amd_rpi_mali(keel::bare::tests::TestStats& st, keel::bare::P
         st.check(vclr[0] == 0xFF00FF00u, "rpi.v3d_clear_pixels");
         reinterpret_cast<DrawFn>(vctx.resolve_proc("glDrawArrays"))(4u, 0, 6);
         st.check(vctx.draw_submit_count() == 1u && vctx.last_bcl_bytes() > 0u && vctx.last_rcl_bytes() > 0u, "rpi.v3d_draw");
+        st.check(vctx.gles_readback_scanout().is_ok(), "rpi.v3d_readback_ok");
+        pv_mmio.stall_vblank = true;
+        pv_mmio.udelay_calls = 0u;
+        vctx.gles_set_vsync(false);
         vctx.gles_swap_buffers();
+        st.check(pv_mmio.udelay_calls == 0u, "rpi.v3d_vsync_off_skips_vblank");
+        vctx.gles_set_vsync(true);
+        vctx.gles_swap_buffers();
+        st.check(pv_mmio.udelay_calls > 0u, "rpi.v3d_vsync_on_polls_vblank");
+        pv_mmio.stall_vblank = false;
         vctx.shutdown();
         v3d.shutdown();
         hvs.shutdown();
@@ -3700,6 +3778,16 @@ void test_mock_mmio_amd_rpi_mali(keel::bare::tests::TestStats& st, keel::bare::P
         st.check(mclr[0] == 0xFF0000FFu, "mali.clear_pixels");
         reinterpret_cast<DrawFn>(mctx.resolve_proc("glDrawArrays"))(4u, 0, 6);
         st.check(mctx.draw_submit_count() == 1u && mali_mmio.mali_js_cmd_writes == 2u, "mali.jm_draw");
+        st.check(mctx.gles_readback_scanout().is_ok(), "mali.readback_ok");
+        vop_mmio.stall_vblank = true;
+        vop_mmio.udelay_calls = 0u;
+        mctx.gles_set_vsync(false);
+        mctx.gles_swap_buffers();
+        st.check(vop_mmio.udelay_calls == 0u, "mali.vsync_off_skips_vblank");
+        mctx.gles_set_vsync(true);
+        mctx.gles_swap_buffers();
+        st.check(vop_mmio.udelay_calls > 0u, "mali.vsync_on_polls_vblank");
+        vop_mmio.stall_vblank = false;
         mctx.shutdown();
         bifrost.shutdown();
 
@@ -3719,6 +3807,92 @@ void test_mock_mmio_amd_rpi_mali(keel::bare::tests::TestStats& st, keel::bare::P
         vop.shutdown();
     }
     st.check(pages.free_pages() == free_start, "rk_mali.zero_page_leaks");
+
+    // 4. DisplayCaps::has_hw_cursor reflects actual cursor DMA allocation
+    {
+        auto make_tight_pool = [](keel::Array<keel::u8>& buf, keel::StaticArray<keel::u64, 4>& bm, keel::bare::PageBitmapAllocator& out, keel::usize n_pages) -> bool {
+            buf.clear();
+            buf.resize((n_pages + 1u) * keel::bare::PageBitmapAllocator::kPageSize, keel::u8{0});
+            const keel::u64 raw = keel::as<keel::u64>(reinterpret_cast<keel::usize>(buf.data()));
+            const keel::u64 aligned = keel::bare::align_up_page_u64(raw);
+            return out.init(aligned, n_pages, bm.as_mut_ref()).is_ok();
+        };
+
+        // 64x64x4 = 16384B = 4 pages per scanout; 2 scanouts = 8 pages -> 0 pages left for 4-page cursor DMA
+        {
+            keel::Array<keel::u8> b{};
+            keel::StaticArray<keel::u64, 4> bm{};
+            keel::bare::PageBitmapAllocator tight{};
+            st.check(make_tight_pool(b, bm, tight, 8u), "caps.tight_pool_ok");
+
+            GenericMockMmioIo hvs_mmio(0x10000u);
+            RpiHvsDisplayDevice hvs{};
+            st.check(hvs.init_mmio(tight, hvs_mmio, nullptr, 64u, 64u, false, 2u).is_ok(), "caps.rpi_no_cur_init");
+            st.check(!hvs.display_caps().has_hw_cursor, "caps.rpi_has_hw_cursor_false");
+            hvs.shutdown();
+
+            GenericMockMmioIo vop_mmio(0x10000u);
+            vop_mmio.write32(0x0C00u, 1u);
+            RkVop2DisplayDevice vop{};
+            st.check(vop.init_mmio(tight, vop_mmio, nullptr, nullptr, false, 64u, 64u, 2u).is_ok(), "caps.rk_no_cur_init");
+            st.check(!vop.display_caps().has_hw_cursor, "caps.rk_has_hw_cursor_false");
+            vop.shutdown();
+
+            GenericMockMmioIo dce_mmio(0x10000u);
+            dce_mmio.write32(0x6800u, 1u);
+            dce_mmio.write32(0x6834u, 64u);
+            dce_mmio.write32(0x6838u, 64u);
+            dce_mmio.write32(0x6820u, 64u);
+            AmdDisplayDevice dce{};
+            st.check(dce.init_mmio(tight, dce_mmio, {}, 0u, 0x67DFu, {}, 2u).is_ok(), "caps.amd_no_cur_init");
+            st.check(!dce.display_caps().has_hw_cursor, "caps.amd_has_hw_cursor_false");
+            dce.shutdown();
+
+            MockIntelMmioIo immio{};
+            IntelGpuDevice igpu{};
+            IntelGpuInitOptions iopts{};
+            iopts.pref_width = 64u;
+            iopts.pref_height = 64u;
+            iopts.scanout_buffers = 2u;
+            iopts.enable_3d = false;
+            st.check(igpu.init_mmio(tight, immio, {}, 0u, 0x1916u, iopts).is_ok(), "caps.intel_no_cur_init");
+            st.check(!igpu.display_caps().has_hw_cursor, "caps.intel_has_hw_cursor_false");
+            igpu.shutdown();
+        }
+        // With ample pages, all 4 report has_hw_cursor == true
+        {
+            GenericMockMmioIo hvs_mmio(0x10000u);
+            RpiHvsDisplayDevice hvs{};
+            st.check(hvs.init_mmio(pages, hvs_mmio, nullptr, 64u, 64u, false, 2u).is_ok() && hvs.display_caps().has_hw_cursor, "caps.rpi_has_hw_cursor_true");
+            hvs.shutdown();
+
+            GenericMockMmioIo vop_mmio(0x10000u);
+            vop_mmio.write32(0x0C00u, 1u);
+            RkVop2DisplayDevice vop{};
+            st.check(vop.init_mmio(pages, vop_mmio, nullptr, nullptr, false, 64u, 64u, 2u).is_ok() && vop.display_caps().has_hw_cursor, "caps.rk_has_hw_cursor_true");
+            vop.shutdown();
+
+            GenericMockMmioIo dce_mmio(0x10000u);
+            dce_mmio.write32(0x6800u, 1u);
+            dce_mmio.write32(0x6834u, 64u);
+            dce_mmio.write32(0x6838u, 64u);
+            dce_mmio.write32(0x6820u, 64u);
+            AmdDisplayDevice dce{};
+            st.check(dce.init_mmio(pages, dce_mmio, {}, 0u, 0x67DFu, {}, 2u).is_ok() && dce.display_caps().has_hw_cursor, "caps.amd_has_hw_cursor_true");
+            dce.shutdown();
+
+            MockIntelMmioIo immio{};
+            IntelGpuDevice igpu{};
+            IntelGpuInitOptions iopts{};
+            iopts.pref_width = 64u;
+            iopts.pref_height = 64u;
+            iopts.scanout_buffers = 2u;
+            iopts.enable_3d = false;
+            st.check(igpu.init_mmio(pages, immio, {}, 0u, 0x1916u, iopts).is_ok() && igpu.display_caps().has_hw_cursor, "caps.intel_has_hw_cursor_true");
+            igpu.shutdown();
+        }
+    }
+    st.check(pages.free_pages() == free_start, "caps.zero_page_leaks");
 
     keel::println("[PASS] MockMMIO AMD (IPDS/DCN/DCE) + RPi (Mbox/HVS/V3D) + Rockchip/Mali (VOP2/LPAE/JM/CSF)");
 }

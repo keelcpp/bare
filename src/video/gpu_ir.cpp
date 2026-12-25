@@ -2648,11 +2648,8 @@ Error scalarize_ir(GpuIrModule& mod) noexcept {
             continue;
         }
 
-        if (is_ctrl || in.dst == kGpuIrNoReg || in.type.comps <= 1u) {
+        if (is_ctrl || in.dst == kGpuIrNoReg) {
             GpuIrInst copy = in;
-            if (copy.dst != kGpuIrNoReg) {
-                copy.dst = get_lane(copy.dst, 0u, copy.type.base);
-            }
             for (usize s = 0u; s < kGpuIrMaxSrc; ++s) {
                 if (copy.src[s] != kGpuIrNoReg && as<usize>(copy.src[s]) < orig_vregs) {
                     const GpuIrBase sb = mod.vreg_types[copy.src[s]].base;
@@ -2664,8 +2661,9 @@ Error scalarize_ir(GpuIrModule& mod) noexcept {
             continue;
         }
 
+        const u8 eff_mask = (in.write_mask != 0u) ? in.write_mask : u8{1u};
         for (u8 lane = 0u; lane < 4u; ++lane) {
-            if ((in.write_mask & (1u << lane)) == 0u) continue;
+            if ((eff_mask & (1u << lane)) == 0u) continue;
             GpuIrInst sc = in;
             sc.type.comps = 1u;
             sc.write_mask = 1u;

@@ -352,7 +352,7 @@ public:
     [[nodiscard]] GpuBackendKind backend_kind() const noexcept override { return GpuBackendKind::VirtioGpu; }
     [[nodiscard]] StringRef backend_name() const noexcept override { return m_has_virgl ? "virtio-gpu-virgl" : "virtio-gpu-2d"; }
     [[nodiscard]] DisplayCaps display_caps() const noexcept override {
-        return DisplayCaps{true, false, false, m_has_edid, m_has_virgl, 4096u, 4096u};
+        return DisplayCaps{m_has_hw_cursor, false, false, m_has_edid, m_has_virgl, 4096u, 4096u};
     }
     [[nodiscard]] u32 display_width() const noexcept override { return m_width; }
     [[nodiscard]] u32 display_height() const noexcept override { return m_height; }
@@ -503,6 +503,9 @@ private:
 #endif
     bool m_has_virgl = false;
     bool m_has_edid = false;
+    bool m_has_hw_cursor = false;
+    bool m_ctrl_wedged = false;
+    bool m_cursor_wedged = false;
     bool m_cached_edid_valid = false;
     EdidInfo m_cached_edid{};
     PageBitmapAllocator* m_pages = nullptr;
@@ -517,7 +520,7 @@ private:
     Atomic<bool> m_cursor_move_pending{false};
     u32 m_cursor_hot_x = 0u;
     u32 m_cursor_hot_y = 0u;
-    bool m_cursor_img_uploaded = false;
+    Atomic<bool> m_cursor_img_uploaded{false};
 };
 
 } // namespace keel::bare

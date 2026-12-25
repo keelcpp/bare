@@ -3,6 +3,7 @@
 #include "keel/bare/mmu.h"
 #include "keel/format.h"
 #include "keel/memory.h"
+#include "keel/time.h"
 
 namespace keel::bare {
 
@@ -192,10 +193,13 @@ void VirtioGpuDevice::shutdown() noexcept {
     }
 
     m_cursor_move_pending.store(false, MemoryOrder::Release);
-    m_cursor_img_uploaded = false;
+    m_cursor_img_uploaded.store(false, MemoryOrder::Release);
     m_initialized = false;
     m_has_virgl = false;
     m_has_edid = false;
+    m_has_hw_cursor = false;
+    m_ctrl_wedged = false;
+    m_cursor_wedged = false;
     m_cached_edid_valid = false;
     m_cached_edid = {};
     m_pages = nullptr;
@@ -255,6 +259,9 @@ Error VirtioGpuDevice::ctrl_cmd_locked(const void* req,
     if (m_transport == Transport::None || !req || req_len < sizeof(VirtioGpuCtrlHdr) || req_len > kCtrlReqCap) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
+    if (m_ctrl_wedged) {
+        return Error{ErrorCode::TimedOut, 0};
+    }
     if (!resp || resp_len < sizeof(VirtioGpuCtrlHdr) || resp_len > kCtrlRespCap) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
@@ -267,6 +274,11 @@ Error VirtioGpuDevice::ctrl_cmd_locked(const void* req,
     auto* desc = reinterpret_cast<VirtqDesc*>(base);
     auto* avail = reinterpret_cast<VirtqCtrlAvail*>(base + kCtrlAvailOffset);
     auto* used = reinterpret_cast<volatile VirtqCtrlUsed*>(base + kCtrlUsedOffset);
+
+    if (used->idx != m_ctrl_last_used || m_ctrl_avail_idx != m_ctrl_last_used) {
+        m_ctrl_wedged = true;
+        return Error{ErrorCode::TimedOut, 0};
+    }
 
     u8* req_dst = base + kCtrlReqOffset;
     u8* resp_dst = base + kCtrlRespOffset;
@@ -315,12 +327,24 @@ Error VirtioGpuDevice::ctrl_cmd_locked(const void* req,
     notify_ctrl_locked();
     m_ctrl_cmd_count.fetch_add(1u, MemoryOrder::Relaxed);
 
+    const u64 start_ns = monotonic_ns();
+    constexpr u64 kCtrlTimeoutNs = 5000000000ULL;
+    constexpr u64 kFallbackCtrlSpins = 2000000000ULL;
     u64 spin = 0u;
-    constexpr u64 kMaxSpins = 200000000ULL;
     while (used->idx == m_ctrl_last_used) {
         cpu_relax();
-        if (++spin > kMaxSpins) {
-            return Error{ErrorCode::TimedOut, 0};
+        ++spin;
+        if ((spin & 0x3FFULL) == 0u) {
+            const u64 now_ns = monotonic_ns();
+            if (now_ns > start_ns) {
+                if (now_ns - start_ns >= kCtrlTimeoutNs) {
+                    m_ctrl_wedged = true;
+                    return Error{ErrorCode::TimedOut, 0};
+                }
+            } else if (spin >= kFallbackCtrlSpins) {
+                m_ctrl_wedged = true;
+                return Error{ErrorCode::TimedOut, 0};
+            }
         }
     }
     dma_rmb();
@@ -338,12 +362,17 @@ Error VirtioGpuDevice::ctrl_cmd_locked(const void* req,
 }
 
 void VirtioGpuDevice::post_cursor_cmd_locked(const VirtioGpuUpdateCursor& cmd) noexcept {
-    if (m_transport == Transport::None || !m_cursor_dma.is_valid()) return;
+    if (m_transport == Transport::None || !m_cursor_dma.is_valid() || m_cursor_wedged) return;
     u8* base = m_cursor_dma.virt();
     const u64 dma_pa = m_cursor_dma.phys();
     auto* desc = reinterpret_cast<VirtqDesc*>(base);
     auto* avail = reinterpret_cast<VirtqCursorAvail*>(base + kCursorAvailOffset);
     auto* used = reinterpret_cast<volatile VirtqCursorUsed*>(base + kCursorUsedOffset);
+
+    if (used->idx != m_cursor_last_used || m_cursor_avail_idx != m_cursor_last_used) {
+        m_cursor_wedged = true;
+        return;
+    }
 
     mem_copy(base + kCursorCmdOffset, &cmd, sizeof(cmd));
 
@@ -361,12 +390,24 @@ void VirtioGpuDevice::post_cursor_cmd_locked(const VirtioGpuUpdateCursor& cmd) n
     dma_mb();
     notify_cursor_locked();
 
+    const u64 start_ns = monotonic_ns();
+    constexpr u64 kCursorTimeoutNs = 1000000000ULL;
+    constexpr u64 kFallbackCursorSpins = 500000000ULL;
     u64 spin = 0u;
-    constexpr u64 kMaxCursorSpins = 10000000ULL;
     while (used->idx == m_cursor_last_used) {
         cpu_relax();
-        if (++spin > kMaxCursorSpins) {
-            break;
+        ++spin;
+        if ((spin & 0x3FFULL) == 0u) {
+            const u64 now_ns = monotonic_ns();
+            if (now_ns > start_ns) {
+                if (now_ns - start_ns >= kCursorTimeoutNs) {
+                    m_cursor_wedged = true;
+                    return;
+                }
+            } else if (spin >= kFallbackCursorSpins) {
+                m_cursor_wedged = true;
+                return;
+            }
         }
     }
     dma_rmb();
@@ -677,7 +718,9 @@ Error VirtioGpuDevice::setup_display_and_caps_locked(PageBitmapAllocator& pages,
             VirtioGpuMemEntry centry{};
             centry.addr = m_cursor_img_dma.phys();
             centry.length = as<u32>(kCursorImgBytes);
-            keel::discard(ctrl_cmd_locked(&cab, sizeof(cab), &centry, sizeof(centry), &ok_resp, sizeof(ok_resp), false));
+            if (ctrl_cmd_locked(&cab, sizeof(cab), &centry, sizeof(centry), &ok_resp, sizeof(ok_resp), false).is_ok()) {
+                m_has_hw_cursor = true;
+            }
         }
     }
 
@@ -712,6 +755,9 @@ bool VirtioGpuDevice::poll_display_resize(PageBitmapAllocator& pages,
                                           bool defer_old_res_unref,
                                           u32& out_old_scanout_res_id) noexcept {
     out_old_scanout_res_id = 0u;
+    if (!m_initialized || !has_display_event()) {
+        return false;
+    }
     LockGuard<Mutex> clk(m_ctrl_mu);
     if (!m_initialized || !has_display_event()) {
         return false;
@@ -983,6 +1029,8 @@ Error VirtioGpuDevice::init_mmio(PageBitmapAllocator& pages,
     m_cursor_avail_idx = 0u;
     m_cursor_last_used = 0u;
     m_next_fence_id = 1u;
+    m_ctrl_wedged = false;
+    m_cursor_wedged = false;
 
     const Error se = setup_display_and_caps_locked(pages, pref_width, pref_height, force_pref_size, pref_dpi);
     if (se.is_err()) return fail(se);
@@ -1195,6 +1243,8 @@ Error VirtioGpuDevice::init_pci(PageBitmapAllocator& pages,
     m_cursor_avail_idx = 0u;
     m_cursor_last_used = 0u;
     m_next_fence_id = 1u;
+    m_ctrl_wedged = false;
+    m_cursor_wedged = false;
 
     const Error se = setup_display_and_caps_locked(pages, pref_width, pref_height, force_pref_size, pref_dpi);
     if (se.is_err()) return fail(se);
@@ -1263,7 +1313,7 @@ void VirtioGpuDevice::set_cursor_image(const u32* bgra64x64,
         tx.resource_id = m_cursor_res_id;
         VirtioGpuCtrlHdr resp{};
         if (ctrl_cmd_locked(&tx, sizeof(tx), nullptr, 0u, &resp, sizeof(resp), false).is_ok()) {
-            m_cursor_img_uploaded = true;
+            m_cursor_img_uploaded.store(true, MemoryOrder::Release);
         }
     }
 
@@ -1278,7 +1328,7 @@ void VirtioGpuDevice::set_cursor_image(const u32* bgra64x64,
     VirtioGpuUpdateCursor cmd{};
     cmd.hdr.type = kVirtioGpuCmdUpdateCursor;
     cmd.pos = VirtioGpuCursorPos{0u, cx, cy, 0u};
-    cmd.resource_id = (visible && m_cursor_img_uploaded) ? m_cursor_res_id : 0u;
+    cmd.resource_id = (visible && m_cursor_img_uploaded.load(MemoryOrder::Acquire)) ? m_cursor_res_id : 0u;
     cmd.hot_x = m_cursor_hot_x;
     cmd.hot_y = m_cursor_hot_y;
     post_cursor_cmd_locked(cmd);
@@ -1299,7 +1349,7 @@ void VirtioGpuDevice::move_cursor(u32 x, u32 y, bool visible) noexcept {
         VirtioGpuUpdateCursor cmd{};
         cmd.hdr.type = kVirtioGpuCmdMoveCursor;
         cmd.pos = VirtioGpuCursorPos{0u, unpack_cursor_x(p), unpack_cursor_y(p), 0u};
-        cmd.resource_id = (unpack_cursor_vis(p) && m_cursor_img_uploaded) ? m_cursor_res_id : 0u;
+        cmd.resource_id = (unpack_cursor_vis(p) && m_cursor_img_uploaded.load(MemoryOrder::Acquire)) ? m_cursor_res_id : 0u;
         cmd.hot_x = m_cursor_hot_x;
         cmd.hot_y = m_cursor_hot_y;
         post_cursor_cmd_locked(cmd);

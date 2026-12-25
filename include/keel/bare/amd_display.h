@@ -11,6 +11,7 @@
 #include "keel/ref.h"
 #include "keel/result.h"
 #include "keel/string.h"
+#include "keel/sync.h"
 
 namespace keel::bare {
 
@@ -106,7 +107,7 @@ public:
     [[nodiscard]] GpuBackendKind backend_kind() const noexcept override { return GpuBackendKind::Amd; }
     [[nodiscard]] StringRef backend_name() const noexcept override { return m_info.name; }
     [[nodiscard]] DisplayCaps display_caps() const noexcept override {
-        return DisplayCaps{true, m_scanout_count >= 2u, true, false, false, 7680u, 4320u};
+        return DisplayCaps{!m_cursor_ref.empty() && m_cursor_phys != 0u, m_scanout_count >= 2u, true, false, false, 7680u, 4320u};
     }
     [[nodiscard]] u32 display_width() const noexcept override { return m_fb.width; }
     [[nodiscard]] u32 display_height() const noexcept override { return m_fb.height; }
@@ -159,6 +160,7 @@ private:
     u32 m_cursor_hot_x = 0u;
     u32 m_cursor_hot_y = 0u;
     bool m_cursor_uploaded = false;
+    mutable Mutex m_display_mu{};
 };
 
 } // namespace keel::bare

@@ -14,6 +14,7 @@
 #include "keel/result.h"
 #include "keel/smart_ptr.h"
 #include "keel/string.h"
+#include "keel/sync.h"
 
 namespace keel::bare {
 
@@ -98,7 +99,10 @@ public:
     [[nodiscard]] u64 scanout_phys(u32 idx) const noexcept {
         return (idx < m_scanout_count) ? m_scanout_dma[idx].phys() : 0u;
     }
-    [[nodiscard]] u32 current_dlist_head() const noexcept { return m_last_dlist_head; }
+    [[nodiscard]] u32 current_dlist_head() const noexcept {
+        LockGuard<Mutex> lk(m_display_mu);
+        return m_last_dlist_head;
+    }
     [[nodiscard]] u32 dlist_word_at(usize word_idx) const noexcept;
     [[nodiscard]] Error flip_next_buffer(bool wait_vsync = true) noexcept;
 
@@ -108,7 +112,7 @@ public:
         return m_is_2712 ? "RPi5 HVS (BCM2712)" : "RPi4 HVS (BCM2711)";
     }
     [[nodiscard]] DisplayCaps display_caps() const noexcept override {
-        return DisplayCaps{true, m_scanout_count >= 2u, true, false, true, 4096u, 2160u};
+        return DisplayCaps{m_cursor_dma.is_valid(), m_scanout_count >= 2u, true, false, true, 4096u, 2160u};
     }
     [[nodiscard]] u32 display_width() const noexcept override { return m_fb.width; }
     [[nodiscard]] u32 display_height() const noexcept override { return m_fb.height; }
@@ -163,6 +167,7 @@ private:
     u32 m_cursor_hot_y = 0u;
     u32 m_dlist_slot = 0u;
     u32 m_last_dlist_head = 0u;
+    mutable Mutex m_display_mu{};
 };
 
 /// Single-level 4 KiB GPU MMU for Broadcom V3D 4.2 / 7.1 (up to 4 GiB VA).
@@ -315,6 +320,7 @@ public:
     }
     void gles_flush() noexcept override;
     void gles_swap_buffers() noexcept override;
+    void gles_set_vsync(bool enabled) noexcept override { m_vsync = enabled; }
     [[nodiscard]] Error resize_default_framebuffer(u32 old_res_id, u32 new_w, u32 new_h) noexcept override;
 
     [[nodiscard]] usize last_bcl_bytes() const noexcept;
@@ -326,6 +332,7 @@ public:
 private:
     UniquePtr<Impl> m_impl{};
     bool m_initialized = false;
+    bool m_vsync = true;
 };
 
 } // namespace keel::bare

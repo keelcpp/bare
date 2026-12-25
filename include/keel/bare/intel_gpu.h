@@ -15,6 +15,7 @@
 #include "keel/result.h"
 #include "keel/smart_ptr.h"
 #include "keel/string.h"
+#include "keel/sync.h"
 
 namespace keel::bare {
 
@@ -236,7 +237,7 @@ public:
     [[nodiscard]] GpuBackendKind backend_kind() const noexcept override { return GpuBackendKind::Intel; }
     [[nodiscard]] StringRef backend_name() const noexcept override { return m_sku.name; }
     [[nodiscard]] DisplayCaps display_caps() const noexcept override {
-        return DisplayCaps{true, m_scanout_count >= 2u, true, m_has_edid, m_3d_ready, 4096u, 4096u};
+        return DisplayCaps{m_cursor_dma.is_valid() && m_cursor_ggtt != 0u, m_scanout_count >= 2u, true, m_has_edid, m_3d_ready, 4096u, 4096u};
     }
     [[nodiscard]] u32 display_width() const noexcept override { return m_fb.width; }
     [[nodiscard]] u32 display_height() const noexcept override { return m_fb.height; }
@@ -303,6 +304,7 @@ private:
     i32 m_cursor_hot_x = 0;
     i32 m_cursor_hot_y = 0;
     bool m_cursor_uploaded = false;
+    mutable Mutex m_display_mu{};
 
     DmaBuffer m_guc_fw_dma{};
     u64 m_guc_fw_ggtt = 0u;
@@ -402,6 +404,7 @@ public:
     }
     void gles_flush() noexcept override;
     void gles_swap_buffers() noexcept override;
+    void gles_set_vsync(bool enabled) noexcept override { m_vsync = enabled; }
     [[nodiscard]] Error resize_default_framebuffer(u32 old_res_id, u32 new_w, u32 new_h) noexcept override;
 
     // Host test inspection helpers
@@ -413,6 +416,7 @@ public:
 private:
     UniquePtr<Impl> m_impl{};
     bool m_initialized = false;
+    bool m_vsync = true;
 };
 
 } // namespace keel::bare

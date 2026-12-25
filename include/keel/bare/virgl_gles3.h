@@ -122,6 +122,8 @@ public:
     }
     void gles_flush() noexcept override { flush(); }
     void gles_swap_buffers() noexcept override { swap_buffers(); }
+    void gles_set_vsync(bool enabled) noexcept override { m_vsync = enabled; }
+    [[nodiscard]] Error gles_readback_scanout() noexcept override;
     [[nodiscard]] Error resize_default_framebuffer(u32 old_res_id, u32 new_w, u32 new_h) noexcept override {
         return resize_fbo0(old_res_id, new_w, new_h);
     }
@@ -131,6 +133,7 @@ public:
 private:
     UniquePtr<Impl> m_impl{};
     bool m_initialized = false;
+    bool m_vsync = true;
     u32 m_ctx_id = 1u;
 };
 
