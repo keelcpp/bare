@@ -101,6 +101,7 @@ struct UsbInterfaceAltInfo {
     u8 subclass = 0u;
     u8 protocol = 0u;
     u8 i_interface = 0u;
+    u16 hid_report_desc_len = 0u; // wDescriptorLength for HID Report Descriptor (0x22) from class descriptor 0x21
     u32 cs_offset = 0u; // Offset inside raw config descriptor for class-specific 0x24 descriptors
     u32 cs_length = 0u;
     StaticArray<UsbEndpointInfo, kMaxEndpoints> endpoints{};

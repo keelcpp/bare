@@ -46,8 +46,8 @@ struct UsbSessionHotplugSummary {
 class SystemSession {
 public:
     static constexpr usize kMaxXhciSlots = 4u;
-    static constexpr usize kMaxKeyboardsPerBus = 2u;
-    static constexpr usize kMaxPointersPerBus = 2u;
+    static constexpr usize kMaxKeyboardsPerBus = 4u;
+    static constexpr usize kMaxPointersPerBus = 4u;
 
     SystemSession() noexcept = default;
     ~SystemSession() noexcept { shutdown(); }

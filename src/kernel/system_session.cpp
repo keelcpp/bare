@@ -39,18 +39,6 @@ namespace {
     return true;
 }
 
-[[nodiscard]] bool is_hid_keyboard_record(const UsbDeviceRecord& dev) noexcept {
-    if (dev.active_config.find_class_alt(0x03u, 0x01u, 0x01u) != nullptr) return true;
-    return dev.active_config.find_class_alt(0x03u, kNullOpt, 0x01u) != nullptr;
-}
-
-[[nodiscard]] bool is_hid_pointer_record(const UsbDeviceRecord& dev) noexcept {
-    if (dev.active_config.find_class_alt(0x03u, 0x01u, 0x02u) != nullptr) return true;
-    const bool is_qemu_tablet = (dev.dev_desc.vendor_id == 0x0627u && dev.dev_desc.product_id == 0x0001u);
-    if (is_qemu_tablet && dev.active_config.find_class_alt(0x03u) != nullptr) return true;
-    return false;
-}
-
 } // namespace
 
 void SystemSession::detach_unplugged_hid_for_slot(XhciSlot& slot) noexcept {
@@ -91,37 +79,65 @@ void SystemSession::attach_hid_devices_for_slot(XhciSlot& slot) noexcept {
         const UsbDeviceRecord& dev = devs[d];
         if (dev.slot_id == 0u) continue;
 
-        if (is_hid_keyboard_record(dev)) {
-            bool already = false;
-            usize free_idx = kInvalidIndex;
-            for (usize k = 0u; k < kMaxKeyboardsPerBus; ++k) {
-                if (slot.keyboards[k].is_initialized() && slot.keyboards[k].slot_id() == dev.slot_id) {
-                    already = true;
-                    break;
-                }
-                if (!slot.keyboards[k].is_initialized() && free_idx == kInvalidIndex) {
-                    free_idx = k;
-                }
-            }
-            if (!already && free_idx != kInvalidIndex) {
-                keel::discard(slot.keyboards[free_idx].init(*m_pages, slot.xhci, dev));
-            }
-        }
+        for (usize ai = 0u; ai < dev.active_config.alt_count; ++ai) {
+            const UsbInterfaceAltInfo& iface = dev.active_config.alts[ai];
+            if (iface.class_code != 0x03u || iface.alt_setting != 0u) continue;
+            if (iface.find_endpoint(UsbEndpointType::Interrupt, true) == nullptr) continue;
 
-        if (is_hid_pointer_record(dev)) {
-            bool already = false;
-            usize free_idx = kInvalidIndex;
-            for (usize p = 0u; p < kMaxPointersPerBus; ++p) {
-                if (slot.pointers[p].is_initialized() && slot.pointers[p].slot_id() == dev.slot_id) {
-                    already = true;
-                    break;
+            bool kbd_already = false;
+            bool kbd_has_companion_ptr = false;
+            usize kbd_free = kInvalidIndex;
+            for (usize k = 0u; k < kMaxKeyboardsPerBus; ++k) {
+                if (slot.keyboards[k].is_initialized() &&
+                    slot.keyboards[k].slot_id() == dev.slot_id &&
+                    slot.keyboards[k].iface_num() == iface.iface_num) {
+                    kbd_already = true;
+                    if (slot.keyboards[k].has_companion_pointer()) {
+                        kbd_has_companion_ptr = true;
+                    }
                 }
-                if (!slot.pointers[p].is_initialized() && free_idx == kInvalidIndex) {
-                    free_idx = p;
+                if (!slot.keyboards[k].is_initialized() && kbd_free == kInvalidIndex) {
+                    kbd_free = k;
                 }
             }
-            if (!already && free_idx != kInvalidIndex) {
-                keel::discard(slot.pointers[free_idx].init(*m_pages, slot.xhci, dev));
+
+            bool ptr_already = kbd_has_companion_ptr;
+            usize ptr_free = kInvalidIndex;
+            for (usize p = 0u; p < kMaxPointersPerBus; ++p) {
+                if (slot.pointers[p].is_initialized() &&
+                    slot.pointers[p].slot_id() == dev.slot_id &&
+                    slot.pointers[p].iface_num() == iface.iface_num) {
+                    ptr_already = true;
+                }
+                if (!slot.pointers[p].is_initialized() && ptr_free == kInvalidIndex) {
+                    ptr_free = p;
+                }
+            }
+
+            if (kbd_already && ptr_already) continue;
+
+            HidReportLayout layout{};
+            const bool parsed = fetch_hid_report_descriptor(
+                slot.xhci, dev.slot_id, iface.iface_num, iface.hid_report_desc_len, layout
+            );
+            const bool want_kbd = parsed ? layout.has_keyboard : (iface.protocol == 0x01u);
+            const bool want_ptr = parsed ? layout.has_pointer : (iface.protocol == 0x02u);
+
+            // Single-endpoint composite HID interfaces (e.g. wireless keyboard+mouse combo dongles)
+            // are owned exclusively by UsbHidKeyboard, which demuxes pointer reports into its
+            // companion queue to avoid configuring the same Interrupt-IN endpoint twice.
+            bool kbd_attached = kbd_already;
+            if (want_kbd && !kbd_already && kbd_free != kInvalidIndex) {
+                if (slot.keyboards[kbd_free].init(
+                        *m_pages, slot.xhci, dev, &iface, parsed ? &layout : nullptr
+                    ).is_ok()) {
+                    kbd_attached = true;
+                }
+            }
+            if (want_ptr && !(want_kbd && kbd_attached) && !ptr_already && ptr_free != kInvalidIndex) {
+                keel::discard(slot.pointers[ptr_free].init(
+                    *m_pages, slot.xhci, dev, &iface, parsed ? &layout : nullptr
+                ));
             }
         }
     }
@@ -523,6 +539,16 @@ usize SystemSession::poll_usb_pointers(MutArrayRef<UsbPointerEvent> out_events) 
     for (usize i = 0u; i < kMaxXhciSlots && written < out_events.size(); ++i) {
         XhciSlot& slot = m_xhci_slots[i];
         if (!slot.active) continue;
+        for (usize k = 0u; k < kMaxKeyboardsPerBus && written < out_events.size(); ++k) {
+            if (!slot.keyboards[k].has_companion_pointer()) continue;
+            while (written < out_events.size()) {
+                if (auto ev = slot.keyboards[k].pop_companion_pointer()) {
+                    out_events[written++] = *ev;
+                } else {
+                    break;
+                }
+            }
+        }
         for (usize p = 0u; p < kMaxPointersPerBus && written < out_events.size(); ++p) {
             if (!slot.pointers[p].is_initialized()) continue;
             while (written < out_events.size()) {

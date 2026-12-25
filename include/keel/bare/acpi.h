@@ -27,6 +27,12 @@ struct AcpiInfo {
     u8 pcie_bus_end = 0u;
 
     u64 hpet_phys = 0u;
+
+    bool has_reset_reg = false;
+    u8 reset_reg_space = 0u; // 0 = SystemMemory (MMIO), 1 = SystemIO
+    u8 reset_reg_bit_width = 0u;
+    u64 reset_reg_addr = 0u;
+    u8 reset_value = 0u;
 };
 
 // Validates RSDP, RSDT/XSDT, MADT, MCFG, and HPET checksums and populates `AcpiInfo` (zero allocations).

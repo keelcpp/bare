@@ -156,6 +156,7 @@ Result<UsbParsedConfig> parse_usb_configuration(ByteRef raw_cfg) noexcept {
                 a.subclass = p[6];
                 a.protocol = p[7];
                 a.i_interface = p[8];
+                a.hid_report_desc_len = 0u;
                 a.cs_offset = 0u;
                 a.cs_length = 0u;
                 a.endpoint_count = 0u;
@@ -191,6 +192,18 @@ Result<UsbParsedConfig> parse_usb_configuration(ByteRef raw_cfg) noexcept {
             UsbEndpointInfo& ep = cfg.alts[cur_alt_idx].endpoints[cur_ep_idx];
             ep.max_burst = p[2];
             ep.ss_bytes_per_interval = as<u32>(read_le16(p + 4u));
+        } else if (dtype == 0x21u && dlen >= 9u && in_iface) {
+            // HID Class Descriptor (0x21): scan subordinate descriptor list for Report Descriptor (0x22)
+            UsbInterfaceAltInfo& a = cfg.alts[cur_alt_idx];
+            const usize num_descs = as<usize>(p[5]);
+            for (usize i = 0u; i < num_descs; ++i) {
+                const usize off = 6u + i * 3u;
+                if (off + 3u > dlen) break;
+                if (p[off] == 0x22u) {
+                    a.hid_report_desc_len = read_le16(p + off + 1u);
+                    break;
+                }
+            }
         } else if (dtype == 0x24u && in_iface) {
             // Class-specific Interface Descriptor (CDC, Audio AC/AS, etc.)
             UsbInterfaceAltInfo& a = cfg.alts[cur_alt_idx];

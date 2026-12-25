@@ -540,6 +540,7 @@ void test_synthetic_acpi(keel::bare::tests::TestStats& st) {
     constexpr keel::usize kMadtOff = 256u;
     constexpr keel::usize kMcfgOff = 512u;
     constexpr keel::usize kHpetOff = 768u;
+    constexpr keel::usize kFadtOff = 1024u;
 
     auto write_hdr = [&](keel::usize off, keel::StringRef sig, keel::u32 len) {
         for (keel::usize i = 0u; i < 4u; ++i) mem[off + i] = keel::as<keel::u8>(sig[i]);
@@ -586,12 +587,26 @@ void test_synthetic_acpi(keel::bare::tests::TestStats& st) {
     write_hdr(kHpetOff, "HPET", keel::as<keel::u32>(hpet.size()));
     finalize_sdt_checksum(mem.data() + kHpetOff, hpet.size());
 
+    // FADT ("FACP") with RESET_REG_SUP (bit 10) -> SystemIO port 0xCF9, ResetValue = 0x06
+    keel::Array<keel::u8> fadt;
+    fadt.resize(132u, keel::u8{0});
+    fadt[112] = 0x00u; fadt[113] = 0x04u; // bit 10 = RESET_REG_SUP
+    fadt[116] = 1u;   // AddressSpaceID = SystemIO
+    fadt[117] = 8u;   // RegisterBitWidth = 8
+    fadt[118] = 0u;   // RegisterBitOffset = 0
+    fadt[120] = 0xF9u; fadt[121] = 0x0Cu; // 0x0CF9
+    fadt[128] = 0x06u; // ResetValue
+    keel::mem_copy(mem.data() + kFadtOff, fadt.data(), fadt.size());
+    write_hdr(kFadtOff, "FACP", keel::as<keel::u32>(fadt.size()));
+    finalize_sdt_checksum(mem.data() + kFadtOff, fadt.size());
+
     // XSDT
     keel::Array<keel::u8> xsdt;
     xsdt.resize(36u, keel::u8{0});
     push_le64(xsdt, kBasePa + kMadtOff);
     push_le64(xsdt, kBasePa + kMcfgOff);
     push_le64(xsdt, kBasePa + kHpetOff);
+    push_le64(xsdt, kBasePa + kFadtOff);
     keel::mem_copy(mem.data() + kXsdtOff, xsdt.data(), xsdt.size());
     write_hdr(kXsdtOff, "XSDT", keel::as<keel::u32>(xsdt.size()));
     finalize_sdt_checksum(mem.data() + kXsdtOff, xsdt.size());
@@ -628,6 +643,9 @@ void test_synthetic_acpi(keel::bare::tests::TestStats& st) {
         st.check(a.ioapic_phys == 0xFEC00000ULL, "acpi.ioapic");
         st.check(a.pcie_ecam_phys == 0xB0000000ULL && a.pcie_bus_end == 255u, "acpi.mcfg");
         st.check(a.hpet_phys == 0xFED00000ULL, "acpi.hpet");
+        st.check(a.has_reset_reg && a.reset_reg_space == 1u &&
+                     a.reset_reg_addr == 0x0CF9ULL && a.reset_value == 0x06u,
+                 "acpi.fadt_reset_reg");
     }
 
     // Corrupt RSDP checksum.
@@ -1221,6 +1239,274 @@ void test_m6_host_subsystems(keel::bare::tests::TestStats& st) {
         st.check(pev.has_value() && pev->is_absolute && pev->buttons == 1u &&
                      pev->abs_x == 0x1234u && pev->abs_y == 0x5678u && pev->wheel == -1,
                  "usb.hid_tablet_decode");
+
+        // HID 1.11 Report Descriptor parser: 1) QEMU usb-tablet (absolute 0..32767 + 3 buttons + wheel).
+        {
+            const u8 tablet_desc[] = {
+                0x05u, 0x01u,       // Usage Page (Generic Desktop)
+                0x09u, 0x02u,       // Usage (Mouse)
+                0xA1u, 0x01u,       // Collection (Application)
+                0x09u, 0x01u,       //   Usage (Pointer)
+                0xA1u, 0x00u,       //   Collection (Physical)
+                0x05u, 0x09u,       //     Usage Page (Button)
+                0x19u, 0x01u,       //     Usage Min (1)
+                0x29u, 0x03u,       //     Usage Max (3)
+                0x15u, 0x00u,       //     Logical Min (0)
+                0x25u, 0x01u,       //     Logical Max (1)
+                0x95u, 0x03u,       //     Report Count (3)
+                0x75u, 0x01u,       //     Report Size (1)
+                0x81u, 0x02u,       //     Input (Data,Var,Abs)
+                0x95u, 0x01u,       //     Report Count (1)
+                0x75u, 0x05u,       //     Report Size (5)
+                0x81u, 0x01u,       //     Input (Const)
+                0x05u, 0x01u,       //     Usage Page (Generic Desktop)
+                0x09u, 0x30u,       //     Usage (X)
+                0x09u, 0x31u,       //     Usage (Y)
+                0x15u, 0x00u,       //     Logical Min (0)
+                0x26u, 0xFFu, 0x7Fu,//     Logical Max (32767)
+                0x75u, 0x10u,       //     Report Size (16)
+                0x95u, 0x02u,       //     Report Count (2)
+                0x81u, 0x02u,       //     Input (Data,Var,Abs)
+                0x09u, 0x38u,       //     Usage (Wheel)
+                0x15u, 0x81u,       //     Logical Min (-127)
+                0x25u, 0x7Fu,       //     Logical Max (127)
+                0x75u, 0x08u,       //     Report Size (8)
+                0x95u, 0x01u,       //     Report Count (1)
+                0x81u, 0x06u,       //     Input (Data,Var,Rel)
+                0xC0u,              //   End Collection
+                0xC0u,              // End Collection
+            };
+            HidReportLayout layout{};
+            st.check(parse_hid_report_descriptor(ByteRef(tablet_desc, sizeof(tablet_desc)), layout) &&
+                         layout.has_pointer && layout.pointer_is_absolute && !layout.uses_report_id,
+                     "usb.hid_desc_qemu_tablet_parse");
+            const auto ev = decode_hid_pointer_report_ex(layout, ByteRef(trep, sizeof(trep)), false);
+            st.check(ev.has_value() && ev->is_absolute && ev->buttons == 1u &&
+                         ev->abs_x == 0x1234u && ev->abs_y == 0x5678u && ev->wheel == -1,
+                     "usb.hid_desc_qemu_tablet_decode");
+        }
+
+        // 2) Modern 16-bit gaming mouse with Report ID = 2, 8 buttons, 16-bit signed relative X/Y, 8-bit wheel.
+        {
+            const u8 gmouse_desc[] = {
+                0x05u, 0x01u,       // Usage Page (Generic Desktop)
+                0x09u, 0x02u,       // Usage (Mouse)
+                0xA1u, 0x01u,       // Collection (Application)
+                0x85u, 0x02u,       //   Report ID (2)
+                0x05u, 0x09u,       //   Usage Page (Button)
+                0x19u, 0x01u, 0x29u, 0x08u,
+                0x15u, 0x00u, 0x25u, 0x01u,
+                0x95u, 0x08u, 0x75u, 0x01u,
+                0x81u, 0x02u,       //   Input (8 buttons)
+                0x05u, 0x01u,
+                0x09u, 0x30u, 0x09u, 0x31u,
+                0x16u, 0x01u, 0x80u,//   Logical Min (-32767)
+                0x26u, 0xFFu, 0x7Fu,//   Logical Max (32767)
+                0x75u, 0x10u, 0x95u, 0x02u,
+                0x81u, 0x06u,       //   Input (Data,Var,Rel 16-bit X/Y)
+                0x09u, 0x38u,
+                0x15u, 0x81u, 0x25u, 0x7Fu,
+                0x75u, 0x08u, 0x95u, 0x01u,
+                0x81u, 0x06u,       //   Input (Wheel)
+                0xC0u,
+            };
+            HidReportLayout layout{};
+            st.check(parse_hid_report_descriptor(ByteRef(gmouse_desc, sizeof(gmouse_desc)), layout) &&
+                         layout.has_pointer && !layout.pointer_is_absolute && layout.uses_report_id,
+                     "usb.hid_desc_gaming_mouse_parse");
+            // Report ID=2, btn=0x05, dx=+500 (0x01F4), dy=-300 (0xFED4), wheel=+2
+            const u8 rep[] = {0x02u, 0x05u, 0xF4u, 0x01u, 0xD4u, 0xFEu, 0x02u};
+            const auto ev = decode_hid_pointer_report_ex(layout, ByteRef(rep, sizeof(rep)), false);
+            st.check(ev.has_value() && !ev->is_absolute && ev->buttons == 0x05u &&
+                         ev->dx == 500 && ev->dy == -300 && ev->wheel == 2,
+                     "usb.hid_desc_gaming_mouse_decode");
+            // Wrong report ID must be ignored cleanly.
+            const u8 other[] = {0x09u, 0xFFu, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u};
+            st.check(!decode_hid_pointer_report_ex(layout, ByteRef(other, sizeof(other)), false).has_value(),
+                     "usb.hid_desc_wrong_report_id_ignored");
+        }
+
+        // 3) USB Touchscreen Digitizer (Tip Switch 0x42 + X/Y normalized 0..4095 -> 0..32767).
+        {
+            const u8 touch_desc[] = {
+                0x05u, 0x0Du,       // Usage Page (Digitizers)
+                0x09u, 0x04u,       // Usage (Touch Screen)
+                0xA1u, 0x01u,       // Collection (Application)
+                0x09u, 0x42u,       //   Usage (Tip Switch)
+                0x15u, 0x00u, 0x25u, 0x01u,
+                0x75u, 0x01u, 0x95u, 0x01u,
+                0x81u, 0x02u,       //   Input (Tip Switch)
+                0x75u, 0x07u, 0x95u, 0x01u,
+                0x81u, 0x03u,       //   Input (Const padding)
+                0x05u, 0x01u,       //   Usage Page (Generic Desktop)
+                0x09u, 0x30u, 0x09u, 0x31u,
+                0x15u, 0x00u,       //   Logical Min (0)
+                0x26u, 0xFFu, 0x0Fu,//   Logical Max (4095)
+                0x75u, 0x10u, 0x95u, 0x02u,
+                0x81u, 0x02u,       //   Input (Abs X/Y)
+                0xC0u,
+            };
+            HidReportLayout layout{};
+            st.check(parse_hid_report_descriptor(ByteRef(touch_desc, sizeof(touch_desc)), layout) &&
+                         layout.has_pointer && layout.pointer_is_absolute,
+                     "usb.hid_desc_touch_parse");
+            // Tip=1, X=4095 -> 32767, Y=0 -> 0
+            const u8 trep2[] = {0x01u, 0xFFu, 0x0Fu, 0x00u, 0x00u};
+            const auto ev = decode_hid_pointer_report_ex(layout, ByteRef(trep2, sizeof(trep2)), false);
+            st.check(ev.has_value() && ev->is_absolute && ev->buttons == 0x01u &&
+                         ev->abs_x == 32767u && ev->abs_y == 0u,
+                     "usb.hid_desc_touch_decode");
+        }
+
+        // 4) NKRO keyboard with Report ID = 1.
+        {
+            const u8 nkro_desc[] = {
+                0x05u, 0x01u,       // Usage Page (Generic Desktop)
+                0x09u, 0x06u,       // Usage (Keyboard)
+                0xA1u, 0x01u,       // Collection (Application)
+                0x85u, 0x01u,       //   Report ID (1)
+                0x05u, 0x07u,       //   Usage Page (Keyboard/Keypad)
+                0x19u, 0xE0u, 0x29u, 0xE7u,
+                0x15u, 0x00u, 0x25u, 0x01u,
+                0x75u, 0x01u, 0x95u, 0x08u,
+                0x81u, 0x02u,       //   Input (Modifiers)
+                0x19u, 0x00u, 0x29u, 0x77u,
+                0x75u, 0x01u, 0x95u, 0x78u, // 120-bit key bitmap (15 bytes)
+                0x81u, 0x02u,       //   Input (Data,Var,Abs bitmap)
+                0xC0u,
+            };
+            HidReportLayout layout{};
+            st.check(parse_hid_report_descriptor(ByteRef(nkro_desc, sizeof(nkro_desc)), layout) &&
+                         layout.has_keyboard && layout.uses_report_id,
+                     "usb.hid_desc_nkro_parse");
+            u8 nrep[17]{};
+            nrep[0] = 0x01u; // Report ID 1
+            nrep[1] = 0x02u; // Left Shift
+            // Usage 0x04 ('a') -> bit 4 -> payload byte 0, bit 4 -> nrep[2]
+            nrep[2] = 0x10u;
+            UsbKeyboardState ns{};
+            StaticArray<UsbKeyEvent, 8> nevs{};
+            char ntxt[16]{};
+            usize nlen = 0u;
+            const usize cnt = decode_hid_keyboard_report_ex(
+                layout, ByteRef(nrep, sizeof(nrep)), ns, nevs.as_mut_ref(), MutStringRef(ntxt, sizeof(ntxt)), nlen
+            );
+            st.check(cnt == 2u && StringRef(ntxt, nlen) == "A", "usb.hid_desc_nkro_decode");
+        }
+
+        // 5) 2-contact multi-touch USB touchscreen: secondary inactive finger (0, 0) must not overwrite Finger 0.
+        {
+            const u8 mt_desc[] = {
+                0x05u, 0x0Du,       // Usage Page (Digitizers)
+                0x09u, 0x04u,       // Usage (Touch Screen)
+                0xA1u, 0x01u,       // Collection (Application)
+                0x85u, 0x05u,       //   Report ID (5)
+                // Finger 0
+                0x09u, 0x22u,       //   Usage (Finger)
+                0xA1u, 0x02u,       //   Collection (Logical)
+                0x09u, 0x42u,       //     Usage (Tip Switch)
+                0x15u, 0x00u, 0x25u, 0x01u,
+                0x75u, 0x01u, 0x95u, 0x01u,
+                0x81u, 0x02u,       //     Input (Data,Var,Abs)
+                0x75u, 0x07u, 0x95u, 0x01u,
+                0x81u, 0x03u,       //     Input (Const padding)
+                0x05u, 0x01u,       //     Usage Page (Generic Desktop)
+                0x09u, 0x30u, 0x09u, 0x31u,
+                0x15u, 0x00u, 0x26u, 0xFFu, 0x0Fu, // 0..4095
+                0x75u, 0x10u, 0x95u, 0x02u,
+                0x81u, 0x02u,       //     Input (X, Y)
+                0xC0u,              //   End Collection
+                // Finger 1
+                0x05u, 0x0Du,       //   Usage Page (Digitizers)
+                0x09u, 0x22u,       //   Usage (Finger)
+                0xA1u, 0x02u,       //   Collection (Logical)
+                0x09u, 0x42u,       //     Usage (Tip Switch)
+                0x15u, 0x00u, 0x25u, 0x01u,
+                0x75u, 0x01u, 0x95u, 0x01u,
+                0x81u, 0x02u,       //     Input (Data,Var,Abs)
+                0x75u, 0x07u, 0x95u, 0x01u,
+                0x81u, 0x03u,       //     Input (Const padding)
+                0x05u, 0x01u,       //     Usage Page (Generic Desktop)
+                0x09u, 0x30u, 0x09u, 0x31u,
+                0x15u, 0x00u, 0x26u, 0xFFu, 0x0Fu, // 0..4095
+                0x75u, 0x10u, 0x95u, 0x02u,
+                0x81u, 0x02u,       //     Input (X, Y)
+                0xC0u,              //   End Collection
+                0xC0u,              // End Collection
+            };
+            HidReportLayout layout{};
+            st.check(parse_hid_report_descriptor(ByteRef(mt_desc, sizeof(mt_desc)), layout) &&
+                         layout.has_pointer && layout.pointer_is_absolute && layout.uses_report_id,
+                     "usb.hid_desc_multitouch_parse");
+            // Report ID=5; Finger 0: tip=1, x=2048 (0x0800), y=1024 (0x0400); Finger 1: tip=0, x=0, y=0
+            const u8 mt_rep[] = {
+                0x05u,
+                0x01u, 0x00u, 0x08u, 0x00u, 0x04u,
+                0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            };
+            const auto ev = decode_hid_pointer_report_ex(layout, ByteRef(mt_rep, sizeof(mt_rep)), false);
+            const u16 exp_x = keel::as<u16>((2048LL * 32767LL) / 4095LL);
+            const u16 exp_y = keel::as<u16>((1024LL * 32767LL) / 4095LL);
+            st.check(ev.has_value() && ev->is_absolute && ev->buttons == 0x01u &&
+                         ev->abs_x == exp_x && ev->abs_y == exp_y,
+                     "usb.hid_desc_multitouch_primary_contact");
+        }
+
+        // 6) Composite single-descriptor receiver (Report ID 1 = Keyboard, Report ID 2 = Mouse + Wheel).
+        {
+            const u8 combo_desc[] = {
+                // Report ID 1: 6KRO Keyboard
+                0x05u, 0x01u, 0x09u, 0x06u, 0xA1u, 0x01u,
+                0x85u, 0x01u,
+                0x05u, 0x07u, 0x19u, 0xE0u, 0x29u, 0xE7u,
+                0x15u, 0x00u, 0x25u, 0x01u, 0x75u, 0x01u, 0x95u, 0x08u, 0x81u, 0x02u,
+                0x75u, 0x08u, 0x95u, 0x01u, 0x81u, 0x01u,
+                0x95u, 0x06u, 0x75u, 0x08u, 0x15u, 0x00u, 0x25u, 0x65u,
+                0x05u, 0x07u, 0x19u, 0x00u, 0x29u, 0x65u, 0x81u, 0x00u,
+                0xC0u,
+                // Report ID 2: 12-bit packed relative mouse + buttons + wheel
+                0x05u, 0x01u, 0x09u, 0x02u, 0xA1u, 0x01u,
+                0x85u, 0x02u,
+                0x05u, 0x09u, 0x19u, 0x01u, 0x29u, 0x03u,
+                0x15u, 0x00u, 0x25u, 0x01u, 0x75u, 0x01u, 0x95u, 0x03u, 0x81u, 0x02u,
+                0x75u, 0x05u, 0x95u, 0x01u, 0x81u, 0x03u,
+                0x05u, 0x01u, 0x09u, 0x30u, 0x09u, 0x31u,
+                0x16u, 0x01u, 0xF8u, 0x26u, 0xFFu, 0x07u, // -2047..2047
+                0x75u, 0x0Cu, 0x95u, 0x02u, 0x81u, 0x06u, // 12-bit signed rel X, Y
+                0x09u, 0x38u, 0x15u, 0x81u, 0x25u, 0x7Fu,
+                0x75u, 0x08u, 0x95u, 0x01u, 0x81u, 0x06u, // 8-bit rel Wheel
+                0xC0u,
+            };
+            HidReportLayout layout{};
+            st.check(parse_hid_report_descriptor(ByteRef(combo_desc, sizeof(combo_desc)), layout) &&
+                         layout.uses_report_id && layout.has_keyboard && layout.has_pointer &&
+                         !layout.pointer_is_absolute,
+                     "usb.hid_desc_combo_parse");
+
+            UsbKeyboardState cs{};
+            StaticArray<UsbKeyEvent, 8> cevs{};
+            char ctxt[16]{};
+            usize clen = 0u;
+            const u8 ckrep[] = {0x01u, 0x00u, 0x00u, 0x04u, 0u, 0u, 0u, 0u, 0u}; // Report ID 1, key 'a'
+            const usize kc1 = decode_hid_keyboard_report_ex(
+                layout, ByteRef(ckrep, sizeof(ckrep)), cs, cevs.as_mut_ref(), MutStringRef(ctxt, sizeof(ctxt)), clen
+            );
+            st.check(kc1 == 1u && StringRef(ctxt, clen) == "a", "usb.hid_desc_combo_kbd_press");
+            st.check(!decode_hid_pointer_report_ex(layout, ByteRef(ckrep, sizeof(ckrep)), false).has_value(),
+                     "usb.hid_desc_combo_kbd_not_ptr");
+
+            // Report ID 2: buttons=0x01, dx=+300 (0x12C), dy=-50 (0xFCE in 12-bit two's complement), wheel=+1
+            // Packed 12-bit X/Y: byte0=0x2C, byte1=(0xE<<4)|0x1=0xE1, byte2=0xFC
+            const u8 cmrep[] = {0x02u, 0x01u, 0x2Cu, 0xE1u, 0xFCu, 0x01u};
+            const usize kc2 = decode_hid_keyboard_report_ex(
+                layout, ByteRef(cmrep, sizeof(cmrep)), cs, cevs.as_mut_ref(), MutStringRef(ctxt, sizeof(ctxt)), clen
+            );
+            st.check(kc2 == 0u && cs.keys[0] == 0x04u, "usb.hid_desc_combo_ptr_keeps_kbd_state");
+            const auto mev = decode_hid_pointer_report_ex(layout, ByteRef(cmrep, sizeof(cmrep)), false);
+            st.check(mev.has_value() && !mev->is_absolute && mev->buttons == 0x01u &&
+                         mev->dx == 300 && mev->dy == -50 && mev->wheel == 1,
+                     "usb.hid_desc_combo_ptr_12bit_decode");
+        }
 
         // MSC BOT CBW / CSW framing.
         const u8 cdb[6] = {0x12u, 0u, 0u, 0u, 36u, 0u};

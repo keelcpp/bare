@@ -121,6 +121,7 @@ void wrmsr_x64(u32 msr, u64 val) noexcept {
 } // namespace
 
 extern "C" {
+keel::u32 g_x86_use_xsave = 0u;
 extern void (*const bare_x86_isr_table[256])();
 void bare_x86_syscall_entry() noexcept;
 i32 bare_x86_64_user_copy(void* dst, const void* src, usize len) noexcept;
@@ -296,14 +297,39 @@ asm(
     "    swapgs\n"
     "1:\n"
     "    movq %rsp, %rbx\n"       // Save TrapFrame pointer (callee-saved in ms_abi)
-    "    andq $-16, %rsp\n"       // Guarantee 16-byte alignment for fxsave64 & ms_abi call
-    "    subq $512, %rsp\n"
+    "    andq $-64, %rsp\n"       // Guarantee 64-byte alignment for xsave64 / fxsave64 & ms_abi call
+    "    subq $1024, %rsp\n"
+    "    cmpl $0, g_x86_use_xsave(%rip)\n"
+    "    je .Lisr_fxsave\n"
+    "    xorl %eax, %eax\n"
+    "    movq %rax, 512(%rsp)\n"  // Zero 64-byte XSAVE header before xsave64 to prevent #GP
+    "    movq %rax, 520(%rsp)\n"
+    "    movq %rax, 528(%rsp)\n"
+    "    movq %rax, 536(%rsp)\n"
+    "    movq %rax, 544(%rsp)\n"
+    "    movq %rax, 552(%rsp)\n"
+    "    movq %rax, 560(%rsp)\n"
+    "    movq %rax, 568(%rsp)\n"
+    "    movl $7, %eax\n"
+    "    xorl %edx, %edx\n"
+    "    xsave64 (%rsp)\n"
+    "    jmp .Lisr_saved\n"
+    ".Lisr_fxsave:\n"
     "    fxsave64 (%rsp)\n"
+    ".Lisr_saved:\n"
     "    subq $32, %rsp\n"        // ms_abi 32-byte shadow space (stays 16-byte aligned)
     "    movq %rbx, %rcx\n"       // 1st arg: X86TrapFrame*
     "    call bare_x86_64_handle_exception\n"
     "    addq $32, %rsp\n"
+    "    cmpl $0, g_x86_use_xsave(%rip)\n"
+    "    je .Lisr_fxrstor\n"
+    "    movl $7, %eax\n"
+    "    xorl %edx, %edx\n"
+    "    xrstor64 (%rsp)\n"
+    "    jmp .Lisr_restored\n"
+    ".Lisr_fxrstor:\n"
     "    fxrstor64 (%rsp)\n"
+    ".Lisr_restored:\n"
     "    movq %rbx, %rsp\n"
     "    testb $3, 144(%rsp)\n"
     "    jz 2f\n"
@@ -405,16 +431,41 @@ asm(
     "    pushq %rdi\n"
     "    pushq %rax\n"
     "    movq %rsp, %rbx\n"
-    "    andq $-16, %rsp\n"
-    "    subq $512, %rsp\n"
+    "    andq $-64, %rsp\n"
+    "    subq $1024, %rsp\n"
+    "    cmpl $0, g_x86_use_xsave(%rip)\n"
+    "    je .Lsys_fxsave\n"
+    "    xorl %eax, %eax\n"
+    "    movq %rax, 512(%rsp)\n"  // Zero 64-byte XSAVE header before xsave64 to prevent #GP
+    "    movq %rax, 520(%rsp)\n"
+    "    movq %rax, 528(%rsp)\n"
+    "    movq %rax, 536(%rsp)\n"
+    "    movq %rax, 544(%rsp)\n"
+    "    movq %rax, 552(%rsp)\n"
+    "    movq %rax, 560(%rsp)\n"
+    "    movq %rax, 568(%rsp)\n"
+    "    movl $7, %eax\n"
+    "    xorl %edx, %edx\n"
+    "    xsave64 (%rsp)\n"
+    "    jmp .Lsys_saved\n"
+    ".Lsys_fxsave:\n"
     "    fxsave64 (%rsp)\n"
+    ".Lsys_saved:\n"
     "    subq $32, %rsp\n"
     "    sti\n"
     "    movq %rbx, %rcx\n"
     "    callq bare_x86_64_handle_syscall\n"
     "    cli\n"
     "    addq $32, %rsp\n"
+    "    cmpl $0, g_x86_use_xsave(%rip)\n"
+    "    je .Lsys_fxrstor\n"
+    "    movl $7, %eax\n"
+    "    xorl %edx, %edx\n"
+    "    xrstor64 (%rsp)\n"
+    "    jmp .Lsys_restored\n"
+    ".Lsys_fxrstor:\n"
     "    fxrstor64 (%rsp)\n"
+    ".Lsys_restored:\n"
     "    movq %rbx, %rsp\n"
     "    popq %rax\n"
     "    popq %rdi\n"
@@ -548,6 +599,42 @@ asm(
     ".text\n"
 );
 
+static void cpuid_x64(u32 leaf, u32 subleaf, u32& eax, u32& ebx, u32& ecx, u32& edx) noexcept {
+    asm volatile("cpuid"
+                 : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                 : "a"(leaf), "c"(subleaf));
+}
+
+static bool enable_cpu_xsave_avx() noexcept {
+    u32 max_leaf = 0u, eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    cpuid_x64(0u, 0u, max_leaf, ebx, ecx, edx);
+    if (max_leaf < 0xDu) return false;
+    cpuid_x64(1u, 0u, eax, ebx, ecx, edx);
+    constexpr u32 kXsaveBit = u32{1} << 26;
+    constexpr u32 kAvxBit = u32{1} << 28;
+    if ((ecx & (kXsaveBit | kAvxBit)) != (kXsaveBit | kAvxBit)) {
+        return false;
+    }
+
+    u64 cr4 = 0u;
+    asm volatile(
+        "mov %%cr4, %0\n"
+        "or $(1 << 18), %0\n"
+        "mov %0, %%cr4\n"
+        : "=&r"(cr4)
+        :
+        : "memory"
+    );
+
+    cpuid_x64(0xDu, 0u, eax, ebx, ecx, edx);
+    if ((eax & 0x7u) != 0x7u) {
+        return false;
+    }
+    asm volatile("xsetbv" : : "c"(u32{0}), "a"(u32{7}), "d"(u32{0}) : "memory");
+    cpuid_x64(0xDu, 0u, eax, ebx, ecx, edx);
+    return ebx <= 1024u;
+}
+
 void x86_64_init_cpu_gdt_tss(u32 cpu_id, u64 ist1_top, u64 ist2_top) noexcept {
     if (cpu_id >= kMaxCpus) return;
     // Enable CR4.OSFXSR (bit 9) and CR4.OSXMMEXCPT (bit 10) for fxsave64 / fxrstor64 in ISRs.
@@ -560,6 +647,12 @@ void x86_64_init_cpu_gdt_tss(u32 cpu_id, u64 ist1_top, u64 ist2_top) noexcept {
         :
         : "memory"
     );
+    const bool xsave_ok = enable_cpu_xsave_avx();
+    if (cpu_id == 0u) {
+        g_x86_use_xsave = xsave_ok ? 1u : 0u;
+    } else if (!xsave_ok) {
+        g_x86_use_xsave = 0u;
+    }
 
     u64* gdt = g_percpu_gdt[cpu_id];
     Tss64& tss = g_percpu_tss[cpu_id];

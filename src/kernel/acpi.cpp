@@ -111,6 +111,26 @@ void parse_hpet(ByteRef tbl, AcpiInfo& out) noexcept {
     }
 }
 
+void parse_fadt(ByteRef tbl, AcpiInfo& out) noexcept {
+    // ACPI 2.0+ FADT ("FACP"): Flags at offset 112 (bit 10 = RESET_REG_SUP),
+    // ResetReg GAS at offset 116 (12 bytes), ResetValue at offset 128.
+    if (tbl.size() < 129u) return;
+    const u32 flags = read_le32(tbl.data() + 112u);
+    if ((flags & (u32{1} << 10)) == 0u) return;
+    const u8 space = tbl[116];
+    const u8 bit_width = tbl[117];
+    const u8 bit_offset = tbl[118];
+    const u64 addr = read_le64(tbl.data() + 120u);
+    const u8 val = tbl[128];
+    if (addr != 0u && bit_offset == 0u && (space == 0u || space == 1u)) {
+        out.has_reset_reg = true;
+        out.reset_reg_space = space;
+        out.reset_reg_bit_width = bit_width;
+        out.reset_reg_addr = addr;
+        out.reset_value = val;
+    }
+}
+
 } // namespace
 
 Result<AcpiInfo> parse_acpi_tables(u64 rsdp_phys, AcpiTableReader read_phys) noexcept {
@@ -177,6 +197,8 @@ Result<AcpiInfo> parse_acpi_tables(u64 rsdp_phys, AcpiTableReader read_phys) noe
             parse_mcfg(tbl, info);
         } else if (tbl_sig == "HPET") {
             parse_hpet(tbl, info);
+        } else if (tbl_sig == "FACP") {
+            parse_fadt(tbl, info);
         }
     }
 

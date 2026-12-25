@@ -358,6 +358,55 @@ else()
         target_compile_options(keel_bare PRIVATE -Werror)
     endif()
 
+    # Optional freestanding Google Highway runtime dispatch target (`hwy`) for SIMD kernels.
+    set(_KEEL_HWY_SRC_DIR "")
+    if(DEFINED FETCHCONTENT_SOURCE_DIR_HIGHWAY AND EXISTS "${FETCHCONTENT_SOURCE_DIR_HIGHWAY}/hwy/highway.h")
+        set(_KEEL_HWY_SRC_DIR "${FETCHCONTENT_SOURCE_DIR_HIGHWAY}")
+    else()
+        foreach(_HWY_CAND
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/_deps/highway-src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../../../keelcpp/fft/build/_deps/highway-src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../fft/build/_deps/highway-src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../image/build/_deps/highway-src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../vmath/build/_deps/highway-src"
+        )
+            if(EXISTS "${_HWY_CAND}/hwy/highway.h")
+                get_filename_component(_KEEL_HWY_SRC_DIR "${_HWY_CAND}" ABSOLUTE)
+                break()
+            endif()
+        endforeach()
+    endif()
+    if(_KEEL_HWY_SRC_DIR AND NOT TARGET hwy)
+        add_library(keel_bare_hwy STATIC src/pal/hwy_freestanding.cpp)
+        add_library(hwy ALIAS keel_bare_hwy)
+        target_compile_features(keel_bare_hwy PUBLIC cxx_std_20)
+        target_include_directories(keel_bare_hwy SYSTEM PUBLIC
+            "$<BUILD_INTERFACE:${_KEEL_HWY_SRC_DIR}>"
+            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/freestanding_hwy_inc>"
+        )
+        foreach(_SYS_INC IN LISTS _FREESTANDING_SYS_INCS)
+            target_include_directories(keel_bare_hwy SYSTEM PUBLIC "$<BUILD_INTERFACE:${_SYS_INC}>")
+        endforeach()
+        target_include_directories(keel_bare_hwy PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${KEEL_ROOT_DIR}/include"
+        )
+        target_compile_definitions(keel_bare_hwy PUBLIC HWY_NO_LIBCXX=1 HWY_STATIC_DEFINE=1 PRIVATE KEEL_FREESTANDING=1)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_compile_options(keel_bare_hwy PUBLIC -Wno-gnu-zero-variadic-macro-arguments)
+        endif()
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+            # Match x86_64 kernel XSAVE/XRSTOR state area (XCR0 = 0x7: X87 | SSE | AVX/YMM).
+            target_compile_definitions(keel_bare_hwy PUBLIC
+                "HWY_DISABLED_TARGETS=(HWY_AVX3|HWY_AVX3_DL|HWY_AVX3_ZEN4|HWY_AVX3_SPR)"
+            )
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+            target_compile_definitions(keel_bare_hwy PUBLIC HWY_HAVE_RUNTIME_DISPATCH=0 HWY_COMPILE_ONLY_STATIC=1)
+        else()
+            target_compile_definitions(keel_bare_hwy PUBLIC HWY_HAVE_RUNTIME_DISPATCH=0 HWY_COMPILE_ONLY_EMU128=1)
+        endif()
+    endif()
+
     set(KEEL_NET_ROOT_DIR "")
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/net/include/keel/net.h")
         set(KEEL_NET_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/net")

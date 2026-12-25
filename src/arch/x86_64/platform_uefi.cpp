@@ -172,7 +172,7 @@ struct EfiBootServices {
     void* unload_image;
     EfiStatus(EFIAPI* exit_boot_services)(EfiHandle image_handle, usize map_key);
     void* get_next_monotonic_count;
-    void* stall;
+    EfiStatus(EFIAPI* stall)(usize microseconds);
     void* set_watchdog_timer;
     void* connect_controller;
     void* disconnect_controller;
@@ -279,8 +279,30 @@ inline void cpuid(u32 leaf, u32 subleaf, u32& eax, u32& ebx, u32& ecx, u32& edx)
 
 constexpr u16 kCom1Port = 0x3F8u;
 constexpr u16 kDebugExitPort = 0xF4u;
+constexpr u16 kPciResetPort = 0xCF9u;
+
+constinit bool g_serial_present = false;
+constinit bool g_acpi_valid = false;
+constinit u64 g_uefi_stall_tsc_hz = 0u;
 
 void serial_init() noexcept {
+    // Probe COM1 presence before touching UART FIFO/TX on modern laptops without LPC/eSPI UART.
+    const u8 lsr = inb(kCom1Port + 5u);
+    if (lsr == 0xFFu) {
+        g_serial_present = false;
+        return;
+    }
+    const u8 old_scr = inb(kCom1Port + 7u);
+    outb(kCom1Port + 7u, 0x5Au);
+    const bool ok1 = (inb(kCom1Port + 7u) == 0x5Au);
+    outb(kCom1Port + 7u, 0xA5u);
+    const bool ok2 = (inb(kCom1Port + 7u) == 0xA5u);
+    outb(kCom1Port + 7u, old_scr);
+    if (!ok1 || !ok2) {
+        g_serial_present = false;
+        return;
+    }
+
     outb(kCom1Port + 1u, 0x00u);
     outb(kCom1Port + 3u, 0x80u);
     outb(kCom1Port + 0u, 0x01u);
@@ -288,13 +310,28 @@ void serial_init() noexcept {
     outb(kCom1Port + 3u, 0x03u);
     outb(kCom1Port + 2u, 0xC7u);
     outb(kCom1Port + 4u, 0x0Bu);
+    g_serial_present = true;
 }
 
 void serial_put_char(char c) noexcept {
+    if (!g_serial_present) {
+        return;
+    }
+    u32 spins = 0u;
     while ((inb(kCom1Port + 5u) & 0x20u) == 0u) {
+        if (++spins >= 65536u) {
+            g_serial_present = false;
+            return;
+        }
         cpu_relax();
     }
     outb(kCom1Port, as<u8>(c));
+}
+
+[[nodiscard]] bool is_hypervisor_present() noexcept {
+    u32 eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    cpuid(1u, 0u, eax, ebx, ecx, edx);
+    return (ecx & (u32{1} << 31)) != 0u;
 }
 
 void run_global_constructors() noexcept {
@@ -405,14 +442,27 @@ void harvest_smbios_oem_video_args(const EfiSystemTable* st) noexcept {
 }
 
 void calibrate_tsc_freq() noexcept {
-    // 1. Fast path: CPUID leaf 0x15 (TSC / core crystal clock ratio).
+    // 1. Fast path: CPUID leaf 0x15 (TSC / core crystal clock ratio). Per Intel SDM Vol. 3B §19.7.3,
+    //    leaf 0x16 base MHz is only safe as an immediate TSC source when 0x15 returned a valid ratio
+    //    with ECX == 0 (Intel 6th-10th Gen Skylake-Comet Lake). When denom == 0 (e.g. hypervisors),
+    //    prefer HPET and UEFI Stall calibration before falling back to leaf 0x16.
     u32 max_leaf = 0u, ebx = 0u, ecx = 0u, edx = 0u;
     cpuid(0u, 0u, max_leaf, ebx, ecx, edx);
+    u32 cpuid16_mhz = 0u;
+    if (max_leaf >= 0x16u) {
+        u32 base_mhz = 0u, max_mhz = 0u, bus_mhz = 0u, unused_edx = 0u;
+        cpuid(0x16u, 0u, base_mhz, max_mhz, bus_mhz, unused_edx);
+        cpuid16_mhz = base_mhz & 0xFFFFu;
+    }
     if (max_leaf >= 0x15u) {
         u32 denom = 0u, numer = 0u, crystal_hz = 0u, unused_edx = 0u;
         cpuid(0x15u, 0u, denom, numer, crystal_hz, unused_edx);
         if (denom != 0u && numer != 0u && crystal_hz != 0u) {
             g_tsc_freq_hz = (as<u64>(crystal_hz) * as<u64>(numer)) / as<u64>(denom);
+            return;
+        }
+        if (denom != 0u && numer != 0u && crystal_hz == 0u && cpuid16_mhz >= 100u) {
+            g_tsc_freq_hz = as<u64>(cpuid16_mhz) * 1000000ULL;
             return;
         }
     }
@@ -429,13 +479,17 @@ void calibrate_tsc_freq() noexcept {
             const u64 target_ticks = 10000000000000ULL / period_fs; // 10 ms in HPET ticks
             const u64 h0 = *hpet_cnt;
             const u64 t0 = monotonic_ticks();
+            u32 spins = 0u;
             while ((*hpet_cnt - h0) < target_ticks) {
+                if (++spins >= 50000000u) {
+                    break;
+                }
                 cpu_relax();
             }
             const u64 t1 = monotonic_ticks();
             const u64 h1 = *hpet_cnt;
             const u64 dt_hpet = h1 - h0;
-            if (dt_hpet > 0u && t1 > t0) {
+            if (spins < 50000000u && dt_hpet > 0u && t1 > t0) {
                 const u64 dt_tsc = t1 - t0;
                 // Overflow-safe 64-bit computation (avoids __udivti3 128-bit runtime libcalls).
                 const u64 q_h = dt_hpet / 1000000ULL;
@@ -453,6 +507,21 @@ void calibrate_tsc_freq() noexcept {
             }
         }
     }
+
+    // 3. Fallback: early UEFI BootServices->Stall(25 ms) measurement (covers AMD Ryzen & HPET-less PCs).
+    if (g_uefi_stall_tsc_hz >= 100000000ULL && g_uefi_stall_tsc_hz <= 20000000000ULL) {
+        g_tsc_freq_hz = g_uefi_stall_tsc_hz;
+        return;
+    }
+
+    // 4. Standalone CPUID 0x16 base frequency fallback when neither HPET nor UEFI Stall succeeded.
+    if (cpuid16_mhz >= 100u) {
+        g_tsc_freq_hz = as<u64>(cpuid16_mhz) * 1000000ULL;
+        return;
+    }
+
+    // 5. Last-resort safe nominal frequency so timer math never divides by zero.
+    g_tsc_freq_hz = 2000000000ULL;
 }
 
 bool try_rdrand64(u64& out) noexcept {
@@ -480,7 +549,7 @@ constexpr usize kBootBitmapWords = 65536u; // 512 KiB .bss -> manages up to 16 G
 
 alignas(64) u64 g_boot_bitmap[kBootBitmapWords]{};
 alignas(64) PhysRange g_harvested_ranges[PageBitmapAllocator::kMaxRawRanges]{};
-alignas(16) u8 g_mem_map_buf[32768]{};
+alignas(16) u8 g_mem_map_buf[65536]{};
 constinit PageBitmapAllocator g_boot_pages{};
 
 } // namespace
@@ -542,8 +611,23 @@ Error hw_random_bytes(MutByteRef out) noexcept {
 }
 
 [[noreturn]] void qemu_exit(bool success) noexcept {
-    // isa-debug-exit exits QEMU with `(val << 1) | 1`: 0x10 -> 33, 0x11 -> 35.
-    outl(kDebugExitPort, success ? 0x10u : 0x11u);
+    // Only poke QEMU's isa-debug-exit port when running under a hypervisor.
+    if (is_hypervisor_present()) {
+        // isa-debug-exit exits QEMU with `(val << 1) | 1`: 0x10 -> 33, 0x11 -> 35.
+        outl(kDebugExitPort, success ? 0x10u : 0x11u);
+    }
+    // On real hardware (or if hypervisor exit returned), use ACPI FADT ResetReg then PCI 0xCF9.
+    if (g_acpi_valid && g_acpi_info.has_reset_reg) {
+        if (g_acpi_info.reset_reg_space == 1u) {
+            outb(as<u16>(g_acpi_info.reset_reg_addr), g_acpi_info.reset_value);
+        } else if (g_acpi_info.reset_reg_space == 0u) {
+            volatile u8* reg = static_cast<volatile u8*>(phys_to_virt(g_acpi_info.reset_reg_addr));
+            if (reg) {
+                *reg = g_acpi_info.reset_value;
+            }
+        }
+    }
+    outb(kPciResetPort, 0x06u);
     halt_forever();
 }
 
@@ -743,6 +827,32 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
     }
     keel::bare::x86_64_set_ap_trampoline_phys(tramp_phys);
 
+    // 4b. Parse ACPI tables and calibrate TSC via BootServices->Stall BEFORE ExitBootServices
+    //     while UEFI's full identity map covers EfiReservedMemoryType / ACPI regions safely.
+    if (rsdp_phys != 0u) {
+        const auto acpi_res = keel::bare::parse_acpi_tables(
+            rsdp_phys,
+            [](keel::u64 pa, keel::usize len) noexcept -> keel::ByteRef {
+                return keel::ByteRef(reinterpret_cast<const keel::u8*>(keel::as<keel::usize>(pa)), len);
+            }
+        );
+        if (acpi_res.is_ok()) {
+            keel::bare::g_acpi_info = acpi_res.value();
+            keel::bare::g_acpi_valid = true;
+        }
+    }
+    if (bs->stall != nullptr) {
+        const keel::u64 t0 = keel::bare::monotonic_ticks();
+        const auto st_stall = bs->stall(25000u); // 25 ms = 1/40 s
+        const keel::u64 t1 = keel::bare::monotonic_ticks();
+        if (st_stall == keel::bare::kEfiSuccess && t1 > t0) {
+            const keel::u64 est_hz = (t1 - t0) * 40ULL;
+            if (est_hz >= 100000000ULL && est_hz <= 20000000000ULL) {
+                keel::bare::g_uefi_stall_tsc_hz = est_hz;
+            }
+        }
+    }
+
     // 5. Get memory map and call ExitBootServices.
     keel::usize map_entries = 0u;
     keel::usize map_desc_size = 0u;
@@ -881,8 +991,9 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
     // Eagerly run .CRT$XDU dynamic thread_local initializers for the BSP thread.
     keel::bare::tls_run_current_thread_inits();
 
-    // 9. Parse ACPI tables via HHDM, enforce UC MMIO on discovered ACPI regions, and calibrate TSC frequency.
-    if (rsdp_phys != 0u) {
+    // 9. Enforce UC MMIO on ACPI regions parsed before ExitBootServices (or fallback via HHDM)
+    //    and calibrate TSC frequency.
+    if (!keel::bare::g_acpi_valid && rsdp_phys != 0u) {
         const auto acpi_res = keel::bare::parse_acpi_tables(
             rsdp_phys,
             [](keel::u64 pa, keel::usize len) noexcept -> keel::ByteRef {
@@ -891,19 +1002,25 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         );
         if (acpi_res.is_ok()) {
             keel::bare::g_acpi_info = acpi_res.value();
-            keel::discard(keel::bare::x86_64_ensure_mmio_uc(keel::bare::g_acpi_info.hpet_phys, keel::bare::kPageSize));
-            keel::discard(keel::bare::x86_64_ensure_mmio_uc(keel::bare::g_acpi_info.lapic_phys, keel::bare::kPageSize));
-            keel::discard(keel::bare::x86_64_ensure_mmio_uc(keel::bare::g_acpi_info.ioapic_phys, keel::bare::kPageSize));
-            if (keel::bare::g_acpi_info.pcie_ecam_phys != 0u &&
-                keel::bare::g_acpi_info.pcie_bus_end >= keel::bare::g_acpi_info.pcie_bus_start) {
-                const keel::usize bus_count =
-                    keel::as<keel::usize>(keel::as<keel::u32>(keel::bare::g_acpi_info.pcie_bus_end -
-                                                              keel::bare::g_acpi_info.pcie_bus_start) + 1u);
-                keel::discard(keel::bare::x86_64_ensure_mmio_uc(
-                    keel::bare::g_acpi_info.pcie_ecam_phys,
-                    bus_count * (1024u * 1024u)
-                ));
-            }
+            keel::bare::g_acpi_valid = true;
+        }
+    }
+    if (keel::bare::g_acpi_valid) {
+        keel::discard(keel::bare::x86_64_ensure_mmio_uc(keel::bare::g_acpi_info.hpet_phys, keel::bare::kPageSize));
+        keel::discard(keel::bare::x86_64_ensure_mmio_uc(keel::bare::g_acpi_info.lapic_phys, keel::bare::kPageSize));
+        keel::discard(keel::bare::x86_64_ensure_mmio_uc(keel::bare::g_acpi_info.ioapic_phys, keel::bare::kPageSize));
+        if (keel::bare::g_acpi_info.has_reset_reg && keel::bare::g_acpi_info.reset_reg_space == 0u) {
+            keel::discard(keel::bare::x86_64_ensure_mmio_uc(keel::bare::g_acpi_info.reset_reg_addr, keel::bare::kPageSize));
+        }
+        if (keel::bare::g_acpi_info.pcie_ecam_phys != 0u &&
+            keel::bare::g_acpi_info.pcie_bus_end >= keel::bare::g_acpi_info.pcie_bus_start) {
+            const keel::usize bus_count =
+                keel::as<keel::usize>(keel::as<keel::u32>(keel::bare::g_acpi_info.pcie_bus_end -
+                                                          keel::bare::g_acpi_info.pcie_bus_start) + 1u);
+            keel::discard(keel::bare::x86_64_ensure_mmio_uc(
+                keel::bare::g_acpi_info.pcie_ecam_phys,
+                bus_count * (1024u * 1024u)
+            ));
         }
     }
     keel::bare::calibrate_tsc_freq();
