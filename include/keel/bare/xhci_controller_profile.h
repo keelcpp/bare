@@ -48,6 +48,7 @@ void register_builtin_xhci_controller_profiles() noexcept;
 
 // Built-in isolated xHCI controller profiles (src/usb/controllers/xhci_*.cpp).
 [[nodiscard]] const XhciControllerProfile& xhci_profile_intel_pch() noexcept;
+[[nodiscard]] const XhciControllerProfile& xhci_profile_amd_fch() noexcept;
 [[nodiscard]] const XhciControllerProfile& xhci_profile_qemu() noexcept;
 
 // Portable, host-testable Intel PCH xHCI helpers.

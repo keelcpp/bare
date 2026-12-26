@@ -1,6 +1,7 @@
 #include "keel/bare/ps2_kbd.h"
 #if defined(KEEL_FREESTANDING) && defined(__x86_64__)
 #include "keel/bare/irq.h"
+#include "keel/bare/spinlock.h"
 #endif
 
 namespace keel::bare {
@@ -79,6 +80,83 @@ void ps2_drain_obf() noexcept {
         }
         keel::discard(ps2_inb(kPortData));
     }
+}
+
+struct I8042ByteRing {
+    static constexpr usize kCap = 64u;
+    u8 data[kCap]{};
+    usize head = 0u;
+    usize tail = 0u;
+    usize count = 0u;
+
+    void clear() noexcept { head = 0u; tail = 0u; count = 0u; }
+    void push(u8 b) noexcept {
+        if (count >= kCap) {
+            head = (head + 1u) % kCap;
+            --count;
+        }
+        data[tail] = b;
+        tail = (tail + 1u) % kCap;
+        ++count;
+    }
+    [[nodiscard]] bool pop(u8& out) noexcept {
+        if (count == 0u) return false;
+        out = data[head];
+        head = (head + 1u) % kCap;
+        --count;
+        return true;
+    }
+};
+
+constinit IrqSpinLock g_i8042_lock{};
+constinit I8042ByteRing g_kbd_ring{};
+constinit I8042ByteRing g_aux_ring{};
+
+void i8042_service_ports_locked() noexcept {
+    for (u32 i = 0u; i < 32u; ++i) {
+        const u8 st = ps2_inb(kPortStatus);
+        if (st == 0xFFu || (st & kStatusOutputFull) == 0u) {
+            break;
+        }
+        const u8 b = ps2_inb(kPortData);
+        if ((st & kStatusAuxData) != 0u) {
+            g_aux_ring.push(b);
+        } else {
+            g_kbd_ring.push(b);
+        }
+    }
+}
+
+[[nodiscard]] bool ps2_aux_send_byte(u8 val, u8& out_resp) noexcept {
+    if (!ps2_wait_ibf_clear()) return false;
+    ps2_outb(kPortStatus, 0xD4u); // Write next byte to AUX (Port 2)
+    if (!ps2_wait_ibf_clear()) return false;
+    ps2_outb(kPortData, val);
+    u8 st = 0u;
+    for (u32 tries = 0u; tries < 8u; ++tries) {
+        if (!ps2_wait_obf_set(st)) return false;
+        const u8 b = ps2_inb(kPortData);
+        if ((st & kStatusAuxData) != 0u) {
+            out_resp = b;
+            return true;
+        }
+        g_kbd_ring.push(b);
+    }
+    return false;
+}
+
+[[nodiscard]] bool ps2_aux_read_byte(u8& out_byte) noexcept {
+    u8 st = 0u;
+    for (u32 tries = 0u; tries < 8u; ++tries) {
+        if (!ps2_wait_obf_set(st)) return false;
+        const u8 b = ps2_inb(kPortData);
+        if ((st & kStatusAuxData) != 0u) {
+            out_byte = b;
+            return true;
+        }
+        g_kbd_ring.push(b);
+    }
+    return false;
 }
 #endif
 
@@ -245,20 +323,10 @@ bool Ps2Keyboard::poll_event(Ps2KeyEvent& out_event) noexcept {
     out_event = Ps2KeyEvent{};
 #if defined(KEEL_FREESTANDING) && defined(__x86_64__)
     if (!m_present) return false;
-    for (u32 i = 0u; i < 16u; ++i) {
-        const u8 status = ps2_inb(kPortStatus);
-        if (status == 0xFFu) {
-            m_present = false;
-            return false;
-        }
-        if ((status & kStatusOutputFull) == 0u) {
-            return false;
-        }
-        const u8 data = ps2_inb(kPortData);
-        // Ignore AUX (PS/2 touchpad/mouse) bytes so they never corrupt keyboard decoding.
-        if ((status & kStatusAuxData) != 0u) {
-            continue;
-        }
+    IrqSpinLockGuard guard(g_i8042_lock);
+    i8042_service_ports_locked();
+    u8 data = 0u;
+    while (g_kbd_ring.pop(data)) {
         if (m_decoder.feed_byte(data, out_event)) {
             return true;
         }
@@ -281,6 +349,163 @@ char Ps2Keyboard::poll_ascii() noexcept {
         }
     }
     return '\0';
+}
+
+void Ps2MouseDecoder::reset() noexcept {
+    m_cycle = 0u;
+    m_packet[0] = 0u;
+    m_packet[1] = 0u;
+    m_packet[2] = 0u;
+    m_packet[3] = 0u;
+}
+
+void Ps2MouseDecoder::set_intellimouse(bool has_wheel, bool has_five_buttons) noexcept {
+    m_has_wheel = has_wheel;
+    m_has_five_buttons = has_five_buttons;
+    reset();
+}
+
+bool Ps2MouseDecoder::feed_byte(u8 byte, Ps2MouseEvent& out_event) noexcept {
+    out_event = Ps2MouseEvent{};
+    if (m_cycle == 0u) {
+        // Bit 3 of byte 0 is always 1 in valid PS/2 mouse packets; reject desynced bytes.
+        if ((byte & 0x08u) == 0u) {
+            return false;
+        }
+        m_packet[0] = byte;
+        m_cycle = 1u;
+        return false;
+    }
+    m_packet[m_cycle++] = byte;
+    const u8 need = m_has_wheel ? 4u : 3u;
+    if (m_cycle < need) {
+        return false;
+    }
+    m_cycle = 0u;
+
+    const u8 b0 = m_packet[0];
+    // Discard overflowed packets.
+    if ((b0 & 0xC0u) != 0u) {
+        return false;
+    }
+
+    i32 raw_dx = as<i32>(m_packet[1]);
+    i32 raw_dy = as<i32>(m_packet[2]);
+    if ((b0 & 0x10u) != 0u) raw_dx -= 256;
+    if ((b0 & 0x20u) != 0u) raw_dy -= 256;
+
+    out_event.buttons = as<u8>(b0 & 0x07u);
+    out_event.dx = as<i16>(raw_dx);
+    out_event.dy = as<i16>(-raw_dy); // PS/2 +Y is up; screen +Y is down.
+
+    if (m_has_wheel) {
+        const u8 b3 = m_packet[3];
+        if (m_has_five_buttons) {
+            if ((b3 & 0x10u) != 0u) out_event.buttons |= 0x08u;
+            if ((b3 & 0x20u) != 0u) out_event.buttons |= 0x10u;
+            i8 z = as<i8>(b3 & 0x0Fu);
+            if ((z & 0x08) != 0) z = as<i8>(z | 0xF0);
+            out_event.wheel = as<i8>(-z); // Positive wheel = scroll up
+        } else {
+            out_event.wheel = as<i8>(-as<i8>(b3));
+        }
+    }
+    return true;
+}
+
+Error Ps2Mouse::init() noexcept {
+    m_decoder.reset();
+    m_present = false;
+#if defined(KEEL_FREESTANDING) && defined(__x86_64__)
+    IrqSpinLockGuard guard(g_i8042_lock);
+    if (ps2_inb(kPortStatus) == 0xFFu) {
+        return Error{ErrorCode::NotFound, 0};
+    }
+    g_aux_ring.clear();
+
+    // Enable Auxiliary PS/2 Port (Port 2).
+    if (!ps2_wait_ibf_clear()) {
+        return Error{ErrorCode::NotFound, 0};
+    }
+    ps2_outb(kPortStatus, 0xA8u);
+
+    // Ensure AUX clock is enabled (clear bit 5) and AUX IRQ masked (clear bit 1) for clean polling.
+    if (!ps2_wait_ibf_clear()) {
+        return Error{ErrorCode::NotFound, 0};
+    }
+    ps2_outb(kPortStatus, 0x20u);
+    u8 ccb_st = 0u;
+    if (!ps2_wait_obf_set(ccb_st)) {
+        return Error{ErrorCode::NotFound, 0};
+    }
+    u8 ccb = ps2_inb(kPortData);
+    ccb = as<u8>(ccb & ~0x22u);
+    if (!ps2_wait_ibf_clear()) {
+        return Error{ErrorCode::NotFound, 0};
+    }
+    ps2_outb(kPortStatus, 0x60u);
+    if (!ps2_wait_ibf_clear()) {
+        return Error{ErrorCode::NotFound, 0};
+    }
+    ps2_outb(kPortData, ccb);
+
+    u8 ack = 0u;
+    if (!ps2_aux_send_byte(0xF6u, ack) || ack != 0xFAu) { // Set Defaults
+        return Error{ErrorCode::NotFound, 0};
+    }
+
+    // Attempt IntelliMouse wheel sequence: set sample rate 200, 100, 80 -> Get ID (expect 3).
+    bool has_wheel = false;
+    bool has_5btn = false;
+    const u8 im_seq[3] = {200u, 100u, 80u};
+    bool seq_ok = true;
+    for (u8 rate : im_seq) {
+        if (!ps2_aux_send_byte(0xF3u, ack) || ack != 0xFAu ||
+            !ps2_aux_send_byte(rate, ack) || ack != 0xFAu) {
+            seq_ok = false;
+            break;
+        }
+    }
+    if (seq_ok && ps2_aux_send_byte(0xF2u, ack) && ack == 0xFAu) {
+        u8 dev_id = 0u;
+        if (ps2_aux_read_byte(dev_id)) {
+            if (dev_id == 3u) {
+                has_wheel = true;
+            } else if (dev_id == 4u) {
+                has_wheel = true;
+                has_5btn = true;
+            }
+        }
+    }
+    m_decoder.set_intellimouse(has_wheel, has_5btn);
+
+    if (!ps2_aux_send_byte(0xF4u, ack) || ack != 0xFAu) { // Enable Data Reporting
+        return Error{ErrorCode::IoError, 0};
+    }
+    m_present = true;
+    return Error::ok();
+#else
+    return Error{ErrorCode::NotSupported, 0};
+#endif
+}
+
+bool Ps2Mouse::poll_event(Ps2MouseEvent& out_event) noexcept {
+    out_event = Ps2MouseEvent{};
+#if defined(KEEL_FREESTANDING) && defined(__x86_64__)
+    if (!m_present) return false;
+    IrqSpinLockGuard guard(g_i8042_lock);
+    i8042_service_ports_locked();
+    u8 data = 0u;
+    while (g_aux_ring.pop(data)) {
+        if (m_decoder.feed_byte(data, out_event)) {
+            return true;
+        }
+    }
+    return false;
+#else
+    keel::discard(out_event);
+    return false;
+#endif
 }
 
 } // namespace keel::bare

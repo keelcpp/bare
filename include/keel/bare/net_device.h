@@ -5,6 +5,7 @@
 #include "keel/function_ref.h"
 #include "keel/ref.h"
 #include "keel/static_array.h"
+#include "keel/string.h"
 
 namespace keel::bare {
 
@@ -17,6 +18,8 @@ public:
 
     [[nodiscard]] virtual MacAddr mac_addr() const noexcept = 0;
     [[nodiscard]] virtual u32 mtu() const noexcept { return 1500u; }
+    [[nodiscard]] virtual bool is_link_up() const noexcept { return true; }
+    [[nodiscard]] virtual StringRef driver_name() const noexcept { return "net"; }
 
     // Transmits a single raw Ethernet II frame.
     [[nodiscard]] virtual Error send_frame(ByteRef frame) noexcept = 0;

@@ -27,6 +27,8 @@ public:
 
     [[nodiscard]] MacAddr mac_addr() const noexcept override { return m_mac; }
     [[nodiscard]] u32 mtu() const noexcept override { return 1500u; }
+    [[nodiscard]] bool is_link_up() const noexcept override;
+    [[nodiscard]] StringRef driver_name() const noexcept override { return "intel-e1000"; }
 
     [[nodiscard]] Error send_frame(ByteRef frame) noexcept override;
     [[nodiscard]] usize poll_rx(FunctionRef<void(ByteRef)> on_frame) noexcept override;

@@ -516,4 +516,28 @@ void AmdDisplayDevice::display_move_cursor(u32 x, u32 y, bool visible) noexcept 
     }
 }
 
+Error AmdDisplayDevice::display_set_backlight_percent(u8 percent) noexcept {
+    LockGuard<Mutex> lk(m_display_mu);
+    if (!m_initialized || !m_mmio) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const u8 clamped = (percent < 1u) ? 1u : ((percent > 100u) ? 100u : percent);
+    // Standard DCE/DCN BL_PWM_CNTL byte offset when firmware already enabled eDP PWM.
+    constexpr usize kDceBlPwmCntl = 0x64DCu;
+    constexpr usize kDcnBlPwmCntl = 0x4FE8u;
+    const usize reg = is_dcn() ? kDcnBlPwmCntl : kDceBlPwmCntl;
+    const u32 cur = m_mmio->read32(reg);
+    if (cur == 0u || cur == 0xFFFFFFFFu) {
+        return Error{ErrorCode::NotSupported, 0};
+    }
+    const u32 period = (cur >> 16) & 0xFFFFu;
+    if (period == 0u) {
+        return Error{ErrorCode::NotSupported, 0};
+    }
+    const u32 duty = as<u32>((as<u64>(period) * as<u64>(clamped)) / 100ULL);
+    m_mmio->write32(reg, (cur & 0xFFFF0000u) | ((duty == 0u ? 1u : duty) & 0xFFFFu));
+    m_backlight_pct = clamped;
+    return Error::ok();
+}
+
 } // namespace keel::bare

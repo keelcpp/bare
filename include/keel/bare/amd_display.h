@@ -132,6 +132,8 @@ public:
                                   u32 y,
                                   bool visible) noexcept override;
     void display_move_cursor(u32 x, u32 y, bool visible = true) noexcept override;
+    [[nodiscard]] u8 display_backlight_percent() const noexcept override { return m_backlight_pct; }
+    [[nodiscard]] Error display_set_backlight_percent(u8 percent) noexcept override;
 
 private:
     bool m_initialized = false;
@@ -160,6 +162,7 @@ private:
     u32 m_cursor_hot_x = 0u;
     u32 m_cursor_hot_y = 0u;
     bool m_cursor_uploaded = false;
+    u8 m_backlight_pct = 100u;
     mutable Mutex m_display_mu{};
 };
 

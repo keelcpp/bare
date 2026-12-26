@@ -19,7 +19,7 @@ namespace {
 } // namespace
 
 BlockCache::~BlockCache() noexcept {
-    keel::discard(flush());
+    shutdown();
 }
 
 Error BlockCache::init(BlockDevice& backend, usize max_cached_blocks, Allocator* alloc) noexcept {
@@ -327,6 +327,26 @@ void BlockCache::invalidate_all() noexcept {
     m_head = kNil;
     m_tail = kNil;
     m_used = 0u;
+}
+
+void BlockCache::shutdown() noexcept {
+    LockGuard<Mutex> lk(m_mu);
+    if (m_backend != nullptr) {
+        keel::discard(flush_dirty_locked(true));
+        m_backend = nullptr;
+    }
+    m_block_size = 0u;
+    m_block_count = 0u;
+    m_capacity = 0u;
+    m_head = kNil;
+    m_tail = kNil;
+    m_used = 0u;
+    m_stats = BlockCacheStats{};
+    m_slab.clear();
+    m_slots.clear();
+    m_buckets.clear();
+    m_dirty_scratch.clear();
+    m_coalesce_buf.clear();
 }
 
 BlockCacheStats BlockCache::stats() const noexcept {

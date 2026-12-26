@@ -23,6 +23,7 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/kernel/fdt.cpp
     src/kernel/ipc_kernel.cpp
     src/kernel/irq.cpp
+    src/kernel/laptop_power.cpp
     src/kernel/mmu_common.cpp
     src/kernel/page_alloc.cpp
     src/kernel/process.cpp
@@ -38,13 +39,28 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/elf/elf_format.cpp
     src/elf/kmod_loader.cpp
     src/drivers/e1000.cpp
+    src/drivers/input/dw_i2c.cpp
+    src/drivers/input/i2c_hid.cpp
     src/drivers/input/ps2_kbd_x86.cpp
+    src/drivers/net/nic_intel_e1000e.cpp
+    src/drivers/net/nic_intel_igc.cpp
+    src/drivers/net/nic_realtek_r8169.cpp
+    src/drivers/net/nic_registry.cpp
     src/drivers/nvme.cpp
     src/drivers/pcie.cpp
     src/drivers/ram_block_device.cpp
+    src/drivers/storage/ahci.cpp
+    src/drivers/storage/sdhci_pci.cpp
+    src/drivers/storage/vmd_pci.cpp
     src/drivers/loopback_net_device.cpp
     src/drivers/virtio_blk.cpp
     src/drivers/virtio_net.cpp
+    src/audio/hda_codec_registry.cpp
+    src/audio/hda_controller.cpp
+    src/audio/usb_audio_adapter.cpp
+    src/audio/codecs/hda_codec_generic.cpp
+    src/audio/codecs/hda_codec_realtek_alc.cpp
+    src/audio/codecs/hda_codec_hdmi.cpp
     src/net_stack/net_core.cpp
     src/net_stack/tcp.cpp
     src/net_stack/udp_dhcp_dns.cpp
@@ -82,12 +98,15 @@ set(KEEL_BARE_PORTABLE_SOURCES
     src/usb/xhci.cpp
     src/usb/xhci_controller_registry.cpp
     src/usb/controllers/xhci_intel_pch.cpp
+    src/usb/controllers/xhci_amd_fch.cpp
     src/usb/controllers/xhci_qemu.cpp
     src/usb/usb_core.cpp
     src/usb/usb_hub.cpp
     src/usb/usb_hid.cpp
     src/usb/usb_msc.cpp
     src/usb/usb_net.cpp
+    src/usb/net/usb_net_cdc_ncm.cpp
+    src/usb/net/usb_net_rtl8153.cpp
     src/usb/usb_audio_card_registry.cpp
     src/usb/cards/card_motu_m_series.cpp
     src/usb/usb_audio_desc.cpp
@@ -163,6 +182,10 @@ if(NOT KEEL_BARE_FREESTANDING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/boards"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/input"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/net"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/storage"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/audio"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/audio/codecs"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/elf"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/fs"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/net_stack"
@@ -176,6 +199,7 @@ if(NOT KEEL_BARE_FREESTANDING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/usb"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/usb/controllers"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/usb/cards"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/usb/net"
                 "${CMAKE_CURRENT_SOURCE_DIR}/apps/live"
             STANDALONE_HEADERS ${KEEL_BARE_BUILD_TESTS}
             TEST_NAME test_guidelines_headers

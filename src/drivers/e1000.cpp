@@ -87,6 +87,11 @@ u32 E1000Device::reg32(usize off) const noexcept {
     return *reinterpret_cast<const volatile u32*>(m_mmio + off);
 }
 
+bool E1000Device::is_link_up() const noexcept {
+    if (!m_mmio || !m_initialized) return false;
+    return (reg32(0x0008u) & 0x02u) != 0u;
+}
+
 void E1000Device::write_reg32(usize off, u32 val) const noexcept {
     *reinterpret_cast<volatile u32*>(m_mmio + off) = val;
 }
@@ -142,9 +147,10 @@ Error E1000Device::init_pci(PageBitmapAllocator& pages, PcieBus& bus, const Pcie
     LockGuard<Mutex> rx_lk(m_rx_mu);
 
     const bool known_id = (dev.device_id == 0x100Eu || dev.device_id == 0x100Fu ||
-                           dev.device_id == 0x1004u || dev.device_id == 0x10D3u);
-    const bool net_class = (dev.class_code == 0x02u && dev.subclass == 0x00u);
-    if (dev.vendor_id != 0x8086u || (!known_id && !net_class)) {
+                           dev.device_id == 0x1004u || dev.device_id == 0x100Cu ||
+                           dev.device_id == 0x100Du || dev.device_id == 0x107Cu ||
+                           dev.device_id == 0x10D3u);
+    if (dev.vendor_id != 0x8086u || !known_id) {
         return Error{ErrorCode::NotFound, 0};
     }
     if (!dev.bars[0].is_mmio || dev.bars[0].phys_addr == 0u || dev.bars[0].size < 0x4000u) {

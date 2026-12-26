@@ -10,16 +10,22 @@
 #include "keel/bare/fdt.h"
 #include "keel/bare/gpu_hal.h"
 #include "keel/bare/gpu_ir.h"
+#include "keel/bare/hda_audio.h"
+#include "keel/bare/hda_codec.h"
+#include "keel/bare/i2c_hid.h"
 #include "keel/bare/intel_gpu.h"
 #include "keel/bare/ipc_kernel.h"
 #include "keel/bare/kmod.h"
+#include "keel/bare/laptop_power.h"
 #include "keel/bare/mmu.h"
 #include "keel/bare/mtrr.h"
+#include "keel/bare/nic_drivers.h"
 #include "keel/bare/page_alloc.h"
 #include "keel/bare/ps2_kbd.h"
 #include "keel/bare/ramfb.h"
 #include "keel/bare/rockchip_mali_gpu.h"
 #include "keel/bare/rpi_gpu.h"
+#include "keel/bare/storage_drivers.h"
 #include "keel/bare/usb.h"
 #include "keel/bare/usb_audio.h"
 #include "keel/bare/usb_audio_card.h"
@@ -2312,7 +2318,7 @@ void test_m7_2_host_subsystems(keel::bare::tests::TestStats& st) {
         st.check(qemu != nullptr && qemu->name == "qemu-xhci" &&
                      qemu->use_explicit_isoch_frame_id && qemu->is_virtualized,
                  "m7_2.xhci_prof_qemu");
-        const XhciControllerProfile* generic = find_xhci_controller_profile(0x1022u, 0x1639u);
+        const XhciControllerProfile* generic = find_xhci_controller_profile(0x1B21u, 0x1242u);
         st.check(generic == nullptr, "m7_2.xhci_prof_generic_null");
 
         // Adaptive Isochronous queue depth (virtualized vs physical hardware).
@@ -3898,6 +3904,686 @@ void test_mock_mmio_amd_rpi_mali(keel::bare::tests::TestStats& st, keel::bare::P
     keel::println("[PASS] MockMMIO AMD (IPDS/DCN/DCE) + RPi (Mbox/HVS/V3D) + Rockchip/Mali (VOP2/LPAE/JM/CSF)");
 }
 
+// ============================================================================
+// Laptop Driver Suite Host Tests (ACPI S5/ISO/I2C, PS/2 AUX, DW I2C/I2C-HID,
+// AMD xHCI, HDA + DSP Bypass + Codec Profiles, NICs, AHCI, SDHCI, Backlight)
+// ============================================================================
+class MockHdaMmioIo final : public keel::bare::GpuMmioIo {
+public:
+    keel::Array<keel::u8> regs{};
+    keel::u32 ppctl_writes = 0u;
+    keel::u32 last_ppctl = 0xFFFFFFFFu;
+    keel::u32 codec_vid = 0x10EC0256u; // Realtek ALC256
+    bool dual_hdmi_and_alc = false;
+    keel::u64 corb_pa = 0u;
+    keel::u64 rirb_pa = 0u;
+    keel::u16 corb_wp = 0u;
+    keel::u16 rirb_wp = 0u;
+    bool hp_sense = false;
+
+    MockHdaMmioIo() {
+        regs.resize(0x4000u, keel::u8{0});
+        // GCAP: OSS=1, ISS=1 (offset 0x00)
+        const keel::u32 gcap = (1u << 12) | (1u << 8);
+        keel::mem_copy(regs.data() + 0x00u, &gcap, 4u);
+        // STATESTS = bit 0 (codec 0 present) at 0x0E (high16 of 0x0C)
+        const keel::u32 wakes = 1u << 16;
+        keel::mem_copy(regs.data() + 0x0Cu, &wakes, 4u);
+        // GCAPLL -> ext cap at 0x200 with cap_id=3 (Processing Pipe), GPROCEN bit 30 set
+        const keel::u32 gcapll = 0x200u;
+        const keel::u32 pp_hdr = (3u << 16);
+        const keel::u32 ppctl = (1u << 30);
+        keel::mem_copy(regs.data() + 0x10u, &gcapll, 4u);
+        keel::mem_copy(regs.data() + 0x200u, &pp_hdr, 4u);
+        keel::mem_copy(regs.data() + 0x204u, &ppctl, 4u);
+    }
+
+    keel::u16 read16(keel::usize off) const noexcept override {
+        if (off == 0x58u) return rirb_wp;
+        if (off + 2u > regs.size()) return 0u;
+        keel::u16 v = 0u;
+        keel::mem_copy(&v, regs.data() + off, 2u);
+        return v;
+    }
+
+    void write16(keel::usize off, keel::u16 v) noexcept override {
+        if (off == 0x58u && (v & 0x8000u) != 0u) { rirb_wp = 0u; return; }
+        if (off == 0x48u) { write32(0x48u, keel::as<keel::u32>(v)); return; }
+        if (off + 2u <= regs.size()) {
+            keel::mem_copy(regs.data() + off, &v, 2u);
+        }
+    }
+
+    keel::u32 read32(keel::usize off) const noexcept override {
+        if (off == 0x58u) return keel::as<keel::u32>(rirb_wp);
+        if (off + 4u > regs.size()) return 0u;
+        keel::u32 v = 0u;
+        keel::mem_copy(&v, regs.data() + off, 4u);
+        return v;
+    }
+
+    void write32(keel::usize off, keel::u32 v) noexcept override {
+        if (off == 0x204u) { ++ppctl_writes; last_ppctl = v; }
+        if (off == 0x40u) corb_pa = (corb_pa & 0xFFFFFFFF00000000ULL) | v;
+        if (off == 0x44u) corb_pa = (corb_pa & 0x00000000FFFFFFFFULL) | (keel::as<keel::u64>(v) << 32);
+        if (off == 0x50u) rirb_pa = (rirb_pa & 0xFFFFFFFF00000000ULL) | v;
+        if (off == 0x54u) rirb_pa = (rirb_pa & 0x00000000FFFFFFFFULL) | (keel::as<keel::u64>(v) << 32);
+        if (off == 0x58u && (v & 0x8000u) != 0u) { rirb_wp = 0u; return; }
+        if (off == 0x48u && corb_pa != 0u && rirb_pa != 0u) {
+            corb_wp = keel::as<keel::u16>(v & 0xFFu);
+            const auto* corb = reinterpret_cast<const keel::u32*>(keel::as<keel::usize>(corb_pa));
+            auto* rirb = reinterpret_cast<keel::u64*>(keel::as<keel::usize>(rirb_pa));
+            const keel::u32 cmd = corb[corb_wp];
+            const keel::u8 cad = keel::as<keel::u8>((cmd >> 28) & 0x0Fu);
+            const keel::u16 nid = keel::as<keel::u16>((cmd >> 20) & 0x7Fu);
+            const keel::u32 verb = cmd & 0xFFFFFu;
+            keel::u32 resp = 0u;
+            const keel::u32 active_vid = dual_hdmi_and_alc ? ((cad == 0u) ? 0x8086280Bu : ((cad == 2u) ? 0x10EC0256u : 0u)) : codec_vid;
+            if (nid == 0u && verb == 0xF0000u) resp = active_vid;
+            else if (nid == 0u && verb == 0xF0004u) resp = (1u << 16) | 1u; // AFG = nid 1
+            else if (nid == 1u && verb == 0xF0005u) resp = 0x01u;            // AFG type = Audio
+            else if (nid == 1u && verb == 0xF0004u) resp = (2u << 16) | 4u; // nodes 2..5
+            else if (nid == 2u && verb == 0xF0009u) resp = (0u << 20) | (1u << 2); // DAC + outamp
+            else if (nid == 3u && verb == 0xF0009u) resp = (1u << 20) | (1u << 1); // ADC + inamp
+            else if (nid == 4u && verb == 0xF0009u) resp = (4u << 20) | (1u << 2); // Speaker Pin
+            else if (nid == 4u && verb == 0xF1C00u) resp = (1u << 20);             // DefDev = Speaker
+            else if (nid == 4u && verb == 0xF000Eu) resp = 1u;
+            else if (nid == 4u && verb == 0xF0200u) resp = 2u;                     // connected to DAC 2
+            else if (nid == 4u && verb == 0xF000Cu) resp = 1u << 16;               // EAPD
+            else if (nid == 5u && verb == 0xF0009u) resp = (4u << 20) | (1u << 2); // HP Pin
+            else if (nid == 5u && verb == 0xF1C00u) resp = (2u << 20);             // DefDev = HP Out
+            else if (nid == 5u && verb == 0xF000Eu) resp = 1u;
+            else if (nid == 5u && verb == 0xF0200u) resp = 2u;
+            else if (nid == 5u && verb == 0xF0900u) resp = hp_sense ? (1u << 31) : 0u;
+            rirb_wp = keel::as<keel::u16>((rirb_wp + 1u) & 0xFFu);
+            rirb[rirb_wp] = keel::as<keel::u64>(resp);
+            return;
+        }
+        if (off + 4u <= regs.size()) {
+            keel::mem_copy(regs.data() + off, &v, 4u);
+        }
+    }
+
+    keel::usize window_size() const noexcept override { return regs.size(); }
+};
+
+class MockAhciMmioIo final : public keel::bare::GpuMmioIo {
+public:
+    keel::Array<keel::u8> regs{};
+    keel::StaticArray<keel::u8, 16u * 512u> disk{};
+
+    MockAhciMmioIo() {
+        regs.resize(0x1000u, keel::u8{0});
+        write32(0x0Cu, 1u);          // PI: port 0 implemented
+        write32(0x128u, 0x00000113u); // SSTS: DET=3
+        write32(0x124u, 0x00000101u); // SIG: ATA
+    }
+
+    keel::u32 read32(keel::usize off) const noexcept override {
+        if (off + 4u > regs.size()) return 0u;
+        keel::u32 v = 0u;
+        keel::mem_copy(&v, regs.data() + off, 4u);
+        return v;
+    }
+
+    void write32(keel::usize off, keel::u32 v) noexcept override {
+        if (off == 0x110u || off == 0x210u) {
+            const keel::u32 zero = 0u;
+            keel::mem_copy(regs.data() + off, &zero, 4u); // W1C PxIS
+            return;
+        }
+        if (off == 0x118u || off == 0x218u) {
+            // Mirror ST/FRE into CR/FR immediately for deterministic mock
+            const keel::u32 nv = (v & 0x0011u) | (((v & 0x01u) ? (1u << 15) : 0u)) | (((v & 0x10u) ? (1u << 14) : 0u));
+            keel::mem_copy(regs.data() + off, &nv, 4u);
+            return;
+        }
+        if ((off == 0x138u || off == 0x238u) && (v & 1u) != 0u) {
+            const keel::usize po = (off == 0x238u) ? 0x200u : 0x100u;
+            const keel::u64 clb = keel::as<keel::u64>(read32(po + 0x00u)) | (keel::as<keel::u64>(read32(po + 0x04u)) << 32);
+            const auto* cl = reinterpret_cast<const keel::u8*>(keel::as<keel::usize>(clb));
+            keel::u32 ctba = 0u, ctbau = 0u;
+            keel::mem_copy(&ctba, cl + 8u, 4u);
+            keel::mem_copy(&ctbau, cl + 12u, 4u);
+            const auto* tbl = reinterpret_cast<const keel::u8*>(keel::as<keel::usize>(keel::as<keel::u64>(ctba) | (keel::as<keel::u64>(ctbau) << 32)));
+            const keel::u8 cmd = tbl[2];
+            const keel::u64 lba = keel::as<keel::u64>(tbl[4]) | (keel::as<keel::u64>(tbl[5]) << 8) | (keel::as<keel::u64>(tbl[6]) << 16);
+            const keel::usize secs = keel::as<keel::usize>(tbl[12]) | (keel::as<keel::usize>(tbl[13]) << 8);
+            keel::u32 dba = 0u, dbau = 0u;
+            keel::mem_copy(&dba, tbl + 0x80u, 4u);
+            keel::mem_copy(&dbau, tbl + 0x84u, 4u);
+            auto* data = reinterpret_cast<keel::u8*>(keel::as<keel::usize>(keel::as<keel::u64>(dba) | (keel::as<keel::u64>(dbau) << 32)));
+            if (cmd == 0xECu) {
+                keel::u16 id_words[256]{};
+                id_words[100] = (po == 0x200u) ? 32u : 16u;
+                keel::mem_copy(data, id_words, 512u);
+            } else if (cmd == 0x25u && (lba + secs) * 512u <= disk.size()) {
+                keel::mem_copy(data, disk.data() + lba * 512u, secs * 512u);
+            } else if (cmd == 0x35u && (lba + secs) * 512u <= disk.size()) {
+                keel::mem_copy(disk.data() + lba * 512u, data, secs * 512u);
+            }
+            const keel::u32 zero = 0u;
+            keel::mem_copy(regs.data() + off, &zero, 4u);
+            return;
+        }
+        if (off + 4u <= regs.size()) {
+            keel::mem_copy(regs.data() + off, &v, 4u);
+        }
+    }
+
+    keel::usize window_size() const noexcept override { return regs.size(); }
+};
+
+class MockSdhciMmioIo final : public keel::bare::GpuMmioIo {
+public:
+    keel::Array<keel::u8> regs{};
+    keel::StaticArray<keel::u8, 4u * 512u> card{};
+    keel::u32 cur_lba = 0u;
+    keel::usize word_idx = 0u;
+    bool app_cmd = false;
+
+    MockSdhciMmioIo() {
+        regs.resize(0x100u, keel::u8{0});
+        write32(0x24u, 1u << 16); // Card inserted
+    }
+
+    keel::u16 read16(keel::usize off) const noexcept override {
+        if (off == 0x2Cu) return keel::as<keel::u16>(read_raw16(off) | 0x0002u); // Internal clock stable
+        return read_raw16(off);
+    }
+
+    void write16(keel::usize off, keel::u16 v) noexcept override {
+        if (off == 0x30u || off == 0x32u) {
+            const keel::u16 cur = read_raw16(off);
+            write_raw16(off, keel::as<keel::u16>(cur & ~v)); // W1C
+            return;
+        }
+        if (off == 0x0Eu) {
+            const keel::u8 cmd = keel::as<keel::u8>((v >> 8) & 0x3Fu);
+            const keel::u32 arg = read_raw(0x08u);
+            if (cmd == 55u) app_cmd = true;
+            else if (cmd == 41u && app_cmd) {
+                app_cmd = false;
+                write_raw(0x10u, (1u << 31) | (1u << 30)); // Ready + SDHC
+            } else if (cmd == 3u) {
+                write_raw(0x10u, 0x12340000u);
+            } else if (cmd == 17u || cmd == 24u) {
+                cur_lba = arg;
+                word_idx = 0u;
+            }
+            write_raw16(0x30u, 0x0033u); // CC | TC | BWR | BRR
+        }
+        write_raw16(off, v);
+    }
+
+    keel::u32 read32(keel::usize off) const noexcept override {
+        if (off == 0x2Cu) return read_raw(off) | 0x02u; // Internal clock stable
+        if (off == 0x20u && cur_lba < 4u && word_idx < 128u) {
+            keel::u32 w = 0u;
+            keel::mem_copy(&w, card.data() + keel::as<keel::usize>(cur_lba) * 512u + word_idx * 4u, 4u);
+            const_cast<MockSdhciMmioIo*>(this)->word_idx++;
+            return w;
+        }
+        return read_raw(off);
+    }
+
+    void write32(keel::usize off, keel::u32 v) noexcept override {
+        if (off == 0x20u && cur_lba < 4u && word_idx < 128u) {
+            keel::mem_copy(card.data() + keel::as<keel::usize>(cur_lba) * 512u + word_idx * 4u, &v, 4u);
+            ++word_idx;
+            return;
+        }
+        if (off == 0x0Cu) {
+            const keel::u8 cmd = keel::as<keel::u8>((v >> 24) & 0x3Fu);
+            const keel::u32 arg = read_raw(0x08u);
+            if (cmd == 55u) app_cmd = true;
+            else if (cmd == 41u && app_cmd) {
+                app_cmd = false;
+                write_raw(0x10u, (1u << 31) | (1u << 30)); // Ready + SDHC
+            } else if (cmd == 3u) {
+                write_raw(0x10u, 0x12340000u);
+            } else if (cmd == 17u || cmd == 24u) {
+                cur_lba = arg;
+                word_idx = 0u;
+            }
+            write_raw(0x30u, 0x01u); // Command complete
+        }
+        write_raw(off, v);
+    }
+
+    keel::usize window_size() const noexcept override { return regs.size(); }
+
+private:
+    keel::u32 read_raw(keel::usize off) const noexcept {
+        if (off + 4u > regs.size()) return 0u;
+        keel::u32 v = 0u;
+        keel::mem_copy(&v, regs.data() + off, 4u);
+        return v;
+    }
+    void write_raw(keel::usize off, keel::u32 v) noexcept {
+        if (off + 4u <= regs.size()) keel::mem_copy(regs.data() + off, &v, 4u);
+    }
+    keel::u16 read_raw16(keel::usize off) const noexcept {
+        if (off + 2u > regs.size()) return 0u;
+        keel::u16 v = 0u;
+        keel::mem_copy(&v, regs.data() + off, 2u);
+        return v;
+    }
+    void write_raw16(keel::usize off, keel::u16 v) noexcept {
+        if (off + 2u <= regs.size()) keel::mem_copy(regs.data() + off, &v, 2u);
+    }
+};
+
+class MockNicMmioIo final : public keel::bare::GpuMmioIo {
+public:
+    keel::Array<keel::u8> regs{};
+    bool link_up = true;
+    keel::u32 tx_doorbells = 0u;
+    bool saw_unaligned_rtl_write = false;
+    bool saw_cr_before_rcr = false;
+    bool cr_enabled = false;
+
+    explicit MockNicMmioIo(keel::usize sz = 0x10000u) {
+        regs.resize(sz, keel::u8{0});
+    }
+
+    void write16(keel::usize off, keel::u16 v) noexcept override {
+        if (off + 2u <= regs.size()) keel::mem_copy(regs.data() + off, &v, 2u);
+    }
+
+    keel::u32 read32(keel::usize off) const noexcept override {
+        if (off == 0x08u) return link_up ? 0x02u : 0x00u; // Intel STATUS.LU
+        if (off == 0x6Cu) return link_up ? 0x02u : 0x00u; // Realtek PHYstatus
+        if (off + 4u > regs.size()) return 0u;
+        keel::u32 v = 0u;
+        keel::mem_copy(&v, regs.data() + off, 4u);
+        return v;
+    }
+
+    void write32(keel::usize off, keel::u32 v) noexcept override {
+        if (off == 0x3Eu || off == 0xDAu) saw_unaligned_rtl_write = true;
+        if (off == 0x44u && cr_enabled) saw_cr_before_rcr = true;
+        if (off == 0x3818u || off == 0xE018u || off == 0x38u || off == 0x90u) ++tx_doorbells;
+        if (off + 4u <= regs.size()) keel::mem_copy(regs.data() + off, &v, 4u);
+    }
+
+    void write8(keel::usize off, keel::u8 v) noexcept override {
+        if (off == 0x38u || off == 0x90u) ++tx_doorbells;
+        if (off == 0x37u) {
+            v = keel::as<keel::u8>(v & ~0x10u); // Reset auto-completes
+            cr_enabled = ((v & 0x0Cu) == 0x0Cu);
+        }
+        if (off < regs.size()) regs[off] = v;
+    }
+
+    keel::usize window_size() const noexcept override { return regs.size(); }
+};
+
+class MockDwI2cMmioIo final : public keel::bare::GpuMmioIo {
+public:
+    keel::Array<keel::u8> regs{};
+    keel::u32 lpss_reset = 0u;
+    keel::u32 write_cmds = 0u;
+
+    MockDwI2cMmioIo() {
+        regs.resize(0x300u, keel::u8{0});
+        write32(0xFCu, 0x44570140u); // DW I2C magic
+    }
+
+    keel::u32 read32(keel::usize off) const noexcept override {
+        if (off == 0x204u) return lpss_reset;
+        if (off == 0x9Cu) return 0u; // IC_ENABLE_STATUS disabled when polled
+        if (off == 0x70u) return 0x06u; // TFNF | TFE
+        if (off + 4u > regs.size()) return 0u;
+        keel::u32 v = 0u;
+        keel::mem_copy(&v, regs.data() + off, 4u);
+        return v;
+    }
+
+    void write32(keel::usize off, keel::u32 v) noexcept override {
+        if (off == 0x204u) { lpss_reset = v; return; }
+        if (off == 0x10u) { ++write_cmds; return; }
+        if (off + 4u <= regs.size()) keel::mem_copy(regs.data() + off, &v, 4u);
+    }
+
+    keel::usize window_size() const noexcept override { return regs.size(); }
+};
+
+void test_laptop_drivers_host(keel::bare::tests::TestStats& st, keel::bare::PageBitmapAllocator& pages) {
+    using namespace keel::bare;
+    const keel::usize free_start = pages.free_pages();
+
+    // 1. ACPI S5 PM1 encoder + AMD FCH xHCI profile lookup
+    st.check(encode_acpi_pm1_s5_control(5u) == 0x3400u, "laptop.acpi_s5_encode");
+    const XhciControllerProfile* amd_xhci = find_xhci_controller_profile(0x1022u, 0x1639u);
+    st.check(amd_xhci != nullptr && amd_xhci->name == "amd-fch-xhci", "laptop.amd_xhci_profile");
+
+    // 2. ACPI synthetic FADT + DSDT \_S5_ + I2cSerialBusV2 MSFT HID-over-I2C + MADT ISO
+    {
+        auto finalize_cksum = [](keel::Array<keel::u8>& t) {
+            t[9] = 0u;
+            keel::u8 s = 0u;
+            for (keel::usize i = 0u; i < t.size(); ++i) s = keel::as<keel::u8>(s + t[i]);
+            t[9] = keel::as<keel::u8>(0u - s);
+        };
+        auto init_hdr = [](keel::Array<keel::u8>& t, const char sig[4], keel::usize sz) {
+            t.clear();
+            t.resize(sz, keel::u8{0});
+            keel::mem_copy(t.data(), sig, 4u);
+            const keel::u32 len = keel::as<keel::u32>(sz);
+            keel::mem_copy(t.data() + 4u, &len, 4u);
+        };
+
+        keel::Array<keel::u8> dsdt;
+        init_hdr(dsdt, "DSDT", 128u);
+        // \_S5_ Package(2) { BytePrefix 5, ZeroOp }
+        const keel::u8 s5_aml[] = {'_', 'S', '5', '_', 0x12u, 0x05u, 0x02u, 0x0Au, 0x05u, 0x00u};
+        keel::mem_copy(dsdt.data() + 36u, s5_aml, sizeof(s5_aml));
+        // I2cSerialBusV2 descriptor (slave_addr = 0x15) + MSFT HID-over-I2C _DSM UUID + Return(0x20)
+        dsdt[56] = 0x8Eu; dsdt[57] = 20u; dsdt[58] = 0u; dsdt[61] = 0x01u;
+        dsdt[72] = 0x15u; dsdt[73] = 0x00u;
+        const keel::u8 uuid[16] = {
+            0xF7u, 0xF6u, 0xDFu, 0x3Cu, 0x67u, 0x42u, 0x55u, 0x45u,
+            0xADu, 0x05u, 0xB3u, 0x0Au, 0x3Du, 0x89u, 0x38u, 0xDEu,
+        };
+        keel::mem_copy(dsdt.data() + 84u, uuid, 16u);
+        dsdt[100] = 0xA4u; dsdt[101] = 0x0Au; dsdt[102] = 0x20u;
+        finalize_cksum(dsdt);
+
+        keel::Array<keel::u8> fadt;
+        init_hdr(fadt, "FACP", 160u);
+        const keel::u32 dsdt_pa = 0x3000u;
+        const keel::u32 pm1a = 0x0604u;
+        keel::mem_copy(fadt.data() + 40u, &dsdt_pa, 4u);
+        keel::mem_copy(fadt.data() + 64u, &pm1a, 4u);
+        finalize_cksum(fadt);
+
+        keel::Array<keel::u8> madt;
+        init_hdr(madt, "APIC", 54u);
+        // ISO: bus_irq=0 -> gsi=2, flags=0x000F (active low + level triggered)
+        madt[44] = 2u; madt[45] = 10u; madt[47] = 0u; madt[48] = 2u;
+        madt[52] = 0x0Fu; madt[53] = 0x00u;
+        finalize_cksum(madt);
+
+        keel::Array<keel::u8> xsdt;
+        init_hdr(xsdt, "XSDT", 52u);
+        const keel::u64 p_fadt = 0x2000ULL, p_madt = 0x4000ULL;
+        keel::mem_copy(xsdt.data() + 36u, &p_fadt, 8u);
+        keel::mem_copy(xsdt.data() + 44u, &p_madt, 8u);
+        finalize_cksum(xsdt);
+
+        keel::StaticArray<keel::u8, 36> rsdp{};
+        keel::mem_copy(rsdp.data(), "RSD PTR ", 8u);
+        rsdp[15] = 2u;
+        const keel::u32 ext_len = 36u;
+        const keel::u64 p_xsdt = 0x1000ULL;
+        keel::mem_copy(rsdp.data() + 20u, &ext_len, 4u);
+        keel::mem_copy(rsdp.data() + 24u, &p_xsdt, 8u);
+        keel::u8 c1 = 0u;
+        for (keel::usize i = 0u; i < 20u; ++i) c1 = keel::as<keel::u8>(c1 + rsdp[i]);
+        rsdp[8] = keel::as<keel::u8>(0u - c1);
+        keel::u8 c2 = 0u;
+        for (keel::usize i = 0u; i < 36u; ++i) c2 = keel::as<keel::u8>(c2 + rsdp[i]);
+        rsdp[32] = keel::as<keel::u8>(0u - c2);
+
+        auto reader = [&](keel::u64 pa, keel::usize min_b) -> keel::ByteRef {
+            if (pa == 0x500ULL && min_b <= rsdp.size()) return keel::ByteRef(rsdp.data(), rsdp.size());
+            if (pa == 0x1000ULL && min_b <= xsdt.size()) return keel::ByteRef(xsdt.data(), xsdt.size());
+            if (pa == 0x2000ULL && min_b <= fadt.size()) return keel::ByteRef(fadt.data(), fadt.size());
+            if (pa == 0x3000ULL && min_b <= dsdt.size()) return keel::ByteRef(dsdt.data(), dsdt.size());
+            if (pa == 0x4000ULL && min_b <= madt.size()) return keel::ByteRef(madt.data(), madt.size());
+            return {};
+        };
+        auto ar = parse_acpi_tables(0x500ULL, reader);
+        st.check(ar.is_ok(), "laptop.acpi_parse_ok");
+        if (ar.is_ok()) {
+            const auto& info = ar.value();
+            st.check(info.has_s5 && info.s5_slp_typa == 5u && info.s5_slp_typb == 0u, "laptop.acpi_s5_parsed");
+            st.check(info.pm1a_cnt_blk == 0x0604u, "laptop.acpi_pm1a");
+            keel::u32 gsi = 0u; bool lvl = false; bool low = false;
+            info.resolve_isa_irq(0u, gsi, lvl, low);
+            st.check(gsi == 2u && lvl && low, "laptop.acpi_iso_resolve");
+            st.check(info.i2c_hid_count == 1u && info.i2c_hid_entries[0].slave_addr == 0x15u && info.i2c_hid_entries[0].hid_desc_reg == 0x20u, "laptop.acpi_i2c_hid");
+        }
+    }
+
+    // 3. PS/2 Mouse / IntelliMouse decoder
+    {
+        Ps2MouseDecoder dec;
+        Ps2MouseEvent ev{};
+        st.check(!dec.feed_byte(0x00u, ev), "laptop.ps2m_reject_desync");
+        st.check(!dec.feed_byte(0x29u, ev), "laptop.ps2m_b0"); // btn0=1, sync=1, y_neg=1
+        st.check(!dec.feed_byte(0x05u, ev), "laptop.ps2m_b1"); // dx = +5
+        st.check(dec.feed_byte(0xFBu, ev), "laptop.ps2m_b2");  // dy_ps2 = -5 -> screen +5
+        st.check(ev.buttons == 1u && ev.dx == 5 && ev.dy == 5, "laptop.ps2m_3byte_values");
+
+        // Overflow discard
+        st.check(!dec.feed_byte(0x48u, ev) && !dec.feed_byte(1u, ev) && !dec.feed_byte(1u, ev), "laptop.ps2m_overflow_drop");
+
+        // IntelliMouse 4-byte wheel
+        dec.set_intellimouse(true, false);
+        st.check(!dec.feed_byte(0x08u, ev) && !dec.feed_byte(0u, ev) && !dec.feed_byte(0u, ev), "laptop.ps2m_im_prefix");
+        st.check(dec.feed_byte(0xFFu, ev) && ev.wheel == 1, "laptop.ps2m_im_wheel_up");
+    }
+
+    // 4. DW I2C LPSS reset wake + I2C-HID descriptor + PTP gestures
+    {
+        MockDwI2cMmioIo i2c_mmio;
+        DwI2cController i2c;
+        st.check(i2c.init_mmio(i2c_mmio, true).is_ok() && (i2c_mmio.lpss_reset & 0x07u) == 0x07u, "laptop.dw_i2c_lpss_wake");
+        const keel::u8 tx[2]{0x01u, 0x00u};
+        st.check(i2c.write(0x15u, keel::ByteRef(tx, 2u)).is_ok() && i2c_mmio.write_cmds == 2u, "laptop.dw_i2c_tx");
+        i2c.shutdown();
+
+        keel::u8 raw_desc[30]{};
+        raw_desc[0] = 30u; raw_desc[3] = 1u; raw_desc[4] = 64u; raw_desc[10] = 32u;
+        I2cHidDescriptor desc{};
+        st.check(parse_i2c_hid_descriptor(keel::ByteRef(raw_desc, 30u), desc) && desc.report_desc_length == 64u, "laptop.i2c_hid_desc");
+
+        I2cHidTouchpad tp;
+        PtpReportLayout ptp{};
+        ptp.valid = true;
+        ptp.has_contact_count = true; ptp.contact_count_bit = 0u; ptp.contact_count_bits = 8u;
+        ptp.contact_field_count = 2u;
+        ptp.contacts[0].valid = true; ptp.contacts[0].tip_bit = 8u; ptp.contacts[0].has_conf = true; ptp.contacts[0].conf_bit = 9u;
+        ptp.contacts[0].x_bit = 16u; ptp.contacts[0].x_bits = 16u;
+        ptp.contacts[0].y_bit = 32u; ptp.contacts[0].y_bits = 16u;
+        ptp.contacts[1].valid = true; ptp.contacts[1].tip_bit = 48u; ptp.contacts[1].has_conf = true; ptp.contacts[1].conf_bit = 49u;
+        ptp.contacts[1].y_bit = 64u; ptp.contacts[1].y_bits = 16u;
+        tp.set_ptp_layout_for_test(ptp);
+
+        auto make_pkt = [](keel::u8 count, keel::u8 flags0, keel::u16 x0, keel::u16 y0, keel::u16 y1, keel::StaticArray<keel::u8, 12>& p) {
+            p = {};
+            p[0] = 12u; p[1] = 0u; p[2] = count; p[3] = flags0;
+            p[4] = keel::as<keel::u8>(x0 & 0xFFu); p[5] = keel::as<keel::u8>(x0 >> 8);
+            p[6] = keel::as<keel::u8>(y0 & 0xFFu); p[7] = keel::as<keel::u8>(y0 >> 8);
+            p[8] = 0x03u;
+            p[10] = keel::as<keel::u8>(y1 & 0xFFu); p[11] = keel::as<keel::u8>(y1 >> 8);
+        };
+        keel::StaticArray<keel::u8, 12> pkt{};
+        UsbPointerEvent ev{};
+        // Palm (tip=1, conf=0) rejected
+        make_pkt(1u, 0x01u, 100u, 100u, 0u, pkt);
+        st.check(!tp.feed_input_report(keel::ByteRef(pkt.data(), 12u), 1000ULL, ev), "laptop.ptp_palm_reject");
+        // Valid 1-finger move
+        make_pkt(1u, 0x03u, 100u, 100u, 0u, pkt);
+        st.check(!tp.feed_input_report(keel::ByteRef(pkt.data(), 12u), 1000000ULL, ev), "laptop.ptp_down_no_jump");
+        make_pkt(1u, 0x03u, 120u, 115u, 0u, pkt);
+        st.check(tp.feed_input_report(keel::ByteRef(pkt.data(), 12u), 5000000ULL, ev) && ev.dx == 20 && ev.dy == 15, "laptop.ptp_move");
+        // 2-finger scroll
+        make_pkt(2u, 0x03u, 120u, 100u, 100u, pkt);
+        keel::discard(tp.feed_input_report(keel::ByteRef(pkt.data(), 12u), 10000000ULL, ev));
+        make_pkt(2u, 0x03u, 120u, 150u, 150u, pkt);
+        st.check(tp.feed_input_report(keel::ByteRef(pkt.data(), 12u), 15000000ULL, ev) && ev.wheel == 2, "laptop.ptp_2finger_scroll");
+
+        // High-res 4000x4000 PTP coordinate normalization + conf_bit==0 palm rejection + tap jitter tolerance
+        I2cHidTouchpad tp_hr;
+        PtpReportLayout ptp_hr{};
+        ptp_hr.valid = true;
+        ptp_hr.contact_field_count = 1u;
+        ptp_hr.contacts[0].valid = true;
+        ptp_hr.contacts[0].has_conf = true; ptp_hr.contacts[0].conf_bit = 0u;
+        ptp_hr.contacts[0].tip_bit = 1u;
+        ptp_hr.contacts[0].x_bit = 8u; ptp_hr.contacts[0].x_bits = 16u; ptp_hr.contacts[0].x_min = 0; ptp_hr.contacts[0].x_max = 4000;
+        ptp_hr.contacts[0].y_bit = 24u; ptp_hr.contacts[0].y_bits = 16u; ptp_hr.contacts[0].y_min = 0; ptp_hr.contacts[0].y_max = 4000;
+        tp_hr.set_ptp_layout_for_test(ptp_hr);
+        keel::StaticArray<keel::u8, 7> hpkt{};
+        auto mk_hr = [&](keel::u8 flags, keel::u16 x, keel::u16 y) {
+            hpkt = {};
+            hpkt[0] = 7u; hpkt[2] = flags;
+            hpkt[3] = keel::as<keel::u8>(x & 0xFFu); hpkt[4] = keel::as<keel::u8>(x >> 8);
+            hpkt[5] = keel::as<keel::u8>(y & 0xFFu); hpkt[6] = keel::as<keel::u8>(y >> 8);
+        };
+        mk_hr(0x02u, 1000u, 1000u); // tip=1, conf_bit0=0 -> palm rejected
+        st.check(!tp_hr.feed_input_report(keel::ByteRef(hpkt.data(), 7u), 1000ULL, ev), "laptop.ptp_conf_bit0_palm");
+        mk_hr(0x03u, 1000u, 1000u);
+        keel::discard(tp_hr.feed_input_report(keel::ByteRef(hpkt.data(), 7u), 1000000ULL, ev));
+        mk_hr(0x03u, 1080u, 1040u); // 80/4000 * 1000 = 20, 40/4000 * 1000 = 10
+        st.check(tp_hr.feed_input_report(keel::ByteRef(hpkt.data(), 7u), 5000000ULL, ev) && ev.dx == 20 && ev.dy == 10, "laptop.ptp_hr_normalize");
+        mk_hr(0x00u, 1080u, 1040u);
+        keel::discard(tp_hr.feed_input_report(keel::ByteRef(hpkt.data(), 7u), 10000000ULL, ev));
+        // Micro-jitter tap (20 raw units -> 5 normalized < 12) triggers tap click
+        mk_hr(0x03u, 500u, 500u);
+        keel::discard(tp_hr.feed_input_report(keel::ByteRef(hpkt.data(), 7u), 20000000ULL, ev));
+        mk_hr(0x03u, 520u, 500u);
+        keel::discard(tp_hr.feed_input_report(keel::ByteRef(hpkt.data(), 7u), 40000000ULL, ev));
+        mk_hr(0x00u, 520u, 500u);
+        st.check(tp_hr.feed_input_report(keel::ByteRef(hpkt.data(), 7u), 60000000ULL, ev) && (ev.buttons & 1u) == 1u, "laptop.ptp_hr_tap_jitter");
+    }
+
+    // 5. Intel HD Audio + DSP bypass (PPCTL.GPROCEN=0) + Realtek ALC256 + playback DMA
+    {
+        MockHdaMmioIo hda_mmio;
+        HdaAudioDevice hda;
+        st.check(hda.init_mmio(pages, hda_mmio).is_ok(), "laptop.hda_init_ok");
+        st.check(hda.dsp_bypassed() && hda_mmio.ppctl_writes == 1u && (hda_mmio.last_ppctl & (1u << 30)) == 0u, "laptop.hda_dsp_bypass");
+        st.check(hda.codec_name() == "realtek-alc" && hda.route_info().out_dac_nid == 2u && hda.route_info().speaker_pin_nid == 4u, "laptop.hda_alc256_route");
+        const keel::f32 tone[4]{1.0f, -1.0f, 0.5f, -0.5f};
+        st.check(hda.write_playback_f32(keel::ArrayRef<keel::f32>(tone, 4u)) == 2u, "laptop.hda_write_f32");
+        const auto* pcm = reinterpret_cast<const keel::i16*>(hda.playback_dma_bytes().data());
+        st.check(pcm[0] == 32767 && pcm[1] == -32767, "laptop.hda_pcm_dma_data");
+        hda.shutdown();
+
+        // Dual-codec bus: cad=0 Intel HDMI (0x8086280B) vs cad=2 Realtek ALC256 (0x10EC0256) -> prefer analog!
+        MockHdaMmioIo hda_dual;
+        hda_dual.dual_hdmi_and_alc = true;
+        const keel::u32 dual_wakes = (1u << 16) | (1u << 18); // cad=0 and cad=2
+        keel::mem_copy(hda_dual.regs.data() + 0x0Cu, &dual_wakes, 4u);
+        HdaAudioDevice hda2;
+        st.check(hda2.init_mmio(pages, hda_dual).is_ok() &&
+                 hda2.active_codec_addr() == 2u &&
+                 hda2.codec_name() == "realtek-alc" &&
+                 !hda2.route_info().is_hdmi,
+                 "laptop.hda_prefer_analog_over_hdmi");
+        hda2.shutdown();
+    }
+
+    // 6. NIC drivers (e1000e, igc, r8168, r8125) + CDC-NCM NTB16 + RTL8153 framing
+    {
+        const keel::u8 eth[60]{0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x02u, 0x11u};
+
+        MockNicMmioIo m_e1000e;
+        IntelE1000eDevice n_e1000e;
+        st.check(is_intel_e1000e_pci_id(0x8086u, 0x15F9u) || is_intel_e1000e_pci_id(0x8086u, 0x15E3u), "laptop.e1000e_id");
+        st.check(n_e1000e.init_mmio(pages, m_e1000e, 0x15E3u).is_ok() && n_e1000e.is_link_up(), "laptop.e1000e_link_up");
+        m_e1000e.tx_doorbells = 0u;
+        st.check(n_e1000e.send_frame(keel::ByteRef(eth, sizeof(eth))).is_ok() && m_e1000e.tx_doorbells == 1u, "laptop.e1000e_tx");
+        m_e1000e.link_up = false;
+        st.check(!n_e1000e.is_link_up(), "laptop.e1000e_link_down");
+        n_e1000e.shutdown();
+
+        MockNicMmioIo m_igc;
+        IntelIgcDevice n_igc;
+        st.check(n_igc.init_mmio(pages, m_igc, 0x125Cu).is_ok() && n_igc.send_frame(keel::ByteRef(eth, sizeof(eth))).is_ok(), "laptop.igc_tx");
+        n_igc.shutdown();
+
+        MockNicMmioIo m_rtl;
+        RealtekR8169Device n_rtl;
+        st.check(n_rtl.init_mmio(pages, m_rtl, 0x8125u).is_ok() && n_rtl.is_8125_family() && n_rtl.driver_name() == "realtek-r8125", "laptop.r8125_init");
+        m_rtl.tx_doorbells = 0u;
+        st.check(n_rtl.send_frame(keel::ByteRef(eth, sizeof(eth))).is_ok() && m_rtl.tx_doorbells == 1u, "laptop.r8125_tx");
+        st.check(!m_rtl.saw_unaligned_rtl_write && m_rtl.saw_cr_before_rcr, "laptop.r8125_regs_and_order");
+        n_rtl.shutdown();
+
+        MockNicMmioIo m_rtl8168;
+        RealtekR8169Device n_rtl8168;
+        st.check(n_rtl8168.init_mmio(pages, m_rtl8168, 0x8168u).is_ok() && !n_rtl8168.is_8125_family() &&
+                 !m_rtl8168.saw_unaligned_rtl_write && m_rtl8168.saw_cr_before_rcr,
+                 "laptop.r8168_16bit_regs");
+        n_rtl8168.shutdown();
+
+        MockNicMmioIo m_killer;
+        RealtekR8169Device n_killer;
+        st.check(n_killer.init_mmio(pages, m_killer, 0x2600u).is_ok() && n_killer.is_8125_family(),
+                 "laptop.killer_e2600_is_8125");
+        n_killer.shutdown();
+
+        keel::StaticArray<keel::u8, 256> ntb{};
+        const keel::usize nlen = ncm_pack_ntb16(keel::ByteRef(eth, sizeof(eth)), 7u, ntb.as_mut_ref());
+        keel::usize got_len = 0u;
+        const keel::usize got_cnt = ncm_unpack_ntb16(keel::ByteRef(ntb.data(), nlen), [&](keel::ByteRef f) { got_len = f.size(); });
+        st.check(got_cnt == 1u && got_len == sizeof(eth), "laptop.ncm_ntb16_roundtrip");
+
+        keel::StaticArray<keel::u8, 128> rtx{};
+        st.check(rtl8153_pack_tx(keel::ByteRef(eth, sizeof(eth)), rtx.as_mut_ref()) == 68u, "laptop.rtl8153_pack_tx");
+        keel::StaticArray<keel::u8, 128> rrx{};
+        const keel::u32 rx_opts = sizeof(eth) + 4u;
+        keel::mem_copy(rrx.data(), &rx_opts, 4u);
+        keel::mem_copy(rrx.data() + 24u, eth, sizeof(eth));
+        keel::usize rlen = 0u;
+        st.check(rtl8153_unpack_rx(keel::ByteRef(rrx.data(), 24u + sizeof(eth) + 4u), [&](keel::ByteRef f) { rlen = f.size(); }) == 1u && rlen == sizeof(eth), "laptop.rtl8153_unpack_rx");
+    }
+
+    // 7. AHCI & SDHCI block roundtrips
+    {
+        MockAhciMmioIo ahci_mmio;
+        AhciDevice ahci;
+        st.check(ahci.init_mmio(pages, ahci_mmio).is_ok() && ahci.block_count() == 16u, "laptop.ahci_init");
+        keel::StaticArray<keel::u8, 512> wbuf{};
+        keel::StaticArray<keel::u8, 512> rbuf{};
+        wbuf[0] = 0x5Au; wbuf[511] = 0xA5u;
+        st.check(ahci.write_blocks(2u, keel::ByteRef(wbuf.data(), 512u)).is_ok(), "laptop.ahci_write");
+        st.check(ahci.read_blocks(2u, rbuf.as_mut_ref()).is_ok() && rbuf[0] == 0x5Au && rbuf[511] == 0xA5u, "laptop.ahci_read");
+        ahci.shutdown();
+
+        // Multi-port AHCI: port 0 + port 2 active; min_port=1 must select port 2 (32 sectors)
+        MockAhciMmioIo ahci_mp;
+        ahci_mp.write32(0x0Cu, (1u << 0) | (1u << 2));
+        ahci_mp.write32(0x228u, 0x00000113u);
+        ahci_mp.write32(0x224u, 0x00000101u);
+        AhciDevice ahci2;
+        st.check(ahci2.init_mmio(pages, ahci_mp, 1u).is_ok() && ahci2.active_port() == 2u && ahci2.block_count() == 32u,
+                 "laptop.ahci_multi_port");
+        ahci2.shutdown();
+
+        MockSdhciMmioIo sd_mmio;
+        SdhciBlockDevice sd;
+        st.check(sd.init_mmio(sd_mmio).is_ok() && sd.is_high_capacity(), "laptop.sdhci_init");
+        rbuf = {};
+        st.check(sd.write_blocks(1u, keel::ByteRef(wbuf.data(), 512u)).is_ok(), "laptop.sdhci_write");
+        st.check(sd.read_blocks(1u, rbuf.as_mut_ref()).is_ok() && rbuf[0] == 0x5Au && rbuf[511] == 0xA5u, "laptop.sdhci_read");
+        sd.shutdown();
+    }
+
+    // 8. Intel Display Backlight PWM scaling
+    {
+        MockIntelMmioIo immio;
+        immio.write32(0xC8254u, 2000u << 16); // Period = 2000
+        IntelGpuDevice igpu;
+        IntelGpuInitOptions opts{};
+        opts.pref_width = 64u;
+        opts.pref_height = 64u;
+        opts.enable_3d = false;
+        st.check(igpu.init_mmio(pages, immio, {}, 0u, 0x1916u, opts).is_ok(), "laptop.intel_bl_init");
+        st.check(igpu.display_set_backlight_percent(50u).is_ok() && igpu.display_backlight_percent() == 50u, "laptop.intel_bl_50");
+        st.check((immio.read32(0xC8254u) & 0xFFFFu) == 1000u, "laptop.intel_bl_pwm_duty");
+        igpu.shutdown();
+    }
+
+    st.check(pages.free_pages() == free_start, "laptop.zero_page_leaks");
+    keel::println("[PASS] Laptop Driver Suite Host tests (ACPI S5/ISO/I2C, PS/2 AUX, DW I2C/PTP, HDA/ALC256, e1000e/igc/r8125/NCM/RTL8153, AHCI, SDHCI, Backlight)");
+}
+
 } // namespace
 
 int main() {
@@ -3937,5 +4623,6 @@ int main() {
     test_intel_eu_7_guikit_shaders(extra);
     test_mock_mmio_intel_gpu(extra, pages);
     test_mock_mmio_amd_rpi_mali(extra, pages);
+    test_laptop_drivers_host(extra, pages);
     return (base_rc == 0 && extra.failed == 0u) ? 0 : 1;
 }

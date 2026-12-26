@@ -119,6 +119,11 @@ public:
         out_old_res_id = 0u;
         return false;
     }
+    [[nodiscard]] virtual u8 display_backlight_percent() const noexcept { return 100u; }
+    [[nodiscard]] virtual Error display_set_backlight_percent(u8 percent) noexcept {
+        keel::discard(percent);
+        return Error{ErrorCode::NotSupported, 0};
+    }
 };
 
 /// Abstract OpenGL ES 3.0 backend interface implemented by VirGL, Intel EU,
@@ -163,6 +168,19 @@ public:
         write32(offset, as<u32>(value & 0xFFFFFFFFULL));
         write32(offset + 4u, as<u32>(value >> 32));
     }
+    [[nodiscard]] virtual u16 read16(usize offset) const noexcept {
+        const u32 v = read32(offset & ~usize{3});
+        return ((offset & 2u) != 0u) ? as<u16>(v >> 16) : as<u16>(v & 0xFFFFu);
+    }
+    virtual void write16(usize offset, u16 value) noexcept {
+        const usize aligned = offset & ~usize{3};
+        const u32 cur = read32(aligned);
+        if ((offset & 2u) != 0u) {
+            write32(aligned, (cur & 0x0000FFFFu) | (as<u32>(value) << 16));
+        } else {
+            write32(aligned, (cur & 0xFFFF0000u) | as<u32>(value));
+        }
+    }
     [[nodiscard]] virtual u8 read8(usize offset) const noexcept {
         const u32 w = read32(offset & ~usize{3});
         return as<u8>((w >> ((offset & usize{3}) * 8u)) & 0xFFu);
@@ -195,6 +213,14 @@ public:
     void write32(usize offset, u32 value) noexcept override {
         if (!m_base || offset + 4u > m_size) return;
         *reinterpret_cast<volatile u32*>(m_base + offset) = value;
+    }
+    [[nodiscard]] u16 read16(usize offset) const noexcept override {
+        if (!m_base || offset + 2u > m_size) return 0u;
+        return *reinterpret_cast<const volatile u16*>(m_base + offset);
+    }
+    void write16(usize offset, u16 value) noexcept override {
+        if (!m_base || offset + 2u > m_size) return;
+        *reinterpret_cast<volatile u16*>(m_base + offset) = value;
     }
     [[nodiscard]] u8 read8(usize offset) const noexcept override {
         if (!m_base || offset >= m_size) return 0u;

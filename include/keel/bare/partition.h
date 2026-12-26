@@ -62,6 +62,11 @@ public:
     constexpr PartitionBlockDevice() noexcept = default;
 
     [[nodiscard]] Error init(BlockDevice& parent, u64 first_lba, u64 block_count) noexcept;
+    void reset() noexcept {
+        m_parent = nullptr;
+        m_first_lba = 0u;
+        m_block_count = 0u;
+    }
 
     [[nodiscard]] u32 block_size() const noexcept override { return m_parent ? m_parent->block_size() : 0u; }
     [[nodiscard]] u64 block_count() const noexcept override { return m_block_count; }

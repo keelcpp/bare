@@ -10,8 +10,12 @@
 #include "keel/bare/fdt.h"
 #include "keel/bare/mmu.h"
 #include "keel/bare/net_stack.h"
+#include "keel/bare/nvme.h"
 #include "keel/bare/smp.h"
+#include "keel/bare/usb_audio_adapter.h"
+#include "keel/bare/usb_msc.h"
 #include "keel/bare/vfs.h"
+#include "keel/bare/virtio_blk.h"
 #include "keel/format.h"
 #include "keel/fs.h"
 
@@ -162,6 +166,10 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
 
     if (cfg.init_input) {
         keel::discard(m_ps2_kbd.init());
+        if (m_ps2_mouse.init().is_ok()) {
+            keel::println("[KEEL-BARE] PS/2 AUX Mouse ready (wheel={})",
+                          m_ps2_mouse.has_wheel() ? "yes" : "no");
+        }
     }
 
 #if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
@@ -225,92 +233,78 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
         }
     }
 
+    // Discover laptop built-in DesignWare I2C + HID-over-I2C touchpads (Intel LPSS PCI & AMD FCH MMIO).
+    if (cfg.init_input) {
+        usize bus_idx = 0u;
+        if (m_pci_ok) {
+            for (usize i = 0u; i < m_pci.devices().size() && bus_idx < m_i2c_buses.size(); ++i) {
+                const PcieDeviceInfo& pd = m_pci.devices()[i];
+                if (pd.class_code != 0x0Cu || pd.subclass != 0x80u || pd.vendor_id != 0x8086u) continue;
+                auto ctrl = make_unique<DwI2cController>();
+                if (ctrl && ctrl->init_pci(m_pci, pd).is_ok()) {
+                    m_i2c_buses[bus_idx++] = keel::move(ctrl);
+                }
+            }
+        }
+#if defined(__x86_64__)
+        // Probe AMD FCH DesignWare I2C MMIO controllers when no Intel LPSS I2C was found.
+        if (bus_idx == 0u) {
+            static constexpr u64 kAmdFchI2cBases[4] = {
+                0xFEDC2000ULL, 0xFEDC3000ULL, 0xFEDC4000ULL, 0xFEDC5000ULL,
+            };
+            for (u64 base : kAmdFchI2cBases) {
+                if (bus_idx >= m_i2c_buses.size()) break;
+                auto ctrl = make_unique<DwI2cController>();
+                if (ctrl && ctrl->init_phys(base, 0x1000u).is_ok()) {
+                    m_i2c_buses[bus_idx++] = keel::move(ctrl);
+                }
+            }
+        }
+        StaticArray<u16, AcpiInfo::kMaxI2cHid> hint_addrs{};
+        StaticArray<u16, AcpiInfo::kMaxI2cHid> hint_regs{};
+        const AcpiInfo& acpi_i2c = x86_64_acpi_info();
+        const usize hint_cnt = (acpi_i2c.i2c_hid_count <= AcpiInfo::kMaxI2cHid)
+                                   ? as<usize>(acpi_i2c.i2c_hid_count)
+                                   : AcpiInfo::kMaxI2cHid;
+        for (usize h = 0u; h < hint_cnt; ++h) {
+            hint_addrs[h] = acpi_i2c.i2c_hid_entries[h].slave_addr;
+            hint_regs[h] = acpi_i2c.i2c_hid_entries[h].hid_desc_reg;
+        }
+        const ArrayRef<u16> addrs_ref(hint_addrs.data(), hint_cnt);
+        const ArrayRef<u16> regs_ref(hint_regs.data(), hint_cnt);
+#else
+        const ArrayRef<u16> addrs_ref{};
+        const ArrayRef<u16> regs_ref{};
+#endif
+        for (usize b = 0u; b < bus_idx && m_touchpad_count < m_touchpads.size(); ++b) {
+            auto tp = make_unique<I2cHidTouchpad>();
+            if (tp && tp->init_auto_probe(*m_i2c_buses[b], addrs_ref, regs_ref).is_ok()) {
+                keel::println("[KEEL-BARE] I2C-HID Touchpad: bus={} addr=0x{:x} ptp={}",
+                              b, tp->slave_addr(), tp->is_ptp_mode() ? "yes" : "no");
+                m_touchpads[m_touchpad_count++] = keel::move(tp);
+            }
+        }
+    }
+
     // Mount /data before native GPU bring-up so optional firmware blobs (GuC, Mali CSF)
     // can be loaded from /data/firmware/... during GPU initialization.
+    // Two-pass candidate selection:
+    //   Pass 1: find an existing KEEL_LIVE partition across all disks (USB-MSC -> NVMe -> VMD -> VirtIO -> AHCI -> SDHCI).
+    //   Pass 2 (only if cfg.format_blank_data_disk): format the first all-zero non-USB disk (NVMe -> VMD -> VirtIO -> AHCI -> SDHCI).
     if (cfg.mount_data_vfs) {
-        BlockDevice* raw_blk = nullptr;
-        bool raw_blk_is_usb = false;
-        if (m_pci_ok) {
-            if (const PcieDeviceInfo* nvme_pci = m_pci.find_by_class(0x01u, 0x08u, 0x02u)) {
-                if (m_nvme_dev.init_pci(phys_pages, m_pci, *nvme_pci).is_ok()) {
-                    raw_blk = &m_nvme_dev;
-                    m_blk_name.assign("NVMe");
-                }
+        auto try_mount_candidate = [&](UniquePtr<BlockDevice> dev,
+                                       StringRef name,
+                                       bool allow_format,
+                                       UniquePtr<VmdPciDomain> vmd = {}) noexcept -> bool {
+            if (!dev || dev->block_size() != 512u || dev->block_count() < 8192u) {
+                return false;
             }
-        }
-        if (!raw_blk) {
-#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
-            for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
-                if (m_vblk_dev.init_mmio(phys_pages, fdt.virtio_mmio_bases[i]).is_ok()) {
-                    raw_blk = &m_vblk_dev;
-                    m_blk_name.assign("VirtIO-Blk");
-                    break;
-                }
-            }
-            if (!raw_blk && m_pci_ok) {
-                const PcieDeviceInfo* vp = m_pci.find_by_vendor(0x1AF4u, 0x1042u);
-                if (!vp) vp = m_pci.find_by_vendor(0x1AF4u, 0x1001u);
-                if (vp && m_vblk_dev.init_pci(phys_pages, m_pci, *vp).is_ok()) {
-                    raw_blk = &m_vblk_dev;
-                    m_blk_name.assign("VirtIO-Blk");
-                }
-            }
-#elif defined(__x86_64__)
-            if (m_pci_ok) {
-                const PcieDeviceInfo* vp = m_pci.find_by_vendor(0x1AF4u, 0x1042u);
-                if (!vp) vp = m_pci.find_by_vendor(0x1AF4u, 0x1001u);
-                if (vp && m_vblk_dev.init_pci(phys_pages, m_pci, *vp).is_ok()) {
-                    raw_blk = &m_vblk_dev;
-                    m_blk_name.assign("VirtIO-Blk");
-                }
-            }
-#endif
-        }
-        if (!raw_blk) {
-            for (usize bi = 0u; bi < kMaxXhciSlots && !raw_blk; ++bi) {
-                XhciSlot& slot = m_xhci_slots[bi];
-                if (!slot.active) continue;
-                for (usize di = 0u; di < UsbBus::kMaxDevices; ++di) {
-                    const UsbDeviceRecord* udev =
-                        slot.bus.find_by_interface_class(0x08u, u8{0x06u}, u8{0x50u}, di);
-                    if (!udev) break;
-                    if (m_usb_msc_dev.init(slot.bus, *udev).is_err()) {
-                        m_usb_msc_dev.shutdown();
-                        continue;
-                    }
-                    if (m_usb_msc_dev.block_size() != 512u || m_usb_msc_dev.block_count() < 8192u) {
-                        m_usb_msc_dev.shutdown();
-                        continue;
-                    }
-                    auto pt = parse_partitions(m_usb_msc_dev);
-                    bool has_live = false;
-                    if (pt.is_ok()) {
-                        for (usize pi = 0u; pi < pt.value().count; ++pi) {
-                            if (pt.value().entries[pi].name.as_ref() == "KEEL_LIVE") {
-                                has_live = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!has_live) {
-                        m_usb_msc_dev.shutdown();
-                        continue;
-                    }
-                    raw_blk = &m_usb_msc_dev;
-                    raw_blk_is_usb = true;
-                    m_blk_name.assign("USB-MSC");
-                    break;
-                }
-            }
-        }
-
-        if (raw_blk && raw_blk->block_size() == 512u && raw_blk->block_count() >= 8192u) {
             bool found_part = false;
             u64 first_lba = 0u;
             u64 part_blocks = 0u;
             bool freshly_formatted = false;
 
-            auto pt = parse_partitions(*raw_blk);
+            auto pt = parse_partitions(*dev);
             if (pt.is_ok()) {
                 for (usize i = 0u; i < pt.value().count; ++i) {
                     if (pt.value().entries[i].name.as_ref() == "KEEL_LIVE") {
@@ -321,17 +315,16 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
                     }
                 }
             }
-            // Never auto-format an arbitrary USB flash drive.
-            if (!found_part && cfg.format_blank_data_disk && !raw_blk_is_usb) {
+            if (!found_part && allow_format) {
                 u8 probe[4096]{};
-                if (raw_blk->read_blocks(0u, MutByteRef(probe, sizeof(probe))).is_ok() &&
+                if (dev->read_blocks(0u, MutByteRef(probe, sizeof(probe))).is_ok() &&
                     is_all_zero_bytes(ByteRef(probe, sizeof(probe)))) {
                     const StaticArray<u8, 16> live_guid = {
                         0x4Bu, 0x45u, 0x45u, 0x4Cu, 0x4Cu, 0x49u, 0x56u, 0x45u,
                         0xB1u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u,
                     };
-                    if (format_gpt_single_partition(*raw_blk, "KEEL_LIVE", kGptBasicDataTypeGuid, live_guid, 64u).is_ok()) {
-                        auto pt2 = parse_partitions(*raw_blk);
+                    if (format_gpt_single_partition(*dev, "KEEL_LIVE", kGptBasicDataTypeGuid, live_guid, 64u).is_ok()) {
+                        auto pt2 = parse_partitions(*dev);
                         if (pt2.is_ok() && pt2.value().count > 0u) {
                             first_lba = pt2.value().entries[0].first_lba;
                             part_blocks = pt2.value().entries[0].block_count;
@@ -341,23 +334,142 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
                     }
                 }
             }
-            if (found_part &&
-                m_data_part.init(*raw_blk, first_lba, part_blocks).is_ok() &&
+            if (!found_part) {
+                return false;
+            }
+            if (m_data_part.init(*dev, first_lba, part_blocks).is_ok() &&
                 m_data_cache.init(m_data_part, 64u).is_ok()) {
                 if (freshly_formatted) {
                     keel::discard(ExfatFilesystem::mkfs(m_data_cache, "KEELLIVE", 8u));
                 }
                 auto fs_r = ExfatFilesystem::mount(m_data_cache);
                 if (fs_r.is_ok() && kernel_vfs().mount("/data", keel::move(fs_r.value())).is_ok()) {
+                    m_active_blk = keel::move(dev);
+                    m_vmd_domain = keel::move(vmd);
+                    m_blk_name.assign(name);
                     m_data_mounted = true;
                     if (freshly_formatted) {
                         keel::discard(fs_create_dirs("/data/ftp"));
                         keel::discard(fs_write_text("/data/welcome.txt",
-                                                    "Hello from keel::bare + guikit (NVMe exFAT)!\n"));
+                                                    "Hello from keel::bare + guikit (exFAT)!\n"));
                         keel::discard(kernel_vfs().sync_all());
+                    }
+                    return true;
+                }
+            }
+            m_data_cache.shutdown();
+            m_data_part.reset();
+            return false;
+        };
+
+        auto scan_all_disks = [&](bool allow_format) noexcept -> bool {
+            // 1. Live boot USB flash drives carrying KEEL_LIVE (never auto-formatted).
+            if (!allow_format) {
+                for (usize bi = 0u; bi < kMaxXhciSlots; ++bi) {
+                    XhciSlot& slot = m_xhci_slots[bi];
+                    if (!slot.active) continue;
+                    for (usize di = 0u; di < UsbBus::kMaxDevices; ++di) {
+                        const UsbDeviceRecord* udev =
+                            slot.bus.find_by_interface_class(0x08u, u8{0x06u}, u8{0x50u}, di);
+                        if (!udev) break;
+                        auto msc = make_unique<UsbMscDevice>();
+                        if (msc && msc->init(slot.bus, *udev).is_ok() &&
+                            try_mount_candidate(keel::move(msc), "USB-MSC", false)) {
+                            return true;
+                        }
                     }
                 }
             }
+
+            // 2. Direct PCIe NVMe controllers.
+            if (m_pci_ok) {
+                for (usize i = 0u; i < m_pci.devices().size(); ++i) {
+                    const PcieDeviceInfo& pd = m_pci.devices()[i];
+                    if (pd.class_code != 0x01u || pd.subclass != 0x08u || pd.prog_if != 0x02u) continue;
+                    auto nv = make_unique<NvmeDevice>();
+                    if (nv && nv->init_pci(phys_pages, m_pci, pd).is_ok() &&
+                        try_mount_candidate(keel::move(nv), "NVMe", allow_format)) {
+                        return true;
+                    }
+                }
+                // 3. Intel VMD-hidden NVMe controllers.
+                for (usize i = 0u; i < m_pci.devices().size(); ++i) {
+                    const PcieDeviceInfo& pd = m_pci.devices()[i];
+                    if (!is_intel_vmd_pci_id(pd.vendor_id, pd.device_id) &&
+                        !(pd.class_code == 0x01u && pd.subclass == 0x04u)) {
+                        continue;
+                    }
+                    auto vmd = make_unique<VmdPciDomain>();
+                    if (!vmd || vmd->init_pci(m_pci, pd).is_err()) continue;
+                    for (usize j = 0u; j < vmd->bus().devices().size(); ++j) {
+                        const PcieDeviceInfo& nv_pci = vmd->bus().devices()[j];
+                        if (nv_pci.class_code != 0x01u || nv_pci.subclass != 0x08u || nv_pci.prog_if != 0x02u) continue;
+                        auto nv = make_unique<NvmeDevice>();
+                        if (nv && nv->init_pci(phys_pages, vmd->bus(), nv_pci).is_ok() &&
+                            try_mount_candidate(keel::move(nv), "VMD-NVMe", allow_format, keel::move(vmd))) {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            // 4. VirtIO-Blk (MMIO / PCI).
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+            for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
+                auto vb = make_unique<VirtioBlkDevice>();
+                if (vb && vb->init_mmio(phys_pages, fdt.virtio_mmio_bases[i]).is_ok() &&
+                    try_mount_candidate(keel::move(vb), "VirtIO-Blk", allow_format)) {
+                    return true;
+                }
+            }
+#endif
+            if (m_pci_ok) {
+                for (usize i = 0u; i < m_pci.devices().size(); ++i) {
+                    const PcieDeviceInfo& pd = m_pci.devices()[i];
+                    if (pd.vendor_id != 0x1AF4u || (pd.device_id != 0x1042u && pd.device_id != 0x1001u)) continue;
+                    auto vb = make_unique<VirtioBlkDevice>();
+                    if (vb && vb->init_pci(phys_pages, m_pci, pd).is_ok() &&
+                        try_mount_candidate(keel::move(vb), "VirtIO-Blk", allow_format)) {
+                        return true;
+                    }
+                }
+            }
+
+            // 5. All SATA AHCI controllers (`class 0x01, subclass 0x06, prog_if 0x01`) and all active ports.
+            if (m_pci_ok) {
+                for (usize i = 0u; i < m_pci.devices().size(); ++i) {
+                    const PcieDeviceInfo& pd = m_pci.devices()[i];
+                    if (pd.class_code != 0x01u || pd.subclass != 0x06u || pd.prog_if != 0x01u) continue;
+                    for (u32 min_p = 0u; min_p < 32u;) {
+                        auto ahci = make_unique<AhciDevice>();
+                        if (!ahci || ahci->init_pci(phys_pages, m_pci, pd, min_p).is_err()) {
+                            break;
+                        }
+                        min_p = ahci->active_port() + 1u;
+                        if (try_mount_candidate(keel::move(ahci), "AHCI", allow_format)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            // 6. All PCI SDHCI SD/eMMC controllers (`class 0x08, subclass 0x05`).
+            if (m_pci_ok) {
+                for (usize i = 0u; i < m_pci.devices().size(); ++i) {
+                    const PcieDeviceInfo& pd = m_pci.devices()[i];
+                    if (pd.class_code != 0x08u || pd.subclass != 0x05u) continue;
+                    auto sd = make_unique<SdhciBlockDevice>();
+                    if (sd && sd->init_pci(m_pci, pd).is_ok() &&
+                        try_mount_candidate(keel::move(sd), "SDHCI", allow_format)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        if (!scan_all_disks(false) && cfg.format_blank_data_disk) {
+            keel::discard(scan_all_disks(true));
         }
     }
 
@@ -558,62 +670,27 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
         keel::discard(ensure_gles3_driver(1u));
     }
 
-    if (cfg.init_network) {
-        NetDevice* active_nic = nullptr;
-        if (m_pci_ok) {
-            const PcieDeviceInfo* ep = m_pci.find_by_vendor(0x8086u, 0x100Eu);
-            if (!ep) ep = m_pci.find_by_vendor(0x8086u, 0x10D3u);
-            if (!ep) ep = m_pci.find_by_class(0x02u, 0x00u, 0x00u);
-            if (ep && m_e1000_dev.init_pci(phys_pages, m_pci, *ep).is_ok()) {
-                active_nic = &m_e1000_dev;
-                m_nic_name.assign("e1000");
-            }
-        }
-        if (!active_nic) {
-#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
-            for (usize i = 0u; i < fdt.virtio_mmio_count; ++i) {
-                if (m_vnet_dev.init_mmio(phys_pages, fdt.virtio_mmio_bases[i]).is_ok()) {
-                    active_nic = &m_vnet_dev;
-                    m_nic_name.assign("virtio-net");
-                    break;
-                }
-            }
-            if (!active_nic && m_pci_ok) {
-                const PcieDeviceInfo* vp = m_pci.find_by_vendor(0x1AF4u, 0x1041u);
-                if (!vp) vp = m_pci.find_by_vendor(0x1AF4u, 0x1000u);
-                if (vp && m_vnet_dev.init_pci(phys_pages, m_pci, *vp).is_ok()) {
-                    active_nic = &m_vnet_dev;
-                    m_nic_name.assign("virtio-net");
-                }
-            }
-#elif defined(__x86_64__)
-            if (m_pci_ok) {
-                const PcieDeviceInfo* vp = m_pci.find_by_vendor(0x1AF4u, 0x1041u);
-                if (!vp) vp = m_pci.find_by_vendor(0x1AF4u, 0x1000u);
-                if (vp && m_vnet_dev.init_pci(phys_pages, m_pci, *vp).is_ok()) {
-                    active_nic = &m_vnet_dev;
-                    m_nic_name.assign("virtio-net");
-                }
-            }
-#endif
-        }
-        if (!active_nic) {
-            for (usize i = 0u; i < kMaxXhciSlots; ++i) {
-                if (!m_xhci_slots[i].active) continue;
-                if (const UsbDeviceRecord* ed = m_xhci_slots[i].bus.find_by_interface_class(0x02u, 0x06u)) {
-                    if (m_ecm_dev.init(phys_pages, m_xhci_slots[i].bus, *ed).is_ok()) {
-                        active_nic = &m_ecm_dev;
-                        m_nic_name.assign("usb-cdc-ecm");
-                        break;
-                    }
-                }
-            }
-        }
+    if (cfg.init_audio) {
+        keel::discard(ensure_audio_driver());
+    }
 
+    if (cfg.init_network) {
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+        const FdtSummary* fdt_ptr = &fdt;
+#else
+        const FdtSummary* fdt_ptr = nullptr;
+#endif
+        m_active_nic = probe_best_nic(
+            phys_pages,
+            m_pci_ok ? &m_pci : nullptr,
+            xhci_buses(),
+            fdt_ptr
+        );
         NetStack& net = kernel_net_stack();
-        if (active_nic && net.init(*active_nic).is_ok() && net.start_worker().is_ok()) {
+        if (m_active_nic && net.init(*m_active_nic).is_ok() && net.start_worker().is_ok()) {
             m_net_started = true;
-            const MacAddr mac = active_nic->mac_addr();
+            m_nic_name.assign(m_active_nic->driver_name());
+            const MacAddr mac = m_active_nic->mac_addr();
             format_into(m_mac_str, "{:x}:{:x}:{:x}:{:x}:{:x}:{:x}",
                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
             if (net.dhcp_configure(cfg.dhcp_timeout_ms).is_err()) {
@@ -645,22 +722,38 @@ void SystemSession::shutdown() noexcept {
         m_net_started = false;
     }
     m_net_up = false;
-    m_ecm_dev.shutdown();
-    m_vnet_dev.shutdown();
-    m_e1000_dev.shutdown();
+    m_active_nic.reset();
     m_nic_name.clear();
     m_ip_str.clear();
     m_mac_str.clear();
+
+    if (m_active_audio) {
+        m_active_audio->stop();
+        m_active_audio.reset();
+    }
+    if (usb_audio_is_bus_attached()) {
+        usb_audio_detach_bus();
+    }
+    m_audio_name.clear();
 
     if (m_data_mounted) {
         keel::discard(kernel_vfs().sync_all());
         kernel_vfs().clear_mounts();
         m_data_mounted = false;
     }
-    m_nvme_dev.shutdown();
-    m_vblk_dev.shutdown();
-    m_usb_msc_dev.shutdown();
+    m_data_cache.shutdown();
+    m_data_part.reset();
+    m_active_blk.reset();
+    m_vmd_domain.reset();
     m_blk_name.clear();
+
+    for (usize i = 0u; i < m_touchpads.size(); ++i) {
+        m_touchpads[i].reset();
+    }
+    m_touchpad_count = 0u;
+    for (usize i = 0u; i < m_i2c_buses.size(); ++i) {
+        m_i2c_buses[i].reset();
+    }
 
     for (usize i = 0u; i < kMaxXhciSlots; ++i) {
         for (usize k = 0u; k < kMaxKeyboardsPerBus; ++k) {
@@ -935,6 +1028,138 @@ u64 SystemSession::total_xhci_irqs() const noexcept {
         }
     }
     return total;
+}
+
+usize SystemSession::poll_pointers(MutArrayRef<UsbPointerEvent> out_events) noexcept {
+    if (!m_initialized || out_events.empty()) return 0u;
+    usize written = poll_usb_pointers(out_events);
+    while (written < out_events.size()) {
+        Ps2MouseEvent mev{};
+        if (!m_ps2_mouse.poll_event(mev)) break;
+        UsbPointerEvent ev{};
+        ev.buttons = mev.buttons;
+        ev.dx = mev.dx;
+        ev.dy = mev.dy;
+        ev.wheel = mev.wheel;
+        ev.is_absolute = false;
+        out_events[written++] = ev;
+    }
+    for (usize t = 0u; t < m_touchpad_count && written < out_events.size(); ++t) {
+        if (!m_touchpads[t]) continue;
+        UsbPointerEvent tev{};
+        if (m_touchpads[t]->poll(tev)) {
+            out_events[written++] = tev;
+        }
+    }
+    return written;
+}
+
+void SystemSession::sync_storage() noexcept {
+    if (!m_data_mounted) return;
+    keel::discard(kernel_vfs().sync_all());
+    keel::discard(m_data_cache.flush());
+}
+
+Error SystemSession::ensure_audio_driver() noexcept {
+    if (m_active_audio) return Error::ok();
+    if (!m_pages) return Error{ErrorCode::NotSupported, 0};
+
+    // 1. Prefer attached USB Audio interfaces (MOTU M4, USB-C DACs/headsets, SoundWire-only ultrabook fallback).
+    if (m_active_bus_count > 0u) {
+        if (!usb_audio_is_bus_attached()) {
+            keel::discard(usb_audio_attach_buses(*m_pages, xhci_buses()));
+        } else {
+            keel::discard(usb_audio_sync_buses(*m_pages, xhci_buses()));
+        }
+        const usize ucount = usb_audio_device_count();
+        for (usize i = 0u; i < ucount; ++i) {
+            UsbAudioDevice* udev = usb_audio_device_at(i);
+            if (!udev || udev->max_output_channels() == 0u) continue;
+            auto adapter = make_unique<UsbAudioDriverAdapter>();
+            if (adapter && adapter->init(*udev).is_ok()) {
+                m_audio_name.assign(adapter->codec_name());
+                keel::println("[KEEL-BARE] Audio: usb-audio device={} rate={}Hz",
+                              m_audio_name.as_ref(), adapter->sample_rate());
+                m_active_audio = keel::move(adapter);
+                return Error::ok();
+            }
+        }
+    }
+
+    // 2. Scan PCI Intel HDA / AMD Azalia / Smart Sound DSP controllers, preferring analog over HDMI/DP.
+    if (!m_pci_ok) return Error{ErrorCode::NotSupported, 0};
+    UniquePtr<HdaAudioDevice> hdmi_fallback{};
+    for (usize i = 0u; i < m_pci.devices().size(); ++i) {
+        const PcieDeviceInfo& pd = m_pci.devices()[i];
+        const bool is_hda = (pd.class_code == 0x04u && pd.subclass == 0x03u);
+        const bool is_dsp = (pd.class_code == 0x04u && pd.subclass == 0x01u &&
+                             (pd.vendor_id == 0x8086u || pd.vendor_id == 0x1022u));
+        if (!is_hda && !is_dsp) continue;
+        auto hda = make_unique<HdaAudioDevice>();
+        if (hda && hda->init_pci(*m_pages, m_pci, pd).is_ok()) {
+            if (!hda->route_info().is_hdmi) {
+                m_audio_name.assign(hda->codec_name().empty() ? hda->backend_name() : hda->codec_name());
+                keel::println("[KEEL-BARE] Audio: {} codec={} dsp_bypass={}",
+                              hda->backend_name(),
+                              m_audio_name.as_ref(),
+                              hda->dsp_bypassed() ? "yes" : "no");
+                m_active_audio = keel::move(hda);
+                return Error::ok();
+            }
+            if (!hdmi_fallback) {
+                hdmi_fallback = keel::move(hda);
+            }
+        }
+    }
+    if (hdmi_fallback) {
+        m_audio_name.assign(hdmi_fallback->codec_name().empty() ? hdmi_fallback->backend_name() : hdmi_fallback->codec_name());
+        keel::println("[KEEL-BARE] Audio: {} codec={} dsp_bypass={}",
+                      hdmi_fallback->backend_name(),
+                      m_audio_name.as_ref(),
+                      hdmi_fallback->dsp_bypassed() ? "yes" : "no");
+        m_active_audio = keel::move(hdmi_fallback);
+        return Error::ok();
+    }
+    return Error{ErrorCode::NotFound, 0};
+}
+
+bool SystemSession::poll_network_hotplug(u32 dhcp_timeout_ms) noexcept {
+    if (!m_initialized || !m_pages || m_net_up) return false;
+#if defined(__aarch64__) || defined(__riscv) || defined(__loongarch__)
+    const FdtSummary* fdt_ptr = &arch_fdt_summary();
+#else
+    const FdtSummary* fdt_ptr = nullptr;
+#endif
+    auto nic = probe_best_nic(*m_pages, m_pci_ok ? &m_pci : nullptr, xhci_buses(), fdt_ptr);
+    if (!nic || !nic->is_link_up()) return false;
+    m_active_nic = keel::move(nic);
+    NetStack& net = kernel_net_stack();
+    if (net.init(*m_active_nic).is_ok() && net.start_worker().is_ok()) {
+        m_net_started = true;
+        m_nic_name.assign(m_active_nic->driver_name());
+        const MacAddr mac = m_active_nic->mac_addr();
+        format_into(m_mac_str, "{:x}:{:x}:{:x}:{:x}:{:x}:{:x}",
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        if (net.dhcp_configure(dhcp_timeout_ms).is_err()) {
+            net.configure_static(NetInterfaceConfig{
+                NetIpv4(10u, 0u, 2u, 15u),
+                NetIpv4(255u, 255u, 255u, 0u),
+                NetIpv4(10u, 0u, 2u, 2u),
+                NetIpv4(10u, 0u, 2u, 3u),
+                50u,
+            });
+        }
+        const NetIpv4 ip = net.config().local_ip;
+        format_into(m_ip_str, "{}.{}.{}.{}", ip.octets[0], ip.octets[1], ip.octets[2], ip.octets[3]);
+        m_net_up = true;
+        return true;
+    }
+    return false;
+}
+
+LaptopTelemetrySnapshot SystemSession::laptop_telemetry() const noexcept {
+    const u8 bl = m_active_display ? m_active_display->display_backlight_percent() : 100u;
+    return sample_laptop_telemetry(bl);
 }
 
 } // namespace keel::bare

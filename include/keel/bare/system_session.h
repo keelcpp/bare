@@ -13,22 +13,24 @@
 
 #if defined(KEEL_FREESTANDING)
 #include "keel/bare/amd_display.h"
+#include "keel/bare/audio_hal.h"
 #include "keel/bare/block_cache.h"
-#include "keel/bare/e1000.h"
+#include "keel/bare/block_device.h"
 #include "keel/bare/gpu_hal.h"
+#include "keel/bare/hda_audio.h"
+#include "keel/bare/i2c_hid.h"
 #include "keel/bare/intel_gpu.h"
-#include "keel/bare/nvme.h"
+#include "keel/bare/laptop_power.h"
+#include "keel/bare/net_device.h"
+#include "keel/bare/nic_drivers.h"
 #include "keel/bare/partition.h"
 #include "keel/bare/pcie.h"
 #include "keel/bare/rockchip_mali_gpu.h"
 #include "keel/bare/rpi_gpu.h"
+#include "keel/bare/storage_drivers.h"
 #include "keel/bare/virgl_gles3.h"
-#include "keel/bare/virtio_blk.h"
 #include "keel/bare/virtio_gpu.h"
-#include "keel/bare/virtio_net.h"
 #include "keel/bare/xhci.h"
-#include "keel/bare/usb_msc.h"
-#include "keel/bare/usb_net.h"
 #include "keel/smart_ptr.h"
 #endif
 
@@ -39,6 +41,7 @@ struct SystemSessionConfig {
     bool prefer_virtio_gpu = true;
     bool init_3d_gles3 = false;
     bool init_input = true;
+    bool init_audio = false;
     bool mount_data_vfs = true;
     bool format_blank_data_disk = true;
     bool init_network = false;
@@ -95,8 +98,22 @@ public:
     UsbSessionHotplugSummary poll_usb_hotplug() noexcept;
     [[nodiscard]] usize poll_usb_keyboards(MutArrayRef<UsbKeyEvent> out_events) noexcept;
     [[nodiscard]] usize poll_usb_pointers(MutArrayRef<UsbPointerEvent> out_events) noexcept;
+    [[nodiscard]] usize poll_pointers(MutArrayRef<UsbPointerEvent> out_events) noexcept;
     [[nodiscard]] Ps2Keyboard& ps2_keyboard() noexcept { return m_ps2_kbd; }
     [[nodiscard]] const Ps2Keyboard& ps2_keyboard() const noexcept { return m_ps2_kbd; }
+    [[nodiscard]] Ps2Mouse& ps2_mouse() noexcept { return m_ps2_mouse; }
+    [[nodiscard]] const Ps2Mouse& ps2_mouse() const noexcept { return m_ps2_mouse; }
+    [[nodiscard]] usize i2c_touchpad_count() const noexcept { return m_touchpad_count; }
+
+    [[nodiscard]] AudioDriver* audio_driver() noexcept { return m_active_audio.get(); }
+    [[nodiscard]] const AudioDriver* audio_driver() const noexcept { return m_active_audio.get(); }
+    [[nodiscard]] Error ensure_audio_driver() noexcept;
+    [[nodiscard]] StringRef audio_name() const noexcept { return m_audio_name.as_ref(); }
+
+    [[nodiscard]] bool poll_network_hotplug(u32 dhcp_timeout_ms = 2000u) noexcept;
+    [[nodiscard]] NetDevice* active_nic() noexcept { return m_active_nic.get(); }
+    [[nodiscard]] const NetDevice* active_nic() const noexcept { return m_active_nic.get(); }
+    [[nodiscard]] LaptopTelemetrySnapshot laptop_telemetry() const noexcept;
 
     [[nodiscard]] usize xhci_bus_count() const noexcept { return m_active_bus_count; }
     [[nodiscard]] ArrayRef<UsbBus*> xhci_buses() const noexcept {
@@ -107,6 +124,7 @@ public:
 
     [[nodiscard]] bool is_data_mounted() const noexcept { return m_data_mounted; }
     [[nodiscard]] StringRef block_device_name() const noexcept { return m_blk_name.as_ref(); }
+    void sync_storage() noexcept;
 
     [[nodiscard]] bool is_network_up() const noexcept { return m_net_up; }
     [[nodiscard]] StringRef nic_name() const noexcept { return m_nic_name.as_ref(); }
@@ -157,27 +175,31 @@ private:
     FixedString<48> m_gpu_name{};
 
     Ps2Keyboard m_ps2_kbd{};
+    Ps2Mouse m_ps2_mouse{};
+    StaticArray<UniquePtr<DwI2cController>, 4> m_i2c_buses{};
+    StaticArray<UniquePtr<I2cHidTouchpad>, 2> m_touchpads{};
+    usize m_touchpad_count = 0u;
 
     PcieBus m_pci{};
     bool m_pci_ok = false;
     void* m_ecam_virt = nullptr;
     usize m_ecam_bytes = 0u;
+    UniquePtr<VmdPciDomain> m_vmd_domain{};
 
     StaticArray<XhciSlot, kMaxXhciSlots> m_xhci_slots{};
     StaticArray<UsbBus*, kMaxXhciSlots> m_active_buses{};
     usize m_active_bus_count = 0u;
 
-    NvmeDevice m_nvme_dev{};
-    VirtioBlkDevice m_vblk_dev{};
-    UsbMscDevice m_usb_msc_dev{};
+    UniquePtr<BlockDevice> m_active_blk{};
     PartitionBlockDevice m_data_part{};
     BlockCache m_data_cache{};
     bool m_data_mounted = false;
     FixedString<32> m_blk_name{};
 
-    E1000Device m_e1000_dev{};
-    VirtioNetDevice m_vnet_dev{};
-    UsbCdcEcmDevice m_ecm_dev{};
+    UniquePtr<AudioDriver> m_active_audio{};
+    FixedString<48> m_audio_name{};
+
+    UniquePtr<NetDevice> m_active_nic{};
     bool m_net_started = false;
     bool m_net_up = false;
     FixedString<32> m_nic_name{};

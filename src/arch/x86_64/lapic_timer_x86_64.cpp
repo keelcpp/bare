@@ -35,16 +35,48 @@ constexpr u32 kLapicTimerCur  = 0x390u;
 constexpr u32 kLapicTimerDiv  = 0x3E0u;
 
 constexpr u32 kTimerVector = 32u;
+constexpr u32 kGsiVectorBase = 33u;
+constexpr u32 kGsiVectorEnd = 64u;
 constexpr u32 kIpiRescheduleVector = 240u;
 constexpr u32 kIpiCallVector = 241u;
 constexpr u32 kSpuriousVector = 255u;
 
 constinit bool g_x2apic = false;
 constinit u64 g_lapic_phys = 0xFEE00000ULL;
+constinit u64 g_ioapic_phys = 0u;
+constinit u32 g_ioapic_max_redirs = 0u;
 constinit u32 g_timer_hz = 0u;
 constinit u32 g_timer_reload = 0u;
 constinit bool g_timer_registered = false;
 constinit bool g_ipis_registered = false;
+
+[[nodiscard]] u32 ioapic_read(u32 reg) noexcept {
+    if (g_ioapic_phys == 0u) return 0u;
+    auto* base = static_cast<volatile u32*>(phys_to_virt(g_ioapic_phys));
+    base[0] = reg;
+    return base[4];
+}
+
+void ioapic_write(u32 reg, u32 val) noexcept {
+    if (g_ioapic_phys == 0u) return;
+    auto* base = static_cast<volatile u32*>(phys_to_virt(g_ioapic_phys));
+    base[0] = reg;
+    base[4] = val;
+}
+
+void ioapic_init_masked(u64 ioapic_phys) noexcept {
+    if (ioapic_phys == 0u) return;
+    if (x86_64_ensure_mmio_uc(ioapic_phys, kPageSize).is_err()) return;
+    g_ioapic_phys = ioapic_phys;
+    const u32 ver = ioapic_read(0x01u);
+    g_ioapic_max_redirs = ((ver >> 16) & 0xFFu) + 1u;
+    if (g_ioapic_max_redirs > 64u) g_ioapic_max_redirs = 64u;
+    for (u32 gsi = 0u; gsi < g_ioapic_max_redirs; ++gsi) {
+        const u32 reg_lo = 0x10u + gsi * 2u;
+        ioapic_write(reg_lo, 1u << 16); // masked
+        ioapic_write(reg_lo + 1u, 0u);
+    }
+}
 
 void ipi_resched_isr(u32 /*irq_num*/, void* /*ctx*/) noexcept {
     smp_handle_resched_ipi();
@@ -176,6 +208,7 @@ Error irq_init_controller() noexcept {
     }
 
     x86_64_init_local_lapic();
+    ioapic_init_masked(acpi.ioapic_phys);
     return Error::ok();
 }
 
@@ -223,6 +256,14 @@ Error irq_enable_line(u32 irq_num, u8 /*priority*/) noexcept {
     if (irq_num == kTimerVector) {
         const u32 lvt = lapic_read(kLapicLvtTimer);
         lapic_write(kLapicLvtTimer, lvt & ~(u32{1} << 16));
+        return Error::ok();
+    }
+    if (irq_num >= kGsiVectorBase && irq_num < kGsiVectorEnd && g_ioapic_phys != 0u) {
+        const u32 gsi = irq_num - kGsiVectorBase;
+        if (gsi < g_ioapic_max_redirs) {
+            const u32 reg_lo = 0x10u + gsi * 2u;
+            ioapic_write(reg_lo, ioapic_read(reg_lo) & ~(u32{1} << 16));
+        }
     }
     return Error::ok();
 }
@@ -234,11 +275,35 @@ Error irq_disable_line(u32 irq_num) noexcept {
     if (irq_num == kTimerVector) {
         const u32 lvt = lapic_read(kLapicLvtTimer);
         lapic_write(kLapicLvtTimer, lvt | (u32{1} << 16));
+        return Error::ok();
+    }
+    if (irq_num >= kGsiVectorBase && irq_num < kGsiVectorEnd && g_ioapic_phys != 0u) {
+        const u32 gsi = irq_num - kGsiVectorBase;
+        if (gsi < g_ioapic_max_redirs) {
+            const u32 reg_lo = 0x10u + gsi * 2u;
+            ioapic_write(reg_lo, ioapic_read(reg_lo) | (u32{1} << 16));
+        }
     }
     return Error::ok();
 }
 
-Error irq_configure_spi(u32 /*irq_num*/, bool /*edge_triggered*/, u32 /*target_cpu_id*/) noexcept {
+void x86_64_ioapic_configure_gsi(u32 gsi, u8 vector, bool level_triggered, bool active_low, u32 target_cpu_id) noexcept {
+    if (g_ioapic_phys == 0u || gsi >= g_ioapic_max_redirs) return;
+    u32 lo = as<u32>(vector);
+    if (active_low) lo |= (1u << 13);
+    if (level_triggered) lo |= (1u << 15);
+    lo |= (1u << 16); // start masked until caller calls irq_enable_line
+    const u32 apic_id = (target_cpu_id < kMaxCpus) ? cpu_by_id(target_cpu_id).hw_id : 0u;
+    const u32 reg_lo = 0x10u + gsi * 2u;
+    ioapic_write(reg_lo + 1u, apic_id << 24);
+    ioapic_write(reg_lo, lo);
+}
+
+Error irq_configure_spi(u32 irq_num, bool edge_triggered, u32 target_cpu_id) noexcept {
+    if (irq_num >= kGsiVectorBase && irq_num < kGsiVectorEnd && g_ioapic_phys != 0u) {
+        const u32 gsi = irq_num - kGsiVectorBase;
+        x86_64_ioapic_configure_gsi(gsi, as<u8>(irq_num), !edge_triggered, !edge_triggered, target_cpu_id);
+    }
     return Error::ok();
 }
 

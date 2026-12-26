@@ -38,6 +38,7 @@ public:
     [[nodiscard]] Error flush() noexcept override;
 
     void invalidate_all() noexcept;
+    void shutdown() noexcept;
     [[nodiscard]] BlockCacheStats stats() const noexcept;
 
 private:

@@ -267,6 +267,8 @@ public:
         out = m_edid;
         return true;
     }
+    [[nodiscard]] u8 display_backlight_percent() const noexcept override { return m_backlight_pct; }
+    [[nodiscard]] Error display_set_backlight_percent(u8 percent) noexcept override;
 
     // Encodes Intel sign-magnitude CUR_POS coordinate (exposed for unit tests).
     [[nodiscard]] static u32 encode_cursor_pos_reg(i32 x, i32 y) noexcept;
@@ -304,6 +306,7 @@ private:
     i32 m_cursor_hot_x = 0;
     i32 m_cursor_hot_y = 0;
     bool m_cursor_uploaded = false;
+    u8 m_backlight_pct = 100u;
     mutable Mutex m_display_mu{};
 
     DmaBuffer m_guc_fw_dma{};
