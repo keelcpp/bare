@@ -497,6 +497,7 @@ private:
     u32 m_cursor_res_id = 2u;
     u32 m_scanout_format = kVirtioGpuFormatB8G8R8X8Unorm;
     bool m_scanout_is_3d = false;
+    u32 m_scanout_3d_ctx_id = 0u;
 
 #if defined(KEEL_FREESTANDING)
     DmaBuffer m_submit_dma{};

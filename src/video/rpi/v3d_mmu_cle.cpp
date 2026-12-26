@@ -118,11 +118,13 @@ void build_v3d_bcl(Array<u8>& out_bcl, const V3dCleDrawParams& p, u32 v3d_ver) n
     push_u8(out_bcl, 6u);
 
     // CLIP_WINDOW (opcode 102)
+    const u32 cw = (p.clip_w > 0u || p.clip_h > 0u) ? p.clip_w : p.width;
+    const u32 ch = (p.clip_w > 0u || p.clip_h > 0u) ? p.clip_h : p.height;
     push_u8(out_bcl, 102u);
-    push_u16_le(out_bcl, 0u);
-    push_u16_le(out_bcl, 0u);
-    push_u16_le(out_bcl, as<u16>(p.width));
-    push_u16_le(out_bcl, as<u16>(p.height));
+    push_u16_le(out_bcl, as<u16>(p.clip_x));
+    push_u16_le(out_bcl, as<u16>(p.clip_y));
+    push_u16_le(out_bcl, as<u16>(cw));
+    push_u16_le(out_bcl, as<u16>(ch));
 
     // CFG_BITS (opcode 96)
     push_u8(out_bcl, 96u);
@@ -131,9 +133,15 @@ void build_v3d_bcl(Array<u8>& out_bcl, const V3dCleDrawParams& p, u32 v3d_ver) n
     push_u8(out_bcl, 0x00u);
 
     // VIEWPORT_OFFSET (opcode 103)
+    const i32 cx = (p.vp_cx_fixed16 != 0 || p.vp_cy_fixed16 != 0)
+        ? p.vp_cx_fixed16
+        : as<i32>((p.width * 16u) / 2u);
+    const i32 cy = (p.vp_cx_fixed16 != 0 || p.vp_cy_fixed16 != 0)
+        ? p.vp_cy_fixed16
+        : as<i32>((p.height * 16u) / 2u);
     push_u8(out_bcl, 103u);
-    push_u16_le(out_bcl, as<u16>((p.width * 16u) / 2u));
-    push_u16_le(out_bcl, as<u16>((p.height * 16u) / 2u));
+    push_u16_le(out_bcl, as<u16>(cx & 0xFFFF));
+    push_u16_le(out_bcl, as<u16>(cy & 0xFFFF));
 
     if (p.blend_enable) {
         // BLEND_CFG (opcode 84)
@@ -184,7 +192,7 @@ void build_v3d_rcl(Array<u8>& out_rcl, const V3dCleDrawParams& p, u32 v3d_ver) n
     // TILE_RENDERING_MODE_CFG_COLOR (opcode 122)
     push_u8(out_rcl, 122u);
     push_u32_le(out_rcl, p.rt_color_va);
-    push_u8(out_rcl, 0x01u); // RGBA8
+    push_u8(out_rcl, p.rt_is_bgra ? 0x02u : 0x01u); // BGRA8 scanout vs RGBA8 FBO
 
     // TILE_RENDERING_MODE_CFG_CLEAR_COLORS_PART1 (opcode 124)
     push_u8(out_rcl, 124u);
@@ -214,7 +222,9 @@ Error V3dDevice::init_mmio(PageBitmapAllocator& pages,
     m_hub = &hub_mmio;
     m_core = &core_mmio;
     m_v3d_ver = v3d_ver;
-    const Error me = m_mmu.init(pages, hub_mmio, 8u);
+    const usize avail = pages.free_pages();
+    const usize pt_pages = (avail >= 512u) ? 64u : ((avail >= 128u) ? 16u : 8u);
+    const Error me = m_mmu.init(pages, hub_mmio, pt_pages);
     if (me.is_err()) {
         shutdown();
         return me;

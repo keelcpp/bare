@@ -331,6 +331,8 @@ struct Intel3dBatchState {
     u32 sampler_state_offset = 0u;
     u32 blend_state_offset = 0u;
     u32 cc_state_offset = 0u;
+    bool scissor_enable = false;
+    u32 scissor_state_offset = 0u;
     u64 vs_const_va = 0u;
     u32 vs_const_len = 0u;
     u64 ps_const_va = 0u;

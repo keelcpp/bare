@@ -27,6 +27,7 @@
 #include "keel/bare/virtio_gpu.h"
 #include "keel/bare/virtio_net.h"
 #include "keel/bare/xhci.h"
+#include "keel/bare/usb_msc.h"
 #include "keel/bare/usb_net.h"
 #include "keel/smart_ptr.h"
 #endif
@@ -168,6 +169,7 @@ private:
 
     NvmeDevice m_nvme_dev{};
     VirtioBlkDevice m_vblk_dev{};
+    UsbMscDevice m_usb_msc_dev{};
     PartitionBlockDevice m_data_part{};
     BlockCache m_data_cache{};
     bool m_data_mounted = false;

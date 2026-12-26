@@ -205,6 +205,7 @@ void VirtioGpuDevice::shutdown() noexcept {
     m_pages = nullptr;
     m_dpi_hint = 0u;
     m_scanout_is_3d = false;
+    m_scanout_3d_ctx_id = 0u;
     m_scanout_format = kVirtioGpuFormatB8G8R8X8Unorm;
     m_capset_id = 0u;
     m_capset_version = 0u;
@@ -1258,6 +1259,27 @@ void VirtioGpuDevice::flush_2d_rect(u32 x, u32 y, u32 w, u32 h) noexcept {
     const u32 ch = (y + h > m_height) ? (m_height - y) : h;
     if (cw == 0u || ch == 0u) return;
 
+    if (m_scanout_is_3d && m_scanout_3d_ctx_id != 0u) {
+        VirtioGpuTransferHost3d tx3{};
+        tx3.hdr.type = kVirtioGpuCmdTransferToHost3d;
+        tx3.hdr.ctx_id = m_scanout_3d_ctx_id;
+        tx3.box = VirtioGpuBox{x, y, 0u, cw, ch, 1u};
+        tx3.offset = (as<u64>(y) * as<u64>(m_width) + as<u64>(x)) * 4ULL;
+        tx3.resource_id = m_scanout_res_id;
+        tx3.level = 0u;
+        tx3.stride = m_width * 4u;
+        tx3.layer_stride = 0u;
+        VirtioGpuCtrlHdr resp{};
+        keel::discard(ctrl_cmd_locked(&tx3, sizeof(tx3), nullptr, 0u, &resp, sizeof(resp), true));
+
+        VirtioGpuResourceFlush fl{};
+        fl.hdr.type = kVirtioGpuCmdResourceFlush;
+        fl.r = VirtioGpuRect{x, y, cw, ch};
+        fl.resource_id = m_scanout_res_id;
+        keel::discard(ctrl_cmd_locked(&fl, sizeof(fl), nullptr, 0u, &resp, sizeof(resp), false));
+        return;
+    }
+
     VirtioGpuTransferToHost2d tx{};
     tx.hdr.type = kVirtioGpuCmdTransferToHost2d;
     tx.r = VirtioGpuRect{x, y, cw, ch};
@@ -1435,7 +1457,11 @@ Error VirtioGpuDevice::ctx_destroy(u32 ctx_id) noexcept {
     req.hdr.type = kVirtioGpuCmdCtxDestroy;
     req.hdr.ctx_id = ctx_id;
     VirtioGpuCtrlHdr resp{};
-    return ctrl_cmd_locked(&req, sizeof(req), nullptr, 0u, &resp, sizeof(resp), false);
+    const Error err = ctrl_cmd_locked(&req, sizeof(req), nullptr, 0u, &resp, sizeof(resp), false);
+    if (err.is_ok() && m_scanout_3d_ctx_id == ctx_id) {
+        m_scanout_3d_ctx_id = 0u;
+    }
+    return err;
 }
 
 Error VirtioGpuDevice::ctx_attach_resource(u32 ctx_id, u32 res_id) noexcept {
@@ -1446,7 +1472,11 @@ Error VirtioGpuDevice::ctx_attach_resource(u32 ctx_id, u32 res_id) noexcept {
     req.hdr.ctx_id = ctx_id;
     req.resource_id = res_id;
     VirtioGpuCtrlHdr resp{};
-    return ctrl_cmd_locked(&req, sizeof(req), nullptr, 0u, &resp, sizeof(resp), false);
+    const Error err = ctrl_cmd_locked(&req, sizeof(req), nullptr, 0u, &resp, sizeof(resp), false);
+    if (err.is_ok() && res_id == m_scanout_res_id) {
+        m_scanout_3d_ctx_id = ctx_id;
+    }
+    return err;
 }
 
 Error VirtioGpuDevice::ctx_detach_resource(u32 ctx_id, u32 res_id) noexcept {
@@ -1457,7 +1487,11 @@ Error VirtioGpuDevice::ctx_detach_resource(u32 ctx_id, u32 res_id) noexcept {
     req.hdr.ctx_id = ctx_id;
     req.resource_id = res_id;
     VirtioGpuCtrlHdr resp{};
-    return ctrl_cmd_locked(&req, sizeof(req), nullptr, 0u, &resp, sizeof(resp), false);
+    const Error err = ctrl_cmd_locked(&req, sizeof(req), nullptr, 0u, &resp, sizeof(resp), false);
+    if (err.is_ok() && res_id == m_scanout_res_id && m_scanout_3d_ctx_id == ctx_id) {
+        m_scanout_3d_ctx_id = 0u;
+    }
+    return err;
 }
 
 Error VirtioGpuDevice::resource_create_3d(const VirtioGpuResourceCreate3d& cmd) noexcept {

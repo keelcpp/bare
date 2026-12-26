@@ -1,49 +1,11 @@
+#include "../gles3_common.h"
 #include "keel/bare/intel_gpu.h"
-#include "keel/hash_map.h"
-#include "keel/memory.h"
 
 namespace keel::bare {
 
 namespace {
 
-constexpr u32 kGlDepthBit = 0x00000100u;
-constexpr u32 kGlStencilBit = 0x00000400u;
-constexpr u32 kGlColorBit = 0x00004000u;
-constexpr u32 kGlUnsignedByte = 0x1401u;
-constexpr u32 kGlUnsignedShort = 0x1403u;
-constexpr u32 kGlFloat = 0x1406u;
-constexpr u32 kGlBlend = 0x0BE2u;
-constexpr u32 kGlScissorTest = 0x0C11u;
-constexpr u32 kGlDepthTest = 0x0B71u;
-constexpr u32 kGlStencilTest = 0x0B90u;
-constexpr u32 kGlCompileStatus = 0x8B81u;
-constexpr u32 kGlLinkStatus = 0x8B82u;
-constexpr u32 kGlFragmentShader = 0x8B30u;
-constexpr u32 kGlFramebufferComplete = 0x8CD5u;
-constexpr u32 kGlFramebufferIncompleteAttachment = 0x8CD6u;
-constexpr u32 kGlReadFramebuffer = 0x8CA8u;
-constexpr u32 kGlDrawFramebuffer = 0x8CA9u;
-constexpr u32 kGlColorAttachment0 = 0x8CE0u;
-constexpr u32 kGlDepthStencilAttachment = 0x821Au;
-constexpr u32 kGlTexture0 = 0x84C0u;
-constexpr u32 kGlArrayBuffer = 0x8892u;
-constexpr u32 kGlElementArrayBuffer = 0x8893u;
-constexpr u32 kGlVendor = 0x1F00u;
-constexpr u32 kGlRenderer = 0x1F01u;
-constexpr u32 kGlVersion = 0x1F02u;
-constexpr u32 kGlStencilBits = 0x0D57u;
-constexpr u32 kGlR8 = 0x8229u;
-constexpr u32 kGlRg8 = 0x822Bu;
-constexpr u32 kGlR32f = 0x822Eu;
-constexpr u32 kGlRgba16f = 0x881Au;
-constexpr u32 kGlRgba32f = 0x8814u;
-constexpr u32 kGlFormatRgb = 0x1907u;
-constexpr u32 kGlNearest = 0x2600u;
-constexpr u32 kGlClampToEdge = 0x812Fu;
-constexpr u32 kGlTexMagFilter = 0x2800u;
-constexpr u32 kGlTexMinFilter = 0x2801u;
-constexpr u32 kGlTexWrapS = 0x2802u;
-constexpr u32 kGlTexWrapT = 0x2803u;
+using namespace gles3_detail;
 
 constexpr u64 kGpuVaSurfaceHeap = 0x000010000000ULL;
 constexpr u64 kGpuVaDynamicHeap = 0x000010100000ULL;
@@ -53,12 +15,12 @@ constexpr u64 kGpuVaFencePage = 0x000010400000ULL;
 constexpr u64 kGpuVaVboArena = 0x000010500000ULL;
 constexpr u64 kGpuVaScanoutBase = 0x000012000000ULL;
 constexpr u64 kGpuVaScanoutStride = 0x000002000000ULL;
-constexpr u64 kGpuVaTexBase = 0x000020000000ULL;
-constexpr u64 kGpuVaTexStride = 0x000001000000ULL;
+constexpr u64 kGpuVaTexRangeBase = 0x000020000000ULL;
+constexpr u64 kGpuVaTexRangeLimit = 0x000100000000ULL;
 
-constexpr usize kHeapPages = 4u;
-constexpr usize kBatchPages = 4u;
-constexpr usize kVboArenaPages = 8u; // 32 KiB streaming VBO/IBO ring
+constexpr usize kDynSlotStride = 2560u;
+constexpr usize kSurfSlotStride = 1088u; // 9 * 64B RSS + 36B BT aligned
+constexpr u32 kIslFmtB8G8R8A8Unorm = 0x0C9u;
 
 [[nodiscard]] bool intel_cstr_eq(const char* a, const char* b) noexcept {
     if (!a || !b) return false;
@@ -66,14 +28,6 @@ constexpr usize kVboArenaPages = 8u; // 32 KiB streaming VBO/IBO ring
         if (*a++ != *b++) return false;
     }
     return *a == *b;
-}
-
-[[nodiscard]] u32 pack_bgra8(const f32 c[4]) noexcept {
-    auto ch = [](f32 v) noexcept -> u32 {
-        const f32 cl = (v < 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v);
-        return as<u32>(cl * 255.0f + 0.5f) & 0xFFu;
-    };
-    return ch(c[2]) | (ch(c[1]) << 8u) | (ch(c[0]) << 16u) | (ch(c[3]) << 24u);
 }
 
 [[nodiscard]] u32 isl_vertex_fmt(i32 size, u32 type, u8 normalized) noexcept {
@@ -86,14 +40,6 @@ constexpr usize kVboArenaPages = 8u; // 32 KiB streaming VBO/IBO ring
         if (size == 3) return 0x041u; // R32G32B32_FLOAT
     }
     return 0x004u; // R32G32B32A32_FLOAT
-}
-
-[[nodiscard]] u32 tex_bpp_from_fmt(u32 internal_fmt) noexcept {
-    if (internal_fmt == kGlR8) return 1u;
-    if (internal_fmt == kGlRg8) return 2u;
-    if (internal_fmt == kGlRgba16f) return 8u;
-    if (internal_fmt == kGlRgba32f) return 16u;
-    return 4u; // GL_RGB8 expands to RGBA8
 }
 
 [[nodiscard]] u32 isl_tex_fmt(u32 internal_fmt) noexcept {
@@ -113,11 +59,6 @@ struct IntelShaderObj {
     bool compiled = false;
 };
 
-struct IntelUniformEntry {
-    i32 vs_slot = -1;
-    i32 fs_slot = -1;
-};
-
 struct IntelProgramObj {
     u32 vs_id = 0u;
     u32 fs_id = 0u;
@@ -125,9 +66,11 @@ struct IntelProgramObj {
     IntelEuKernel vs_kernel{};
     IntelEuKernel fs_kernel{};
     HashMap<String, i32> uniform_locs{};
-    Array<IntelUniformEntry> uniform_map{};
-    StaticArray<f32, 64 * 4> vs_consts{};
-    StaticArray<f32, 64 * 4> fs_consts{};
+    Array<GlesUniformEntry> uniform_map{};
+    StaticArray<f32, kMaxUniformFloats> vs_consts{};
+    StaticArray<f32, kMaxUniformFloats> fs_consts{};
+    StaticArray<u8, 8> vs_sampler_unit{0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
+    StaticArray<u8, 8> fs_sampler_unit{0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
 };
 
 struct IntelBufferObj {
@@ -144,6 +87,7 @@ struct IntelTextureObj {
     u32 wrap_s = kGlClampToEdge;
     u32 wrap_t = kGlClampToEdge;
     u64 gpu_va = 0u;
+    usize mapped_pages = 0u;
     DmaBuffer dma{};
 };
 
@@ -186,6 +130,18 @@ struct IntelGlEs3Context::Impl {
     DmaBuffer batch_dma{};
     DmaBuffer fence_dma{};
     DmaBuffer vbo_arena{};
+    usize heap_pages_mapped = 0u;
+    usize batch_pages_mapped = 0u;
+    usize vbo_pages_mapped = 0u;
+    usize vbo_ring_cursor = 0u;
+    usize dyn_ring_cursor = 0u;
+    usize surf_ring_cursor = 0u;
+    usize inst_ring_cursor = 0u;
+    usize batch_ring_cursor = 0u;
+    u64 last_submitted_fence = 0u;
+    u64 last_waited_fence = 0u;
+    GpuVaRangeAllocator tex_va_alloc{};
+
     u64 scanout_va[IntelGpuDevice::kMaxScanouts]{};
     usize scanout_pages[IntelGpuDevice::kMaxScanouts]{};
     u32 mapped_scanout_count = 0u;
@@ -236,33 +192,68 @@ struct IntelGlEs3Context::Impl {
 
     u32 alloc_id() noexcept { return next_id++; }
 
+    void wait_gpu_idle() noexcept {
+        if (last_submitted_fence == 0u || last_submitted_fence <= last_waited_fence ||
+            !fence_dma.is_valid() || !gpu) return;
+        const volatile u64* fp = reinterpret_cast<const volatile u64*>(fence_dma.virt());
+        if (*fp >= last_submitted_fence) {
+            last_waited_fence = *fp;
+            return;
+        }
+#if defined(KEEL_FREESTANDING)
+        constexpr u32 kMaxSpins = 100000u; // up to ~200 ms on real silicon
+#else
+        constexpr u32 kMaxSpins = 8u; // bounded on host MockMMIO without fence writeback
+#endif
+        for (u32 spin = 0u; spin < kMaxSpins; ++spin) {
+            if (*fp >= last_submitted_fence) break;
+            if (auto* mm = gpu->mmio()) mm->udelay(2u);
+        }
+        last_waited_fence = last_submitted_fence;
+    }
+
+    void flush_rings() noexcept {
+        wait_gpu_idle();
+        vbo_ring_cursor = 0u;
+        dyn_ring_cursor = 0u;
+        surf_ring_cursor = 0u;
+        inst_ring_cursor = 0u;
+        batch_ring_cursor = 0u;
+    }
+
     void unmap_texture(IntelTextureObj& t) noexcept {
-        if (t.gpu_va != 0u && gpu && gpu->ppgtt().is_initialized()) {
-            gpu->ppgtt().unmap_pages(t.gpu_va, t.dma.page_count());
+        if (t.gpu_va != 0u && t.mapped_pages > 0u) {
+            if (gpu && gpu->ppgtt().is_initialized()) {
+                gpu->ppgtt().unmap_pages(t.gpu_va, t.mapped_pages);
+            }
+            tex_va_alloc.free_pages(t.gpu_va, t.mapped_pages);
         }
         t.gpu_va = 0u;
+        t.mapped_pages = 0u;
         t.dma.reset();
     }
 
-    MutByteRef target_color_bytes(u32 fbo_id, u32& out_w, u32& out_h, u32& out_pitch, u64& out_gpu_va) noexcept {
+    MutByteRef target_color_bytes(u32 fbo_id, u32& out_w, u32& out_h, u32& out_pitch, u32& out_bpp, u64& out_gpu_va) noexcept {
         if (fbo_id != 0u) {
             if (auto* f = fbos.get(fbo_id)) {
                 if (auto* t = textures.get(f->color_tex)) {
                     if (t->dma.is_valid()) {
                         out_w = t->width;
                         out_h = t->height;
+                        out_bpp = t->bytes_per_px;
                         out_pitch = t->width * t->bytes_per_px;
                         out_gpu_va = t->gpu_va;
                         return t->dma.bytes();
                     }
                 }
             }
-            out_w = 0u; out_h = 0u; out_pitch = 0u; out_gpu_va = 0u;
+            out_w = 0u; out_h = 0u; out_pitch = 0u; out_bpp = 0u; out_gpu_va = 0u;
             return {};
         }
         const u32 back = gpu->back_scanout_index();
         out_w = gpu->display_width();
         out_h = gpu->display_height();
+        out_bpp = 4u;
         out_pitch = gpu->display_fb_info().pitch_bytes;
         out_gpu_va = (back < mapped_scanout_count) ? scanout_va[back] : 0u;
         return gpu->scanout_bytes(back);
@@ -274,12 +265,12 @@ struct IntelGlEs3Context::Impl {
         const usize idx = as<usize>(loc - 1);
         if (idx >= p->uniform_map.size()) return;
         const auto& u = p->uniform_map[idx];
-        if (u.vs_slot >= 0 && as<usize>(u.vs_slot) < 64u) {
+        if (u.vs_slot >= 0 && as<usize>(u.vs_slot) < kMaxUniformVec4Slots) {
             const usize base = as<usize>(u.vs_slot) * 4u;
             p->vs_consts[base + 0u] = x; p->vs_consts[base + 1u] = y;
             p->vs_consts[base + 2u] = z; p->vs_consts[base + 3u] = w;
         }
-        if (u.fs_slot >= 0 && as<usize>(u.fs_slot) < 64u) {
+        if (u.fs_slot >= 0 && as<usize>(u.fs_slot) < kMaxUniformVec4Slots) {
             const usize base = as<usize>(u.fs_slot) * 4u;
             p->fs_consts[base + 0u] = x; p->fs_consts[base + 1u] = y;
             p->fs_consts[base + 2u] = z; p->fs_consts[base + 3u] = w;
@@ -292,27 +283,54 @@ struct IntelGlEs3Context::Impl {
         IntelVaoObj* vao = vaos.get(cur_vao);
         if (!prog || !prog->linked || !vao || count == 0u) return;
 
-        // 1. Upload VS & PS EU kernels into instruction heap
-        const usize vs_off = 0u;
-        const usize vs_len = prog->vs_kernel.code.size();
-        const usize ps_off = (vs_len + 63u) & ~usize{63};
-        const usize ps_len = prog->fs_kernel.code.size();
-        if (ps_off + ps_len <= inst_heap.size_bytes()) {
-            if (vs_len > 0u) mem_copy(inst_heap.virt() + vs_off, prog->vs_kernel.code.data(), vs_len);
-            if (ps_len > 0u) mem_copy(inst_heap.virt() + ps_off, prog->fs_kernel.code.data(), ps_len);
-        }
-
-        // 2. Write 64B RENDER_SURFACE_STATE for RT0 (PPGTT GPU VA!) + active texture units (BTI 1..8)
-        u32 rt_w = 0u, rt_h = 0u, rt_pitch = 0u;
+        u32 rt_w = 0u, rt_h = 0u, rt_pitch = 0u, rt_bpp = 4u;
+        u32 rt_fmt = 0x8058u;
         u64 rt_va = 0u;
-        keel::discard(target_color_bytes(cur_draw_fbo, rt_w, rt_h, rt_pitch, rt_va));
+        keel::discard(target_color_bytes(cur_draw_fbo, rt_w, rt_h, rt_pitch, rt_bpp, rt_va));
+        if (cur_draw_fbo != 0u) {
+            if (auto* f = fbos.get(cur_draw_fbo)) {
+                if (auto* t = textures.get(f->color_tex)) rt_fmt = t->internal_fmt;
+            }
+        }
         if (rt_w == 0u) rt_w = gpu->display_width();
         if (rt_h == 0u) rt_h = gpu->display_height();
         if (rt_pitch == 0u) rt_pitch = rt_w * 4u;
 
+        u32 sx0 = 0u, sy0 = 0u, sx1 = rt_w, sy1 = rt_h;
+        if (!compute_top_left_scissor(scissor_en, sc_x, sc_y, sc_w, sc_h, rt_w, rt_h, sx0, sy0, sx1, sy1)) {
+            return;
+        }
+
+        // 1. Allocate ring slot in inst_heap (64B aligned) and upload VS & PS EU kernels
+        const usize vs_len = prog->vs_kernel.code.size();
+        const usize ps_rel_off = (vs_len + 63u) & ~usize{63};
+        const usize ps_len = prog->fs_kernel.code.size();
+        const usize total_inst = (ps_rel_off + ps_len + 63u) & ~usize{63};
+        usize inst_base_off = (inst_ring_cursor + 63u) & ~usize{63};
+        if (total_inst <= inst_heap.size_bytes()) {
+            if (inst_base_off + total_inst > inst_heap.size_bytes()) {
+                wait_gpu_idle();
+                inst_base_off = 0u;
+            }
+            if (vs_len > 0u) mem_copy(inst_heap.virt() + inst_base_off, prog->vs_kernel.code.data(), vs_len);
+            if (ps_len > 0u) mem_copy(inst_heap.virt() + inst_base_off + ps_rel_off, prog->fs_kernel.code.data(), ps_len);
+            inst_ring_cursor = inst_base_off + total_inst;
+        } else {
+            inst_base_off = 0u;
+        }
+
+        // 2. Allocate ring slot in surface_heap for RT0 + texture units (BTI 1..8) + binding table
+        if (surf_ring_cursor + kSurfSlotStride > surface_heap.size_bytes()) {
+            wait_gpu_idle();
+            surf_ring_cursor = 0u;
+        }
+        const usize surf_base_off = surf_ring_cursor;
+        surf_ring_cursor += kSurfSlotStride;
+
         auto write_rss = [&](usize slot_idx, u64 gpu_va, u32 w, u32 h, u32 pitch, u32 fmt) {
-            if ((slot_idx + 1u) * 64u > surface_heap.size_bytes()) return;
-            u32* rss = reinterpret_cast<u32*>(surface_heap.virt() + slot_idx * 64u);
+            const usize off = surf_base_off + slot_idx * 64u;
+            if (off + 64u > surface_heap.size_bytes()) return;
+            u32* rss = reinterpret_cast<u32*>(surface_heap.virt() + off);
             mem_zero(rss, 64u);
             rss[0] = (1u << 29u) | (fmt << 18u); // SURFTYPE_2D | format
             rss[2] = ((w > 0u ? (w - 1u) : 0u) & 0x3FFFu) | (((h > 0u ? (h - 1u) : 0u) & 0x3FFFu) << 16u);
@@ -320,50 +338,65 @@ struct IntelGlEs3Context::Impl {
             rss[8] = as<u32>(gpu_va & 0xFFFFFFFFULL);
             rss[9] = as<u32>(gpu_va >> 32);
         };
-        write_rss(0u, rt_va, rt_w, rt_h, rt_pitch, 0x0C7u);
-        for (u32 u = 0u; u < 8u; ++u) {
-            if (auto* t = textures.get(bound_tex[u])) {
+        const u32 rt_isl_fmt = (cur_draw_fbo == 0u) ? kIslFmtB8G8R8A8Unorm : isl_tex_fmt(rt_fmt);
+        write_rss(0u, rt_va, rt_w, rt_h, rt_pitch, rt_isl_fmt);
+        for (u32 s = 0u; s < 8u; ++s) {
+            const u32 unit = prog->fs_sampler_unit[s];
+            if (unit >= 8u) continue;
+            if (auto* t = textures.get(bound_tex[unit])) {
                 if (t->gpu_va != 0u && t->width > 0u && t->height > 0u) {
-                    write_rss(1u + u, t->gpu_va, t->width, t->height, t->width * t->bytes_per_px, isl_tex_fmt(t->internal_fmt));
+                    write_rss(1u + s, t->gpu_va, t->width, t->height, t->width * t->bytes_per_px, isl_tex_fmt(t->internal_fmt));
                 }
             }
         }
-        // Binding Table at offset 1024 inside surface_heap
-        const usize bt_off = 1024u;
+        const usize bt_off = surf_base_off + 9u * 64u;
         if (bt_off + 9u * 4u <= surface_heap.size_bytes()) {
             u32* bt = reinterpret_cast<u32*>(surface_heap.virt() + bt_off);
-            for (u32 i = 0u; i < 9u; ++i) bt[i] = i * 64u;
+            for (u32 i = 0u; i < 9u; ++i) bt[i] = as<u32>(surf_base_off + i * 64u);
         }
 
-        // 3. Write dynamic heap: BLEND_STATE(0), CC_STATE(64), SAMPLER_STATE(128..256),
+        // 3. Allocate ring slot in dynamic_heap: BLEND(0), CC(64), SAMPLER(128..256),
         //    SCISSOR(256), VIEWPORT(320), VS_CONST(512), PS_CONST(1536)
-        u8* dyn = dynamic_heap.virt();
-        mem_zero(dyn, 2560u);
+        if (dyn_ring_cursor + kDynSlotStride > dynamic_heap.size_bytes()) {
+            wait_gpu_idle();
+            dyn_ring_cursor = 0u;
+        }
+        const usize dyn_base_off = dyn_ring_cursor;
+        dyn_ring_cursor += kDynSlotStride;
+
+        u8* dyn = dynamic_heap.virt() + dyn_base_off;
+        mem_zero(dyn, kDynSlotStride);
         {
             u32* bs = reinterpret_cast<u32*>(dyn + 0u);
             bs[1] = (blend_en ? (1u << 31u) : 0u) | ((blend_src_rgb & 0x1Fu) << 24u) | ((blend_dst_rgb & 0x1Fu) << 19u);
             u32* cc = reinterpret_cast<u32*>(dyn + 64u);
             cc[0] = as<u32>(stencil_ref & 0xFF);
             mem_copy(cc + 1u, blend_color, 16u);
-            for (u32 u = 0u; u < 8u; ++u) {
-                u32* ss = reinterpret_cast<u32*>(dyn + 128u + u * 16u);
-                if (auto* t = textures.get(bound_tex[u])) {
-                    const u32 min_f = (t->min_filter == kGlNearest) ? 0u : 1u;
-                    const u32 mag_f = (t->mag_filter == kGlNearest) ? 0u : 1u;
-                    const u32 ws = (t->wrap_s == kGlClampToEdge) ? 1u : 0u;
-                    const u32 wt = (t->wrap_t == kGlClampToEdge) ? 1u : 0u;
-                    ss[0] = (min_f << 17u) | (mag_f << 14u);
-                    ss[3] = (ws << 6u) | (wt << 3u);
+            for (u32 s = 0u; s < 8u; ++s) {
+                const u32 unit = prog->fs_sampler_unit[s];
+                u32* ss = reinterpret_cast<u32*>(dyn + 128u + s * 16u);
+                if (unit < 8u) {
+                    if (auto* t = textures.get(bound_tex[unit])) {
+                        const u32 min_f = (t->min_filter == kGlNearest) ? 0u : 1u;
+                        const u32 mag_f = (t->mag_filter == kGlNearest) ? 0u : 1u;
+                        const u32 ws = (t->wrap_s == kGlClampToEdge) ? 1u : 0u;
+                        const u32 wt = (t->wrap_t == kGlClampToEdge) ? 1u : 0u;
+                        ss[0] = (min_f << 17u) | (mag_f << 14u);
+                        ss[3] = (ws << 6u) | (wt << 3u);
+                    }
                 }
             }
+            // Intel PRM SCISSOR_RECT max fields are inclusive.
             u32* sc = reinterpret_cast<u32*>(dyn + 256u);
-            sc[0] = as<u32>(sc_x & 0xFFFF) | (as<u32>(sc_y & 0xFFFF) << 16u);
-            sc[1] = as<u32>((sc_x + sc_w) & 0xFFFF) | (as<u32>((sc_y + sc_h) & 0xFFFF) << 16u);
+            sc[0] = (sx0 & 0xFFFFu) | ((sy0 & 0xFFFFu) << 16u);
+            sc[1] = ((sx1 - 1u) & 0xFFFFu) | (((sy1 - 1u) & 0xFFFFu) << 16u);
+            // Convert OpenGL bottom-left glViewport Y to top-left surface coordinates.
+            const f32 top_vp_y = as<f32>(as<i32>(rt_h) - (vp_y + vp_h));
             f32* vp = reinterpret_cast<f32*>(dyn + 320u);
             vp[0] = as<f32>(vp_w) * 0.5f;
             vp[1] = as<f32>(vp_h) * -0.5f;
             vp[3] = as<f32>(vp_x) + as<f32>(vp_w) * 0.5f;
-            vp[4] = as<f32>(vp_y) + as<f32>(vp_h) * 0.5f;
+            vp[4] = top_vp_y + as<f32>(vp_h) * 0.5f;
             mem_copy(dyn + 512u, prog->vs_consts.data(), 1024u);
             mem_copy(dyn + 1536u, prog->fs_consts.data(), 1024u);
         }
@@ -373,15 +406,17 @@ struct IntelGlEs3Context::Impl {
         st.dynamic_state_base = kGpuVaDynamicHeap;
         st.instruction_base = kGpuVaInstHeap;
         st.binding_table_offset = as<u32>(bt_off);
-        st.sampler_state_offset = 128u;
-        st.blend_state_offset = 0u;
-        st.cc_state_offset = 64u;
-        st.vs_const_va = kGpuVaDynamicHeap + 512u;
+        st.sampler_state_offset = as<u32>(dyn_base_off + 128u);
+        st.blend_state_offset = as<u32>(dyn_base_off + 0u);
+        st.cc_state_offset = as<u32>(dyn_base_off + 64u);
+        st.scissor_enable = scissor_en;
+        st.scissor_state_offset = as<u32>(dyn_base_off + 256u);
+        st.vs_const_va = kGpuVaDynamicHeap + as<u64>(dyn_base_off + 512u);
         st.vs_const_len = 32u;
-        st.ps_const_va = kGpuVaDynamicHeap + 1536u;
+        st.ps_const_va = kGpuVaDynamicHeap + as<u64>(dyn_base_off + 1536u);
         st.ps_const_len = 32u;
-        st.vs_kernel_offset = as<u64>(vs_off);
-        st.ps_kernel_offset = as<u64>(ps_off);
+        st.vs_kernel_offset = as<u64>(inst_base_off);
+        st.ps_kernel_offset = as<u64>(inst_base_off + ps_rel_off);
         st.vs_grf_count = (prog->vs_kernel.grf_used + 7u) / 8u;
         st.ps_grf_count = (prog->fs_kernel.grf_used + 7u) / 8u;
         st.ps_simd_width = prog->fs_kernel.simd_width;
@@ -402,17 +437,33 @@ struct IntelGlEs3Context::Impl {
         st.fence_gpu_va = kGpuVaFencePage;
         st.fence_value = fence_seq++;
 
-        // 4. Stream VAO vertex buffers & IBO into mapped vbo_arena
-        usize vbo_cursor = 0u;
+        // 4. Stream VAO vertex buffers & IBO into persistent vbo_arena ring with buffer_id deduplication
+        StreamedBufEntry streamed[9]{};
+        u32 streamed_cnt = 0u;
         auto stream_buf = [&](u32 bid, u64& out_va, u32& out_sz) -> bool {
+            for (u32 k = 0u; k < streamed_cnt; ++k) {
+                if (streamed[k].bid == bid) {
+                    out_va = streamed[k].va;
+                    out_sz = streamed[k].sz;
+                    return true;
+                }
+            }
             auto* b = buffers.get(bid);
-            if (!b || b->data.empty()) return false;
-            const usize aligned = (vbo_cursor + 63u) & ~usize{63};
-            if (aligned + b->data.size() > vbo_arena.size_bytes()) return false;
+            if (!b || b->data.empty() || b->data.size() > vbo_arena.size_bytes()) return false;
+            usize aligned = (vbo_ring_cursor + 63u) & ~usize{63};
+            if (aligned + b->data.size() > vbo_arena.size_bytes()) {
+                wait_gpu_idle();
+                vbo_ring_cursor = 0u;
+                aligned = 0u;
+                if (b->data.size() > vbo_arena.size_bytes()) return false;
+            }
             mem_copy(vbo_arena.virt() + aligned, b->data.data(), b->data.size());
             out_va = kGpuVaVboArena + as<u64>(aligned);
             out_sz = as<u32>(b->data.size());
-            vbo_cursor = aligned + b->data.size();
+            vbo_ring_cursor = aligned + b->data.size();
+            if (streamed_cnt < 9u) {
+                streamed[streamed_cnt++] = StreamedBufEntry{bid, out_va, out_sz};
+            }
             return true;
         };
 
@@ -448,9 +499,17 @@ struct IntelGlEs3Context::Impl {
         last_batch.clear();
         build_intel_3d_batch(last_batch, gpu->gen(), st);
         const usize batch_bytes = last_batch.size() * sizeof(u32);
+        const usize batch_slot = (batch_bytes + 63u) & ~usize{63};
         if (batch_bytes <= batch_dma.size_bytes()) {
-            mem_copy(batch_dma.virt(), last_batch.data(), batch_bytes);
-            if (gpu->submit_batch_buffer(kGpuVaBatchBuf, as<u32>(batch_bytes), false).is_ok()) {
+            usize batch_off = (batch_ring_cursor + 63u) & ~usize{63};
+            if (batch_off + batch_bytes > batch_dma.size_bytes()) {
+                wait_gpu_idle();
+                batch_off = 0u;
+            }
+            mem_copy(batch_dma.virt() + batch_off, last_batch.data(), batch_bytes);
+            batch_ring_cursor = batch_off + batch_slot;
+            if (gpu->submit_batch_buffer(kGpuVaBatchBuf + as<u64>(batch_off), as<u32>(batch_bytes), false).is_ok()) {
+                last_submitted_fence = st.fence_value;
                 ++draw_submits;
             }
         }
@@ -495,16 +554,15 @@ void igl_ClearStencil(i32 v) { if (auto* s = icur()) s->clear_stencil = v; }
 void igl_Clear(u32 mask) {
     auto* s = icur();
     if (!s || !s->gpu || (mask & (kGlColorBit | kGlDepthBit | kGlStencilBit)) == 0u) return;
+    s->flush_rings();
     if ((mask & kGlColorBit) != 0u) {
-        u32 w = 0u, h = 0u, pitch = 0u;
+        u32 w = 0u, h = 0u, pitch = 0u, bpp = 4u;
         u64 va = 0u;
-        MutByteRef dst = s->target_color_bytes(s->cur_draw_fbo, w, h, pitch, va);
-        if (!dst.empty() && w > 0u && h > 0u && pitch >= w * 4u) {
-            const u32 px = pack_bgra8(s->clear_color);
-            for (u32 y = 0u; y < h; ++y) {
-                u32* row = reinterpret_cast<u32*>(dst.data() + as<usize>(y) * as<usize>(pitch));
-                for (u32 x = 0u; x < w; ++x) row[x] = px;
-            }
+        MutByteRef dst = s->target_color_bytes(s->cur_draw_fbo, w, h, pitch, bpp, va);
+        u32 x0 = 0u, y0 = 0u, x1 = 0u, y1 = 0u;
+        if (compute_top_left_scissor(s->scissor_en, s->sc_x, s->sc_y, s->sc_w, s->sc_h, w, h, x0, y0, x1, y1)) {
+            clear_color_rect(dst, w, h, pitch, bpp, x0, y0, x1, y1, s->clear_color, s->color_mask,
+                             s->cur_draw_fbo == 0u);
         }
     }
 }
@@ -575,22 +633,13 @@ void igl_LinkProgram(u32 prog) {
     if (vk.is_err() || fk.is_err()) { p->linked = false; return; }
     p->vs_kernel = keel::move(vk.value());
     p->fs_kernel = keel::move(fk.value());
-    p->uniform_locs.clear();
-    p->uniform_map.clear();
-    for (const auto& u : vs->ir.uniforms) {
-        const i32 loc = as<i32>(p->uniform_map.size()) + 1;
-        p->uniform_map.push_back(IntelUniformEntry{as<i32>(u.slot), -1});
-        p->uniform_locs.put(String::from(u.name.as_ref()), loc);
+    mem_zero(p->vs_consts.data(), p->vs_consts.size() * sizeof(f32));
+    mem_zero(p->fs_consts.data(), p->fs_consts.size() * sizeof(f32));
+    for (u8 i = 0u; i < 8u; ++i) {
+        p->vs_sampler_unit[i] = i;
+        p->fs_sampler_unit[i] = i;
     }
-    for (const auto& u : fs->ir.uniforms) {
-        if (i32* existing = p->uniform_locs.get(u.name.as_ref())) {
-            p->uniform_map[as<usize>(*existing - 1)].fs_slot = as<i32>(u.slot);
-        } else {
-            const i32 loc = as<i32>(p->uniform_map.size()) + 1;
-            p->uniform_map.push_back(IntelUniformEntry{-1, as<i32>(u.slot)});
-            p->uniform_locs.put(String::from(u.name.as_ref()), loc);
-        }
-    }
+    populate_program_uniforms(vs->ir, fs->ir, p->uniform_locs, p->uniform_map);
     p->linked = true;
 }
 void igl_GetProgramiv(u32 prog, u32 pname, i32* params) {
@@ -604,19 +653,67 @@ void igl_DeleteProgram(u32 prog) { if (auto* s = icur()) s->programs.remove(prog
 i32 igl_GetUniformLocation(u32 prog, const char* name) {
     auto* s = icur(); if (!s || !name) return -1;
     auto* p = s->programs.get(prog); if (!p) return -1;
-    if (i32* loc = p->uniform_locs.get(StringRef(name))) return *loc;
-    return -1;
+    return lookup_uniform_location(p->uniform_locs, name);
 }
-void igl_Uniform1i(i32 loc, i32 v) { if (auto* s = icur()) s->write_uniform_f4(loc, as<f32>(v), 0.0f, 0.0f, 0.0f); }
+void igl_Uniform1i(i32 loc, i32 v) {
+    auto* s = icur(); if (!s || loc <= 0) return;
+    auto* p = s->programs.get(s->cur_program); if (!p) return;
+    const usize idx = as<usize>(loc - 1);
+    if (idx >= p->uniform_map.size()) return;
+    const auto& u = p->uniform_map[idx];
+    if (u.is_sampler) {
+        const u8 unit = (v < 0) ? 0u : ((v > 7) ? 7u : as<u8>(v));
+        if (u.vs_slot >= 0 && u.vs_slot < 8) p->vs_sampler_unit[u.vs_slot] = unit;
+        if (u.fs_slot >= 0 && u.fs_slot < 8) p->fs_sampler_unit[u.fs_slot] = unit;
+        return;
+    }
+    if (u.base == GpuIrBase::Int || u.base == GpuIrBase::UInt || u.base == GpuIrBase::Bool) {
+        f32 bits_f = 0.0f;
+        mem_copy(&bits_f, &v, sizeof(f32));
+        s->write_uniform_f4(loc, bits_f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    s->write_uniform_f4(loc, as<f32>(v), 0.0f, 0.0f, 0.0f);
+}
+void igl_Uniform1iv(i32 loc, i32 count, const i32* v) {
+    if (!v || count <= 0) return;
+    for (i32 i = 0; i < count; ++i) igl_Uniform1i(loc + i, v[i]);
+}
 void igl_Uniform1f(i32 loc, f32 x) { if (auto* s = icur()) s->write_uniform_f4(loc, x, 0.0f, 0.0f, 0.0f); }
+void igl_Uniform1fv(i32 loc, i32 count, const f32* v) {
+    auto* s = icur(); if (!s || !v || count <= 0) return;
+    for (i32 i = 0; i < count; ++i) s->write_uniform_f4(loc + i, v[i], 0.0f, 0.0f, 0.0f);
+}
 void igl_Uniform2f(i32 loc, f32 x, f32 y) { if (auto* s = icur()) s->write_uniform_f4(loc, x, y, 0.0f, 0.0f); }
+void igl_Uniform2fv(i32 loc, i32 count, const f32* v) {
+    auto* s = icur(); if (!s || !v || count <= 0) return;
+    for (i32 i = 0; i < count; ++i) s->write_uniform_f4(loc + i, v[i * 2 + 0], v[i * 2 + 1], 0.0f, 0.0f);
+}
 void igl_Uniform3f(i32 loc, f32 x, f32 y, f32 z) { if (auto* s = icur()) s->write_uniform_f4(loc, x, y, z, 0.0f); }
+void igl_Uniform3fv(i32 loc, i32 count, const f32* v) {
+    auto* s = icur(); if (!s || !v || count <= 0) return;
+    for (i32 i = 0; i < count; ++i) s->write_uniform_f4(loc + i, v[i * 3 + 0], v[i * 3 + 1], v[i * 3 + 2], 0.0f);
+}
 void igl_Uniform4f(i32 loc, f32 x, f32 y, f32 z, f32 w) { if (auto* s = icur()) s->write_uniform_f4(loc, x, y, z, w); }
 void igl_Uniform4fv(i32 loc, i32 count, const f32* v) {
     auto* s = icur();
     if (!s || !v || count <= 0) return;
     for (i32 i = 0; i < count; ++i) {
         s->write_uniform_f4(loc + i, v[i * 4 + 0], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]);
+    }
+}
+void igl_UniformMatrix4fv(i32 loc, i32 count, u8 transpose, const f32* v) {
+    auto* s = icur();
+    if (!s || !v || count <= 0) return;
+    for (i32 m = 0; m < count; ++m) {
+        const f32* mat = v + as<usize>(m) * 16u;
+        for (i32 c = 0; c < 4; ++c) {
+            if (transpose) {
+                s->write_uniform_f4(loc + m * 4 + c, mat[c], mat[4 + c], mat[8 + c], mat[12 + c]);
+            } else {
+                s->write_uniform_f4(loc + m * 4 + c, mat[c * 4 + 0], mat[c * 4 + 1], mat[c * 4 + 2], mat[c * 4 + 3]);
+            }
+        }
     }
 }
 
@@ -691,10 +788,16 @@ void igl_TexImage2D(u32, i32, i32 internalfmt, i32 w, i32 h, i32, u32 format, u3
     const usize pages_n = (total_bytes + kPageSize - 1u) / kPageSize;
     auto dr = DmaBuffer::alloc(*s->pages, pages_n, 1u);
     if (dr.is_err()) return;
-    const u64 va = kGpuVaTexBase + as<u64>(tid & 0xFFu) * kGpuVaTexStride;
-    if (s->gpu->ppgtt().map_pages(va, dr.value().phys(), pages_n, true).is_err()) return;
+    auto va_opt = s->tex_va_alloc.alloc_pages(pages_n);
+    if (!va_opt.has_value()) return;
+    const u64 va = va_opt.value();
+    if (s->gpu->ppgtt().map_pages(va, dr.value().phys(), pages_n, true).is_err()) {
+        s->tex_va_alloc.free_pages(va, pages_n);
+        return;
+    }
     t->dma = keel::move(dr.value());
     t->gpu_va = va;
+    t->mapped_pages = pages_n;
     if (pixels) {
         if (format == kGlFormatRgb && t->bytes_per_px == 4u) {
             const u8* src = static_cast<const u8*>(pixels);
@@ -770,10 +873,11 @@ u32 igl_CheckFramebufferStatus(u32) {
 void igl_BlitFramebuffer(i32 sx0, i32 sy0, i32 sx1, i32 sy1,
                          i32 dx0, i32 dy0, i32 dx1, i32 dy1, u32, u32) {
     auto* s = icur(); if (!s || !s->gpu) return;
-    u32 sw = 0u, sh = 0u, sp = 0u, dw = 0u, dh = 0u, dp = 0u;
+    s->flush_rings();
+    u32 sw = 0u, sh = 0u, sp = 0u, sbpp = 4u, dw = 0u, dh = 0u, dp = 0u, dbpp = 4u;
     u64 sva = 0u, dva = 0u;
-    MutByteRef src = s->target_color_bytes(s->cur_read_fbo, sw, sh, sp, sva);
-    MutByteRef dst = s->target_color_bytes(s->cur_draw_fbo, dw, dh, dp, dva);
+    MutByteRef src = s->target_color_bytes(s->cur_read_fbo, sw, sh, sp, sbpp, sva);
+    MutByteRef dst = s->target_color_bytes(s->cur_draw_fbo, dw, dh, dp, dbpp, dva);
     if (src.empty() || dst.empty() || sx1 <= sx0 || sy1 <= sy0 || dx1 <= dx0 || dy1 <= dy0) return;
     const u32 cw = as<u32>(sx1 - sx0);
     const u32 ch = as<u32>(sy1 - sy0);
@@ -792,7 +896,7 @@ void igl_RenderbufferStorage(u32, u32 ifmt, i32 w, i32 h) {
 void igl_FramebufferRenderbuffer(u32, u32 attach, u32, u32 rbo) {
     auto* s = icur(); if (!s) return;
     if (auto* f = s->fbos.get(s->cur_draw_fbo)) {
-        if (attach == kGlDepthStencilAttachment) f->ds_rbo = rbo;
+        if (attach == kGlDepthStencilAttachment || attach == kGlStencilAttachment) f->ds_rbo = rbo;
     }
 }
 
@@ -809,13 +913,19 @@ Error IntelGlEs3Context::init(PageBitmapAllocator& pages, IntelGpuDevice& gpu) n
     if (!impl) return Error{ErrorCode::OutOfRange, 0};
     impl->pages = &pages;
     impl->gpu = &gpu;
+    impl->tex_va_alloc.init(kGpuVaTexRangeBase, kGpuVaTexRangeLimit);
 
-    auto sh = DmaBuffer::alloc(pages, kHeapPages, 1u);
-    auto dh = DmaBuffer::alloc(pages, kHeapPages, 1u);
-    auto ih = DmaBuffer::alloc(pages, kHeapPages, 1u);
-    auto bb = DmaBuffer::alloc(pages, kBatchPages, 1u);
+    const usize free_p = pages.free_pages();
+    const usize heap_pages = (free_p >= 512u) ? 16u : 4u;
+    const usize batch_pages = (free_p >= 512u) ? 16u : 4u;
+    const usize vbo_pages = choose_vbo_ring_pages(free_p, 8u);
+
+    auto sh = DmaBuffer::alloc(pages, heap_pages, 1u);
+    auto dh = DmaBuffer::alloc(pages, heap_pages, 1u);
+    auto ih = DmaBuffer::alloc(pages, heap_pages, 1u);
+    auto bb = DmaBuffer::alloc(pages, batch_pages, 1u);
     auto fp = DmaBuffer::alloc(pages, 1u, 1u);
-    auto vb = DmaBuffer::alloc(pages, kVboArenaPages, 1u);
+    auto vb = DmaBuffer::alloc(pages, vbo_pages, 1u);
     if (sh.is_err() || dh.is_err() || ih.is_err() || bb.is_err() || fp.is_err() || vb.is_err()) {
         return Error{ErrorCode::OutOfRange, 0};
     }
@@ -825,18 +935,20 @@ Error IntelGlEs3Context::init(PageBitmapAllocator& pages, IntelGpuDevice& gpu) n
     impl->batch_dma = keel::move(bb.value());
     impl->fence_dma = keel::move(fp.value());
     impl->vbo_arena = keel::move(vb.value());
+    impl->heap_pages_mapped = heap_pages;
+    impl->batch_pages_mapped = batch_pages;
+    impl->vbo_pages_mapped = vbo_pages;
 
     IntelPpgtt48& pg = gpu.ppgtt();
-    if (pg.map_pages(kGpuVaSurfaceHeap, impl->surface_heap.phys(), kHeapPages, true).is_err() ||
-        pg.map_pages(kGpuVaDynamicHeap, impl->dynamic_heap.phys(), kHeapPages, true).is_err() ||
-        pg.map_pages(kGpuVaInstHeap, impl->inst_heap.phys(), kHeapPages, false).is_err() ||
-        pg.map_pages(kGpuVaBatchBuf, impl->batch_dma.phys(), kBatchPages, false).is_err() ||
+    if (pg.map_pages(kGpuVaSurfaceHeap, impl->surface_heap.phys(), heap_pages, true).is_err() ||
+        pg.map_pages(kGpuVaDynamicHeap, impl->dynamic_heap.phys(), heap_pages, true).is_err() ||
+        pg.map_pages(kGpuVaInstHeap, impl->inst_heap.phys(), heap_pages, false).is_err() ||
+        pg.map_pages(kGpuVaBatchBuf, impl->batch_dma.phys(), batch_pages, false).is_err() ||
         pg.map_pages(kGpuVaFencePage, impl->fence_dma.phys(), 1u, true, true).is_err() ||
-        pg.map_pages(kGpuVaVboArena, impl->vbo_arena.phys(), kVboArenaPages, false).is_err()) {
+        pg.map_pages(kGpuVaVboArena, impl->vbo_arena.phys(), vbo_pages, false).is_err()) {
         return Error{ErrorCode::IoError, 0};
     }
 
-    // Map all scanout buffers into PPGTT48 so RENDER_SURFACE_STATE uses GPU VA, not raw PA.
     for (u32 i = 0u; i < gpu.scanout_count() && i < IntelGpuDevice::kMaxScanouts; ++i) {
         const u64 va = kGpuVaScanoutBase + as<u64>(i) * kGpuVaScanoutStride;
         const MutByteRef sb = gpu.scanout_bytes(i);
@@ -868,16 +980,19 @@ void IntelGlEs3Context::shutdown() noexcept {
             m_impl->unmap_texture(e.value);
         }
         m_impl->textures.clear();
+        m_impl->tex_va_alloc.reset();
         if (m_impl->gpu && m_impl->gpu->ppgtt().is_initialized()) {
             auto& pg = m_impl->gpu->ppgtt();
             for (u32 i = 0u; i < m_impl->mapped_scanout_count; ++i) {
                 pg.unmap_pages(m_impl->scanout_va[i], m_impl->scanout_pages[i]);
             }
-            pg.unmap_pages(kGpuVaVboArena, kVboArenaPages);
-            pg.unmap_pages(kGpuVaSurfaceHeap, kHeapPages);
-            pg.unmap_pages(kGpuVaDynamicHeap, kHeapPages);
-            pg.unmap_pages(kGpuVaInstHeap, kHeapPages);
-            pg.unmap_pages(kGpuVaBatchBuf, kBatchPages);
+            if (m_impl->vbo_pages_mapped > 0u) pg.unmap_pages(kGpuVaVboArena, m_impl->vbo_pages_mapped);
+            if (m_impl->heap_pages_mapped > 0u) {
+                pg.unmap_pages(kGpuVaSurfaceHeap, m_impl->heap_pages_mapped);
+                pg.unmap_pages(kGpuVaDynamicHeap, m_impl->heap_pages_mapped);
+                pg.unmap_pages(kGpuVaInstHeap, m_impl->heap_pages_mapped);
+            }
+            if (m_impl->batch_pages_mapped > 0u) pg.unmap_pages(kGpuVaBatchBuf, m_impl->batch_pages_mapped);
             pg.unmap_pages(kGpuVaFencePage, 1u);
         }
         m_impl->vbo_arena.reset();
@@ -893,9 +1008,12 @@ void IntelGlEs3Context::shutdown() noexcept {
 
 void IntelGlEs3Context::make_current() noexcept { g_intel_cur_ctx = this; g_intel_cur_impl = m_impl.get(); }
 IntelGlEs3Context* IntelGlEs3Context::current() noexcept { return g_intel_cur_ctx; }
-void IntelGlEs3Context::gles_flush() noexcept {}
+void IntelGlEs3Context::gles_flush() noexcept {
+    if (m_impl) m_impl->flush_rings();
+}
 void IntelGlEs3Context::gles_swap_buffers() noexcept {
     if (m_impl && m_impl->gpu) {
+        m_impl->flush_rings();
         keel::discard(m_impl->gpu->flip_scanout(m_impl->gpu->back_scanout_index(), m_vsync));
     }
 }
@@ -951,11 +1069,16 @@ void* IntelGlEs3Context::get_proc_address(const char* name) noexcept {
         {"glDeleteProgram", reinterpret_cast<void*>(&igl_DeleteProgram)},
         {"glGetUniformLocation", reinterpret_cast<void*>(&igl_GetUniformLocation)},
         {"glUniform1i", reinterpret_cast<void*>(&igl_Uniform1i)},
+        {"glUniform1iv", reinterpret_cast<void*>(&igl_Uniform1iv)},
         {"glUniform1f", reinterpret_cast<void*>(&igl_Uniform1f)},
+        {"glUniform1fv", reinterpret_cast<void*>(&igl_Uniform1fv)},
         {"glUniform2f", reinterpret_cast<void*>(&igl_Uniform2f)},
+        {"glUniform2fv", reinterpret_cast<void*>(&igl_Uniform2fv)},
         {"glUniform3f", reinterpret_cast<void*>(&igl_Uniform3f)},
+        {"glUniform3fv", reinterpret_cast<void*>(&igl_Uniform3fv)},
         {"glUniform4f", reinterpret_cast<void*>(&igl_Uniform4f)},
         {"glUniform4fv", reinterpret_cast<void*>(&igl_Uniform4fv)},
+        {"glUniformMatrix4fv", reinterpret_cast<void*>(&igl_UniformMatrix4fv)},
         {"glGenVertexArrays", reinterpret_cast<void*>(&igl_GenVertexArrays)},
         {"glBindVertexArray", reinterpret_cast<void*>(&igl_BindVertexArray)},
         {"glDeleteVertexArrays", reinterpret_cast<void*>(&igl_DeleteVertexArrays)},

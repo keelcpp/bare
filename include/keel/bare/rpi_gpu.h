@@ -190,6 +190,10 @@ public:
     void unmap_pages(u32 gpu_va, usize page_count) noexcept;
     void flush_tlb() noexcept;
     [[nodiscard]] Optional<u64> translate(u32 gpu_va) const noexcept;
+    [[nodiscard]] usize entry_count() const noexcept { return m_entry_count; }
+    [[nodiscard]] u64 va_limit_bytes() const noexcept {
+        return as<u64>(m_entry_count) * as<u64>(kPageSize);
+    }
 
 private:
     GpuMmioIo* m_hub = nullptr;
@@ -224,11 +228,18 @@ struct V3dQpuDisasmSummary {
 struct V3dCleDrawParams {
     u32 width = 1280u;
     u32 height = 800u;
+    u32 clip_x = 0u;
+    u32 clip_y = 0u;
+    u32 clip_w = 0u;
+    u32 clip_h = 0u;
     u32 tile_alloc_va = 0u;
     u32 tile_alloc_size = 0u;
     u32 tile_state_va = 0u;
     u32 shader_state_va = 0u;
     u32 rt_color_va = 0u;
+    bool rt_is_bgra = true;
+    i32 vp_cx_fixed16 = 0;
+    i32 vp_cy_fixed16 = 0;
     u32 clear_color_rgba = 0xFF000000u;
     u32 vertex_count = 0u;
     u32 instance_count = 1u;

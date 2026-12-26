@@ -3501,6 +3501,7 @@ void test_mock_mmio_intel_gpu(keel::bare::tests::TestStats& st, keel::bare::Page
         st.check(ctx.last_batch_dword_count() >= 40u, "intel.gen9_batch_nonempty");
         st.check(mmio.elsp_writes == 8u, "intel.gen9_elsp_writes");
         st.check(ctx.gles_readback_scanout().is_ok(), "intel.gen9_readback_ok");
+        ctx.gles_flush();
         mmio.stall_vblank = true;
         mmio.udelay_calls = 0u;
         ctx.gles_set_vsync(false);

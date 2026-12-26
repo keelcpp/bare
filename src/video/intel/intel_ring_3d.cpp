@@ -30,6 +30,7 @@ constexpr u32 k3dStatePsExtra = 0x784F0000u;
 constexpr u32 k3dStatePsBlend = 0x784D0000u;
 constexpr u32 k3dStateBlendPtrs = 0x78240000u;
 constexpr u32 k3dStateCcPtrs = 0x780E0000u;
+constexpr u32 k3dStateScissorPtrs = 0x780F0000u;
 constexpr u32 k3dStateWmDepthStencil = 0x784E0001u;
 constexpr u32 k3dStateBtPtrsPs = 0x782A0000u;
 constexpr u32 k3dStateSampPtrsPs = 0x782F0000u;
@@ -229,7 +230,9 @@ void build_intel_3d_batch(Array<u32>& out_dwords,
 
     // 5. CLIP / SF / SBE / WM / PS / PS_EXTRA / PS_BLEND
     out_dwords.push_back(k3dStateClip); out_dwords.push_back(0u); out_dwords.push_back(1u << 31); out_dwords.push_back(0u);
-    out_dwords.push_back(k3dStateSf); out_dwords.push_back(0u); out_dwords.push_back(0u); out_dwords.push_back(0u);
+    out_dwords.push_back(k3dStateSf);
+    out_dwords.push_back(st.scissor_enable ? (1u << 11) : 0u);
+    out_dwords.push_back(0u); out_dwords.push_back(0u);
     out_dwords.push_back(k3dStateSbe);
     out_dwords.push_back((1u << 28) | (1u << 11) | (1u << 1));
     out_dwords.push_back(0u); out_dwords.push_back(0u); out_dwords.push_back(0u); out_dwords.push_back(0u);
@@ -251,9 +254,13 @@ void build_intel_3d_batch(Array<u32>& out_dwords,
     out_dwords.push_back(k3dStatePsBlend);
     out_dwords.push_back((st.blend_enable ? (1u << 29) : 0u) | (1u << 31));
 
-    // 6. State pointers (Blend, ColorCalc, DepthStencil, Binding Table, Sampler, Constants)
+    // 6. State pointers (Blend, ColorCalc, Scissor, DepthStencil, Binding Table, Sampler, Constants)
     out_dwords.push_back(k3dStateBlendPtrs); out_dwords.push_back((st.blend_state_offset & ~0x3Fu) | 1u);
     out_dwords.push_back(k3dStateCcPtrs); out_dwords.push_back((st.cc_state_offset & ~0x3Fu) | 1u);
+    if (st.scissor_enable) {
+        out_dwords.push_back(k3dStateScissorPtrs);
+        out_dwords.push_back(st.scissor_state_offset & ~0x1Fu);
+    }
     out_dwords.push_back(k3dStateWmDepthStencil);
     out_dwords.push_back((st.depth_test ? (1u << 1) : 0u) |
                          (st.depth_write ? (1u << 0) : 0u) |

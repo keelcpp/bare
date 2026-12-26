@@ -9,6 +9,7 @@ namespace {
 // Bifrost Job Manager slot registers (`JS0` Fragment, `JS1` Vertex/Tiler)
 constexpr usize kJmJsBase = 0x1800u;
 constexpr usize kJmJsStride = 0x80u;
+constexpr usize kJsStatus = 0x24u;
 constexpr usize kJsHeadNextLo = 0x40u;
 constexpr usize kJsHeadNextHi = 0x44u;
 constexpr usize kJsConfigNext = 0x58u;
@@ -18,6 +19,7 @@ constexpr u32 kJsCmdStart = 0x01u;
 // Valhall CSF MCU + Doorbell registers
 constexpr usize kCsfMcuControl = 0x0700u;
 constexpr usize kCsfGlbDoorbell = 0x0800u;
+constexpr usize kCsfGlbStatus = 0x0804u;
 constexpr usize kCsfCsgRingLo = 0x0820u;
 constexpr usize kCsfCsgRingHi = 0x0824u;
 constexpr usize kCsfCsgRingSize = 0x0828u;
@@ -155,6 +157,28 @@ Error MaliDevice::submit_csf_ring(u64 ring_va, u32 size_bytes) noexcept {
     m_mmio->write32(kCsfGlbDoorbell, 1u); // Ring CSG doorbell
     ++m_submit_count;
     return Error::ok();
+}
+
+void MaliDevice::wait_idle() noexcept {
+    if (!m_initialized || !m_3d_ready || !m_mmio) return;
+#if defined(KEEL_FREESTANDING)
+    constexpr u32 kMaxSpins = 50000u;
+#else
+    constexpr u32 kMaxSpins = 8u;
+#endif
+    if (m_arch == MaliArch::BifrostG52) {
+        const usize js0_stat = kJmJsBase + kJsStatus;
+        const usize js1_stat = kJmJsBase + kJmJsStride + kJsStatus;
+        for (u32 spin = 0u; spin < kMaxSpins; ++spin) {
+            if (m_mmio->read32(js0_stat) == 0u && m_mmio->read32(js1_stat) == 0u) break;
+            m_mmio->udelay(2u);
+        }
+    } else if (m_arch == MaliArch::ValhallG610) {
+        for (u32 spin = 0u; spin < kMaxSpins; ++spin) {
+            if ((m_mmio->read32(kCsfGlbStatus) & 1u) == 0u) break;
+            m_mmio->udelay(2u);
+        }
+    }
 }
 
 } // namespace keel::bare

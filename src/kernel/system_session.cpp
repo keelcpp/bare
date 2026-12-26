@@ -198,10 +198,38 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
         m_fb.dpi_hint = vid_ov.dpi;
     }
 
+    // Initialize xHCI buses before /data mount so KEEL_LIVE on USB flash drives
+    // can supply optional GPU firmware blobs (Intel GuC, Mali CSF) before GPU init.
+    if (m_pci_ok && (cfg.init_input || cfg.init_network || cfg.mount_data_vfs)) {
+        const u32 rt_cpu = (online_cpu_count() > 1u) ? (online_cpu_count() - 1u) : 0u;
+        for (usize idx = 0u; idx < kMaxXhciSlots; ++idx) {
+            const PcieDeviceInfo* dev = m_pci.find_by_class(0x0Cu, 0x03u, 0x30u, idx);
+            if (!dev) break;
+
+            XhciSlot& slot = m_xhci_slots[idx];
+            slot.vendor_id = dev->vendor_id;
+            slot.device_id = dev->device_id;
+            slot.bus.set_bus_id(as<u8>(idx));
+
+            keel::discard(slot.xhci.enable_irq(m_pci, *dev, rt_cpu));
+            if (slot.xhci.init_pci(phys_pages, m_pci, *dev).is_err()) {
+                slot.xhci.shutdown();
+                continue;
+            }
+            slot.active = true;
+            m_active_buses[m_active_bus_count++] = &slot.bus;
+            keel::discard(slot.bus.enumerate(phys_pages, slot.xhci));
+            if (cfg.init_input) {
+                attach_hid_devices_for_slot(slot);
+            }
+        }
+    }
+
     // Mount /data before native GPU bring-up so optional firmware blobs (GuC, Mali CSF)
     // can be loaded from /data/firmware/... during GPU initialization.
     if (cfg.mount_data_vfs) {
         BlockDevice* raw_blk = nullptr;
+        bool raw_blk_is_usb = false;
         if (m_pci_ok) {
             if (const PcieDeviceInfo* nvme_pci = m_pci.find_by_class(0x01u, 0x08u, 0x02u)) {
                 if (m_nvme_dev.init_pci(phys_pages, m_pci, *nvme_pci).is_ok()) {
@@ -238,6 +266,43 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
             }
 #endif
         }
+        if (!raw_blk) {
+            for (usize bi = 0u; bi < kMaxXhciSlots && !raw_blk; ++bi) {
+                XhciSlot& slot = m_xhci_slots[bi];
+                if (!slot.active) continue;
+                for (usize di = 0u; di < UsbBus::kMaxDevices; ++di) {
+                    const UsbDeviceRecord* udev =
+                        slot.bus.find_by_interface_class(0x08u, u8{0x06u}, u8{0x50u}, di);
+                    if (!udev) break;
+                    if (m_usb_msc_dev.init(slot.bus, *udev).is_err()) {
+                        m_usb_msc_dev.shutdown();
+                        continue;
+                    }
+                    if (m_usb_msc_dev.block_size() != 512u || m_usb_msc_dev.block_count() < 8192u) {
+                        m_usb_msc_dev.shutdown();
+                        continue;
+                    }
+                    auto pt = parse_partitions(m_usb_msc_dev);
+                    bool has_live = false;
+                    if (pt.is_ok()) {
+                        for (usize pi = 0u; pi < pt.value().count; ++pi) {
+                            if (pt.value().entries[pi].name.as_ref() == "KEEL_LIVE") {
+                                has_live = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!has_live) {
+                        m_usb_msc_dev.shutdown();
+                        continue;
+                    }
+                    raw_blk = &m_usb_msc_dev;
+                    raw_blk_is_usb = true;
+                    m_blk_name.assign("USB-MSC");
+                    break;
+                }
+            }
+        }
 
         if (raw_blk && raw_blk->block_size() == 512u && raw_blk->block_count() >= 8192u) {
             bool found_part = false;
@@ -256,7 +321,8 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
                     }
                 }
             }
-            if (!found_part && cfg.format_blank_data_disk) {
+            // Never auto-format an arbitrary USB flash drive.
+            if (!found_part && cfg.format_blank_data_disk && !raw_blk_is_usb) {
                 u8 probe[4096]{};
                 if (raw_blk->read_blocks(0u, MutByteRef(probe, sizeof(probe))).is_ok() &&
                     is_all_zero_bytes(ByteRef(probe, sizeof(probe)))) {
@@ -492,31 +558,6 @@ Error SystemSession::init(PageBitmapAllocator& phys_pages,
         keel::discard(ensure_gles3_driver(1u));
     }
 
-    if (m_pci_ok && (cfg.init_input || cfg.init_network)) {
-        const u32 rt_cpu = (online_cpu_count() > 1u) ? (online_cpu_count() - 1u) : 0u;
-        for (usize idx = 0u; idx < kMaxXhciSlots; ++idx) {
-            const PcieDeviceInfo* dev = m_pci.find_by_class(0x0Cu, 0x03u, 0x30u, idx);
-            if (!dev) break;
-
-            XhciSlot& slot = m_xhci_slots[idx];
-            slot.vendor_id = dev->vendor_id;
-            slot.device_id = dev->device_id;
-            slot.bus.set_bus_id(as<u8>(idx));
-
-            keel::discard(slot.xhci.enable_irq(m_pci, *dev, rt_cpu));
-            if (slot.xhci.init_pci(phys_pages, m_pci, *dev).is_err()) {
-                slot.xhci.shutdown();
-                continue;
-            }
-            slot.active = true;
-            m_active_buses[m_active_bus_count++] = &slot.bus;
-            keel::discard(slot.bus.enumerate(phys_pages, slot.xhci));
-            if (cfg.init_input) {
-                attach_hid_devices_for_slot(slot);
-            }
-        }
-    }
-
     if (cfg.init_network) {
         NetDevice* active_nic = nullptr;
         if (m_pci_ok) {
@@ -618,6 +659,7 @@ void SystemSession::shutdown() noexcept {
     }
     m_nvme_dev.shutdown();
     m_vblk_dev.shutdown();
+    m_usb_msc_dev.shutdown();
     m_blk_name.clear();
 
     for (usize i = 0u; i < kMaxXhciSlots; ++i) {

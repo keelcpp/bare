@@ -220,6 +220,7 @@ public:
 
     [[nodiscard]] Error submit_jm_job(u64 job_desc_va, u32 slot_idx) noexcept;
     [[nodiscard]] Error submit_csf_ring(u64 ring_va, u32 size_bytes) noexcept;
+    void wait_idle() noexcept;
     [[nodiscard]] u32 submit_count() const noexcept { return m_submit_count; }
 
 private:
